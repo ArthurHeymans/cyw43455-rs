@@ -7,6 +7,7 @@ mod erom;
 mod exception;
 mod mmio;
 mod mpu;
+mod phy;
 mod sdio;
 
 use core::arch::{asm, global_asm};
@@ -140,8 +141,14 @@ pub extern "C" fn rust_main() -> ! {
     append_log(unsafe { &mut *tel_ptr }, b"DMA64 ready, F2_READY set\n");
 
     // Milestone 3: bring up D11 MAC core, test SHM/AMT, and boot staged ucode if present.
-    let _d11_running = unsafe { d11::bring_up_and_report() };
+    let mut d11_running = unsafe { d11::bring_up_and_report() }.ok().flatten();
     append_log(unsafe { &mut *tel_ptr }, b"D11 bring-up done\n");
+
+    // Milestone 4a: probe AC-PHY + Radio 20691 identity and verify write_phy readback.
+    if let Some(ref mut core) = d11_running {
+        let _ = phy::probe_and_report(core);
+        append_log(unsafe { &mut *tel_ptr }, b"PHY probe done\n");
+    }
 
     let mut beat = 0u32;
     let mut hi = 0u32;

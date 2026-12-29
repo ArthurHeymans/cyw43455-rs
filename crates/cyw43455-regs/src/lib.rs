@@ -120,7 +120,13 @@ pub mod d11 {
     pub const TSF_TIMERLOW_OFFSET: usize = 0x180;
     pub const TSF_TIMERHIGH_OFFSET: usize = 0x184;
     pub const CLK_CTL_ST_OFFSET: usize = 0x1E0;
+    pub const RADIOREGADDR_OFFSET: usize = 0x3D8;
+    pub const RADIOREGDATA_OFFSET: usize = 0x3DA;
     pub const PHYVERSION_OFFSET: usize = 0x3E0;
+    pub const PHYBBCONFIG_OFFSET: usize = 0x3E2;
+    pub const PHYANACORE_OFFSET: usize = 0x3E6;
+    pub const PHYREGADDR_OFFSET: usize = 0x3FC;
+    pub const PHYREGDATA_OFFSET: usize = 0x3FE;
     pub const PSM_MACCONTROL_H_OFFSET: usize = 0x482;
     pub const TXE_CTL_OFFSET: usize = 0x500;
     pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
@@ -128,6 +134,7 @@ pub mod d11 {
     /// BCMA wrapper IOCTL flags for D11 (`0x1810_1408`).
     pub const IOCTL_PHYCLOCKEN: u32 = 0x04;
     pub const IOCTL_PHYRESET: u32 = 0x08;
+    pub const IOCTL_GMODE: u32 = 0x2000;
 
     /// `objaddr` (`+0x160`) selectors and auto-increment flags.
     pub const OBJADDR_UCM_SEL: u32 = 0x0000_0000;
@@ -349,6 +356,21 @@ register_bitfields! [u32,
         TBTTHOLD OFFSET(28) NUMBITS(1) [],
         DISCARD_PMQ OFFSET(30) NUMBITS(1) [],
         GMODE OFFSET(31) NUMBITS(1) [],
+    ],
+    /// D11 BCMA wrapper `IOCTL` (`0x1810_1408`).
+    pub D11Ioctl [
+        CLK OFFSET(0) NUMBITS(1) [],
+        FGC OFFSET(1) NUMBITS(1) [],
+        PHYCLOCKEN OFFSET(2) NUMBITS(1) [],
+        PHYRESET OFFSET(3) NUMBITS(1) [],
+        BW OFFSET(6) NUMBITS(2) [
+            Bw10 = 0,
+            Bw20 = 1,
+            Bw40 = 2,
+            Bw80 = 3,
+        ],
+        DAC OFFSET(8) NUMBITS(2) [],
+        GMODE OFFSET(13) NUMBITS(1) [],
     ],
     /// D11 `clk_ctl_st` (`0x1E0`).
     pub D11ClkCtlSt [

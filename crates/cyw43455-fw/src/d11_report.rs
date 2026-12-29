@@ -13,6 +13,10 @@ pub const UCODE_STAGE_MAX_BYTES: usize = 0x18000; // 96 KiB
 pub const D11_REPORT_ADDR: u32 = 0x0025_F400;
 pub const D11_REPORT_MAGIC: [u8; 8] = *b"CYWD11R1";
 
+/// Address of `PhyReport` in the telemetry page (immediately after `D11Report`).
+pub const PHY_REPORT_ADDR: u32 = 0x0025_F500;
+pub const PHY_REPORT_MAGIC: [u8; 8] = *b"CYWPHY01";
+
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct UcodeStageHeader {
@@ -52,4 +56,22 @@ pub struct D11Report {
     pub poison_ok: U32,
     pub ucode_mismatches: U32,
     pub ucode_first_bad_idx: U32,
+}
+
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct PhyReport {
+    pub magic: [u8; 8],
+    pub state: U32,
+    pub err_code: U32,
+    pub radio_id: U32,
+    pub phyversion: U32,
+    pub phybbconfig: U32,
+    pub phy_regs: [U32; 4],
+    pub radio_regs: [U32; 4],
+    pub phy_write_ok: U32,
+    pub phy_wr_wrote: U32,
+    pub phy_wr_read: U32,
+    pub maccontrol: U32,
+    pub psmdebug: U32,
 }

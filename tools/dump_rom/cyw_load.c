@@ -43,8 +43,10 @@
 #define UCODE_STAGE_MAX 0x00018000u
 #define TEL_BASE        0x0025F000u
 #define D11_REP_BASE    0x0025F400u
+#define PHY_REP_BASE    0x0025F500u
 #define TEL_SIZE        1024u
 #define D11_REP_SIZE    128u
+#define PHY_REP_SIZE    128u
 
 #define TEL_OFF_VER         8u
 #define TEL_OFF_STATE       12u
@@ -392,6 +394,49 @@ out_rel:
 		release_firmware(tpl);
 	release_firmware(uc);
 	return err;
+}
+
+static int wait_and_check_phy_report(struct load_ctx *ctx)
+{
+	u8 buf[PHY_REP_SIZE];
+	u32 state, err_code, rid, phyv, wr_ok;
+	int i, err = -ETIMEDOUT;
+
+	if (!load_ucode)
+		return 0;
+	for (i = 0; i < 100; i++) {
+		if (!bp_rw(ctx, false, PHY_REP_BASE, buf, sizeof(buf)) &&
+		    memcmp(buf, "CYWPHY01", 8) == 0) {
+			err = 0;
+			break;
+		}
+		msleep(10);
+	}
+	if (err) {
+		pr_err("cyw_load: [phy-rs] timed out waiting for CYWPHY01\n");
+		return err;
+	}
+	state = get_unaligned_le32(buf + 8);
+	err_code = get_unaligned_le32(buf + 12);
+	rid = get_unaligned_le32(buf + 16);
+	phyv = get_unaligned_le32(buf + 20);
+	wr_ok = get_unaligned_le32(buf + 60);
+	pr_info("cyw_load: [phy-rs] state=0x%x err=%u radio_id=0x%08x (0.%u.%u.%u) phyv=0x%04x bbcfg=0x%04x\n",
+		state, err_code, rid,
+		(rid >> 16) & 0xff, (rid >> 8) & 0xff, rid & 0xff,
+		phyv, get_unaligned_le32(buf + 24));
+	pr_info("cyw_load: [phy-rs] phy[0b,0c,400,401]=%04x,%04x,%04x,%04x radio[0..3]=%04x,%04x,%04x,%04x wr_ok=%u (0x%04x==0x%04x) mc=0x%08x psm=0x%08x\n",
+		get_unaligned_le32(buf + 28), get_unaligned_le32(buf + 32),
+		get_unaligned_le32(buf + 36), get_unaligned_le32(buf + 40),
+		get_unaligned_le32(buf + 44), get_unaligned_le32(buf + 48),
+		get_unaligned_le32(buf + 52), get_unaligned_le32(buf + 56),
+		wr_ok, get_unaligned_le32(buf + 64), get_unaligned_le32(buf + 68),
+		get_unaligned_le32(buf + 72), get_unaligned_le32(buf + 76));
+
+	if (state != 1 || err_code != 0 || rid != 0x0058030bu ||
+	    (phyv & 0xfffu) != 0xb14u || wr_ok != 1)
+		return -EIO;
+	return 0;
 }
 
 static int wait_and_check_d11_report(struct load_ctx *ctx)
@@ -831,6 +876,8 @@ static int start_bare(struct load_ctx *ctx)
 		err = bp_rw(ctx, true, TEL_BASE, zeros, TEL_SIZE);
 		if (!err)
 			err = bp_rw(ctx, true, D11_REP_BASE, zeros, D11_REP_SIZE);
+		if (!err)
+			err = bp_rw(ctx, true, PHY_REP_BASE, zeros, PHY_REP_SIZE);
 		kfree(zeros);
 		if (err)
 			goto err_dis;
@@ -862,6 +909,7 @@ static int start_bare(struct load_ctx *ctx)
 	release_cr4_reset(ctx);
 	{
 		int d11_err = wait_and_check_d11_report(ctx);
+		int phy_err = d11_err ? 0 : wait_and_check_phy_report(ctx);
 		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
 		pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x exc=%u pc=0x%x lr=0x%x spsr=0x%x dfsr=0x%x dfar=0x%x\n",
 			err, ctx->tel1,
@@ -880,9 +928,9 @@ static int start_bare(struct load_ctx *ctx)
 			err = -EIO;
 			goto err_dis;
 		}
-		if (d11_err) {
-			pr_err("cyw_load: D11 verification failed (%d)\n", d11_err);
-			err = d11_err;
+		if (d11_err || phy_err) {
+			pr_err("cyw_load: D11/PHY verification failed (d11=%d phy=%d)\n", d11_err, phy_err);
+			err = d11_err ? d11_err : phy_err;
 			goto err_dis;
 		}
 	}

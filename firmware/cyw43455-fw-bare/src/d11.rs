@@ -16,8 +16,9 @@ use cyw43455_fw::d11_report::{
     UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
 };
 use cyw43455_regs::{
-    BcmaIoctl, BcmaResetCtl, D11ClkCtlSt, MacControl, bcma, chipcommon, d11,
+    BcmaResetCtl, D11ClkCtlSt, D11Ioctl, MacControl, PhyVersion, bcma, chipcommon, d11,
 };
+use tock_registers::LocalRegisterCopy;
 use zerocopy::FromBytes;
 use zerocopy::little_endian::U32;
 
@@ -186,13 +187,95 @@ fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> 
     Ok(StagedImage { ucode, tpl })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PhyReg(u16);
+
+impl TryFrom<u16> for PhyReg {
+    type Error = D11Error;
+    fn try_from(reg: u16) -> Result<Self, Self::Error> {
+        if reg > 0x1FFF {
+            return Err(D11Error::BadOffset);
+        }
+        Ok(Self(reg))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RadioReg(u16);
+
+impl TryFrom<u16> for RadioReg {
+    type Error = D11Error;
+    fn try_from(reg: u16) -> Result<Self, Self::Error> {
+        if reg > 0x1FFF {
+            return Err(D11Error::BadOffset);
+        }
+        Ok(Self(reg))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadioId(pub u32);
+
+impl RadioId {
+    pub fn rev(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+    pub fn id(self) -> u16 {
+        (self.0 & 0xFFFF) as u16
+    }
+}
+
 pub struct Reset;
 pub struct Clocked;
 pub struct Loaded;
-pub struct Running;
+pub struct Suspended;
 
 pub struct D11Core<S> {
     _state: PhantomData<S>,
+}
+
+/// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
+/// Prevents PHY/radio register mutations while the MAC is live.
+pub struct Phy<'a> {
+    _core: &'a mut D11Core<Suspended>,
+}
+
+impl Phy<'_> {
+    pub fn phyversion(&self) -> LocalRegisterCopy<u16, PhyVersion::Register> {
+        LocalRegisterCopy::new(D11.read16(D11_BASE + d11::PHYVERSION_OFFSET))
+    }
+
+    pub fn phybbconfig(&self) -> u16 {
+        D11.read16(D11_BASE + d11::PHYBBCONFIG_OFFSET)
+    }
+
+    /// Reads a 16-bit AC-PHY register via `phyregaddr` (`+0x3FC`) / `phyregdata` (`+0x3FE`).
+    pub fn read_phy(&mut self, reg: PhyReg) -> u16 {
+        D11.write16(D11_BASE + d11::PHYREGADDR_OFFSET, reg.0);
+        let _ = D11.read16(D11_BASE + d11::PHYREGADDR_OFFSET);
+        D11.read16(D11_BASE + d11::PHYREGDATA_OFFSET)
+    }
+
+    /// Writes a 16-bit AC-PHY register using stock's single 32-bit store (`0x001D_FB16`).
+    pub fn write_phy(&mut self, reg: PhyReg, val: u16) {
+        D11.write32(
+            D11_BASE + d11::PHYREGADDR_OFFSET,
+            (reg.0 as u32) | ((val as u32) << 16),
+        );
+    }
+
+    /// Reads a 16-bit Radio 20691 register via `radioregaddr` (`+0x3D8`) / `radioregdata` (`+0x3DA`).
+    pub fn read_radio(&mut self, reg: RadioReg) -> u16 {
+        D11.write16(D11_BASE + d11::RADIOREGADDR_OFFSET, reg.0);
+        D11.read16(D11_BASE + d11::RADIOREGDATA_OFFSET)
+    }
+
+    /// Reads the 32-bit BCM20691 radio ID matching Ghidra `0x001D_FADA` (`(reg0 << 16) | reg1`).
+    pub fn read_radio_id(&mut self) -> RadioId {
+        let hi = self.read_radio(RadioReg(0)) as u32;
+        let lo = self.read_radio(RadioReg(1)) as u32;
+        RadioId((hi << 16) | lo)
+    }
 }
 
 fn delay_us(us: u32) {
@@ -226,7 +309,7 @@ unsafe fn reset_d11(flags: u32) -> Result<D11Core<Reset>, D11Error> {
     delay_us(10);
     wait_reset_status_clear()?;
 
-    let ioctl_fgc = flags | BcmaIoctl::FGC::SET.value | BcmaIoctl::CLK::SET.value;
+    let ioctl_fgc = flags | (D11Ioctl::FGC::SET + D11Ioctl::CLK::SET).value;
     D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, ioctl_fgc);
     let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
     wait_reset_status_clear()?;
@@ -251,7 +334,7 @@ unsafe fn reset_d11(flags: u32) -> Result<D11Core<Reset>, D11Error> {
 
     D11_WRAP.write32(
         D11_WRAP_BASE + bcma::IOCTL_OFFSET,
-        flags | BcmaIoctl::CLK::SET.value,
+        flags | D11Ioctl::CLK::SET.value,
     );
     let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
     delay_us(10);
@@ -261,9 +344,53 @@ unsafe fn reset_d11(flags: u32) -> Result<D11Core<Reset>, D11Error> {
     })
 }
 
+/// Executes the full PHY reset & analog power-up sequence matching Ghidra `0x0004_9928`
+/// (`0x0004_9144` + `0x001E_3608`) before PLL lock and ucode load.
+fn reset_and_power_phy() {
+    let bw_mask = D11Ioctl::BW::Bw80.value
+        | D11Ioctl::PHYRESET::SET.value
+        | D11Ioctl::PHYCLOCKEN::SET.value
+        | D11Ioctl::FGC::SET.value;
+    let cur = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    let step1 = (cur & !bw_mask)
+        | (D11Ioctl::BW::Bw20
+            + D11Ioctl::PHYRESET::SET
+            + D11Ioctl::PHYCLOCKEN::SET
+            + D11Ioctl::FGC::SET)
+            .value;
+    D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, step1);
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    delay_us(2);
+
+    // DAC mode = 1 (mask 0x300, value 0x100) matching stock 0x0004_9144.
+    let cur2 = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    let step2 = (cur2 & !D11Ioctl::DAC.val(3).value) | D11Ioctl::DAC.val(1).value;
+    D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, step2);
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+
+    let phy_ctl_bits = (D11Ioctl::PHYRESET::SET + D11Ioctl::PHYCLOCKEN::SET + D11Ioctl::FGC::SET).value;
+    let cur3 = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, cur3 & !phy_ctl_bits);
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    delay_us(1);
+
+    let cur4 = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    D11_WRAP.write32(
+        D11_WRAP_BASE + bcma::IOCTL_OFFSET,
+        cur4 | D11Ioctl::PHYCLOCKEN::SET.value,
+    );
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    delay_us(1);
+
+    // Power up analog PHY core (0x001E_3608).
+    D11.write16(D11_BASE + d11::PHYANACORE_OFFSET, 0);
+    delay_us(10);
+}
+
 impl D11Core<Reset> {
-    /// Requests D11 + PHY PLL clocks via `clk_ctl_st` (`+0x1E0`), matching `0x0004_9198`.
+    /// Performs PHY reset (`0x0004_9928`) then requests D11 + PHY PLL clocks (`0x0004_9198`).
     fn enable_clocks(self) -> Result<D11Core<Clocked>, D11Error> {
+        reset_and_power_phy();
         let req = (D11ClkCtlSt::REQ_D11PLL::SET + D11ClkCtlSt::REQ_PHYPLL::SET).value;
         let avail = (D11ClkCtlSt::AVAIL_D11PLL::SET + D11ClkCtlSt::AVAIL_PHYPLL::SET).value;
         let cur = D11.read32(D11_BASE + d11::CLK_CTL_ST_OFFSET);
@@ -388,7 +515,7 @@ impl D11Core<Loaded> {
     /// Releases the D11 PSM matching stock `0x0004_A7AC`:
     /// clears `macintstatus`, sets `maccontrol = IHR_EN | WAKE | INFRA | PSM_RUN`
     /// (`0x0402_0402`), and polls `macintstatus` bit 0 (`MACSSPNDD`) up to 1 second.
-    fn start_psm(self) -> Result<D11Core<Running>, D11Error> {
+    fn start_psm(self) -> Result<D11Core<Suspended>, D11Error> {
         D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
         let mc = (MacControl::IHR_EN::SET
             + MacControl::WAKE::SET
@@ -409,7 +536,11 @@ impl D11Core<Loaded> {
     }
 }
 
-impl D11Core<Running> {
+impl D11Core<Suspended> {
+    pub fn phy(&mut self) -> Phy<'_> {
+        Phy { _core: self }
+    }
+
     pub fn psmdebug(&self) -> u32 {
         D11.read32(D11_BASE + d11::PSMDEBUG_OFFSET)
     }
@@ -446,13 +577,13 @@ fn publish_report(rep: &mut D11Report) {
 ///
 /// # Safety
 /// Must be called only once.
-pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Running>>, D11Error> {
+pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Error> {
     let mut rep = D11Report {
         ucode_first_bad_idx: U32::new(u32::MAX),
         ..D11Report::default()
     };
 
-    let core_rst = match unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN) } {
+    let core_rst = match unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) } {
         Ok(c) => c,
         Err(e) => {
             rep.state = U32::new(0xE001);
