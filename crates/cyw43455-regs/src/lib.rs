@@ -18,9 +18,28 @@ pub mod sdio {
     pub const CHIPID_BCM43455_C0: u32 = 0x1526_4345;
 }
 
-/// ARM Cortex-R4 wrapper control constants.
+/// ARM Cortex-R4 wrapper control constants and known BCMA core IDs.
 pub mod armcr4 {
     pub const IOCTL_CPUHALT: u32 = 0x0020;
+    pub const CORE_CHIPCOMMON: u32 = 0x800;
+    pub const CORE_80211: u32 = 0x812;
+    pub const CORE_SDIO_DEV: u32 = 0x829;
+    pub const CORE_ARM_CR4: u32 = 0x83E;
+}
+
+/// ChipCommon MMIO register offsets (relative to `sdio::CHIPCOMMON_BASE`).
+pub mod chipcommon {
+    pub const CHIPID_OFFSET: usize = 0x000;
+    pub const CAPABILITIES_OFFSET: usize = 0x004;
+    pub const CORECONTROL_OFFSET: usize = 0x008;
+    pub const UART0_OFFSET: usize = 0x300;
+    pub const EROMPTR_OFFSET: usize = 0x0FC;
+}
+
+/// AXI/BCMA wrapper offsets (relative to a core's `wrapbase`).
+pub mod bcma {
+    pub const IOCTL_OFFSET: usize = 0x408;
+    pub const RESET_CTL_OFFSET: usize = 0x800;
 }
 
 /// D11 MAC core register offsets.
@@ -30,6 +49,64 @@ pub mod d11 {
     pub const TXE_CTL_OFFSET: usize = 0x500;
     pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
 }
+
+register_bitfields! [u32,
+    /// PL-368 DMP descriptor low word (entry kind).
+    pub DmpDesc [
+        VALID OFFSET(0) NUMBITS(1) [],
+        KIND OFFSET(0) NUMBITS(4) [
+            Empty = 0x0,
+            Component = 0x1,
+            MasterPort = 0x3,
+            Address = 0x5,
+            AddrSizeGt32 = 0x8,
+            Eot = 0xF,
+        ],
+    ],
+    /// PL-368 DMP component descriptor word A.
+    pub DmpCompA [
+        CLASS OFFSET(4) NUMBITS(4) [],
+        PARTNUM OFFSET(8) NUMBITS(12) [],
+        DESIGNER OFFSET(20) NUMBITS(12) [],
+    ],
+    /// PL-368 DMP component descriptor word B.
+    pub DmpCompB [
+        NUM_MPORT OFFSET(4) NUMBITS(5) [],
+        NUM_SPORT OFFSET(9) NUMBITS(5) [],
+        NUM_MWRAP OFFSET(14) NUMBITS(5) [],
+        NUM_SWRAP OFFSET(19) NUMBITS(5) [],
+        REVISION OFFSET(24) NUMBITS(8) [],
+    ],
+    /// PL-368 DMP slave address descriptor.
+    pub DmpAddr [
+        SIZE_TYPE OFFSET(4) NUMBITS(2) [
+            Sz4K = 0,
+            Sz8K = 1,
+            Sz16K = 2,
+            SzDesc = 3,
+        ],
+        SLAVE_TYPE OFFSET(6) NUMBITS(2) [
+            Slave = 0,
+            Bridge = 1,
+            SWrap = 2,
+            MWrap = 3,
+        ],
+        PORT_NUM OFFSET(8) NUMBITS(4) [],
+        ADDR_BASE OFFSET(12) NUMBITS(20) [],
+    ],
+    /// BCMA wrapper `IOCTL` register (`+0x408`).
+    pub BcmaIoctl [
+        CLK OFFSET(0) NUMBITS(1) [],
+        FGC OFFSET(1) NUMBITS(1) [],
+        CORE_BITS OFFSET(2) NUMBITS(12) [],
+        PME_EN OFFSET(14) NUMBITS(1) [],
+        BIST_EN OFFSET(15) NUMBITS(1) [],
+    ],
+    /// BCMA wrapper `RESET_CTL` register (`+0x800`).
+    pub BcmaResetCtl [
+        RESET OFFSET(0) NUMBITS(1) [],
+    ],
+];
 
 register_bitfields! [u8,
     /// SDIO Function 1 `CHIPCLKCSR` (`0x1000E`).

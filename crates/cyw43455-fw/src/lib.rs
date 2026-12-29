@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod symbols;
+pub mod telemetry;
 
 use core::fmt;
 use zerocopy::little_endian::{U32, U64};
