@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cyw43455-fw",
+    "crates/cyw43455-regs",
+    "crates/cyw43455-tool",
+]
+exclude = [
+    "firmware/cyw43455-fw-stub",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cyw43455-fw = { path = "crates/cyw43455-fw" }
+tock-registers = "0.12"
+zerocopy = { version = "0.8", features = ["derive"] }

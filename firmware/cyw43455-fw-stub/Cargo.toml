@@ -1,0 +1,19 @@
+[package]
+name = "cyw43455-fw-stub"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+cyw43455-fw = { path = "../../crates/cyw43455-fw" }
+cyw43455-regs = { path = "../../crates/cyw43455-regs" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

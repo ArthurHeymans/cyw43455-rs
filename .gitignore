@@ -1,0 +1,13 @@
+target/
+Cargo.lock
+dumps/
+out/
+**/*.rs.bk
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+.built-in*
+.*.cmd
