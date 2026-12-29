@@ -1,9 +1,10 @@
-/* Link into the BCM43455C0 7.45.265 reclaimed init window:
- * HNDRTE_RECLAIM_0_END (0x22CAD4) - PATCHSIZE (0x4000) = 0x228AD4.
+/* Conflict-free static window past the 7.45.265 firmware tail (0x22CC1D)
+ * and reclaim section "boot-patch" [0x21F060, 0x22CAD4).
+ * Requires bumping HEAP_START_LITERAL (0x2029EC) to 0x00231000.
  */
 MEMORY
 {
-    PATCH (rwx) : ORIGIN = 0x00228AD4, LENGTH = 0x00004000
+    PATCH (rwx) : ORIGIN = 0x0022D000, LENGTH = 0x00004000
 }
 
 ENTRY(cyw43455_rs_init)

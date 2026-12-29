@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod symbols;
+
 use core::fmt;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout};
@@ -38,13 +40,21 @@ pub struct MemoryMap {
     pub ucode_size: u32,
     pub template_ram_start: RamAddr,
     pub template_ram_size: u32,
+    pub hndrte_reclaim_0_start: RamAddr,
     pub hndrte_reclaim_0_end: RamAddr,
+    /// Conflict-free region placed past the stock firmware tail (requires
+    /// bumping `symbols::HEAP_START_LITERAL` to `patch_start + patch_size`).
+    pub patch_base: RamAddr,
     pub patch_size: u32,
 }
 
 impl MemoryMap {
     pub const fn patch_start(&self) -> RamAddr {
-        RamAddr(self.hndrte_reclaim_0_end.0 - self.patch_size)
+        self.patch_base
+    }
+
+    pub const fn heap_start_after_patch(&self) -> RamAddr {
+        RamAddr(self.patch_base.0 + self.patch_size)
     }
 
     pub const fn ram_offset(&self, addr: RamAddr) -> Option<usize> {
@@ -83,7 +93,9 @@ pub const BCM43455C0_7_45_265: MemoryMap = MemoryMap {
     ucode_size: 0x00CFA8,
     template_ram_start: RamAddr(0x22C1F4),
     template_ram_size: 0x0008E0,
+    hndrte_reclaim_0_start: RamAddr(0x21F060),
     hndrte_reclaim_0_end: RamAddr(0x22CAD4),
+    patch_base: RamAddr(0x22D000),
     patch_size: 0x004000,
 };
 
