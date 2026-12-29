@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod d11_report;
 pub mod sdpcm;
 pub mod symbols;
 pub mod telemetry;

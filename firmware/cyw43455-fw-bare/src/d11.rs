@@ -1,0 +1,567 @@
+//! Pure-Rust typestate D11 MAC core (`0x1800_1000`, `corerev 54`) bring-up driver.
+//!
+//! Register sequences match CYW43455C0 7.45.265 Ghidra RE:
+//! - `si_core_reset`: `0x0000_0A54`
+//! - `clk_ctl_st` handshake: `0x0004_9198`
+//! - `ucode` loader: `0x0004_86E8` (`objaddr = 0x0300_0000`)
+//! - `templateram` writer: `0x0004_A8CC` (`tplatewrptr +0x130`, `tplatewrdata +0x134`)
+//! - `PSM` start & suspend wait: `0x0004_A7AC` (`maccontrol = 0x0402_0402`, poll `MACSSPNDD`)
+//! - `objmem`/`SHM`/`AMT`: `0x0004_82F8`, `0x0004_831C`, `0x0004_845C`, `0x0004_847C`, `0x0004_9B8C`
+
+use crate::mmio::{CHIPCOMMON, RegisterWindow, dmb};
+use core::marker::PhantomData;
+use core::ptr;
+use cyw43455_fw::d11_report::{
+    D11_REPORT_ADDR, D11_REPORT_MAGIC, D11Report, UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC,
+    UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
+};
+use cyw43455_regs::{
+    BcmaIoctl, BcmaResetCtl, D11ClkCtlSt, MacControl, bcma, chipcommon, d11,
+};
+use zerocopy::FromBytes;
+use zerocopy::little_endian::U32;
+
+const D11_BASE: usize = 0x1800_1000;
+const D11_WRAP_BASE: usize = 0x1810_1000;
+const CC_BASE: usize = 0x1800_0000;
+
+/// Private windows so external modules cannot bypass `D11Core<S>` typestate.
+static D11: RegisterWindow = unsafe { RegisterWindow::new(D11_BASE, 0x1000) };
+static D11_WRAP: RegisterWindow = unsafe { RegisterWindow::new(D11_WRAP_BASE, 0x1000) };
+
+/// Measured ARM Cortex-R4 clock on Pi 5 CYW43455 (~166 MHz).
+const CYCLES_PER_US: u32 = 166;
+/// Maximum SHM byte offset (corerev 54 has 0xD00+ 16-bit words -> < 0x2000 B).
+const MAX_SHM_BYTE_OFF: u32 = 0x2000;
+/// Maximum AMT slot count allocated by stock firmware (`0x0006_75D8`).
+const MAX_AMT_SLOTS: u32 = 12;
+/// Maximum template RAM end offset (byte address in template memory).
+const MAX_TPL_END: u32 = 0x1_0000;
+/// Distinct poison pattern written before ucode load to prove loader works.
+const UCODE_POISON: u32 = 0x0000_A55A;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D11Error {
+    ResetStatus = 1,
+    ClkTimeout = 2,
+    NoStage = 3,
+    BadStage = 4,
+    PsmStartTimeout = 5,
+    BadOffset = 6,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShmOffset(u32);
+
+impl TryFrom<u32> for ShmOffset {
+    type Error = D11Error;
+    fn try_from(byte_off: u32) -> Result<Self, Self::Error> {
+        if (byte_off & 1) != 0 || byte_off >= MAX_SHM_BYTE_OFF {
+            return Err(D11Error::BadOffset);
+        }
+        Ok(Self(byte_off))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AmtSlot(u32);
+
+impl TryFrom<u32> for AmtSlot {
+    type Error = D11Error;
+    fn try_from(slot: u32) -> Result<Self, Self::Error> {
+        if slot >= MAX_AMT_SLOTS {
+            return Err(D11Error::BadOffset);
+        }
+        Ok(Self(slot))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObjSel {
+    Ucm,
+    Shm,
+    Amt,
+}
+
+impl ObjSel {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::Ucm => d11::OBJADDR_UCM_SEL,
+            Self::Shm => d11::OBJADDR_SHM_SEL,
+            Self::Amt => d11::OBJADDR_AMT_SEL,
+        }
+    }
+}
+
+struct ObjMem;
+
+impl ObjMem {
+    #[inline]
+    fn read_shm16(off: ShmOffset) -> u16 {
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            ObjSel::Shm.bits() | (off.0 >> 2),
+        );
+        let data_off = if (off.0 & 2) != 0 {
+            d11::OBJDATA_HI_OFFSET
+        } else {
+            d11::OBJDATA_OFFSET
+        };
+        D11.read16(D11_BASE + data_off)
+    }
+
+    #[inline]
+    fn write_shm16(off: ShmOffset, val: u16) {
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            ObjSel::Shm.bits() | (off.0 >> 2),
+        );
+        let data_off = if (off.0 & 2) != 0 {
+            d11::OBJDATA_HI_OFFSET
+        } else {
+            d11::OBJDATA_OFFSET
+        };
+        D11.write16(D11_BASE + data_off, val);
+    }
+
+    #[inline]
+    fn read32(sel: ObjSel, byte_off: u32) -> u32 {
+        D11.write32(D11_BASE + d11::OBJADDR_OFFSET, sel.bits() | (byte_off >> 2));
+        D11.read32(D11_BASE + d11::OBJDATA_OFFSET)
+    }
+
+    #[inline]
+    fn write32(sel: ObjSel, byte_off: u32, val: u32) {
+        D11.write32(D11_BASE + d11::OBJADDR_OFFSET, sel.bits() | (byte_off >> 2));
+        D11.write32(D11_BASE + d11::OBJDATA_OFFSET, val);
+    }
+}
+
+struct StagedImage<'a> {
+    ucode: &'a [U32],
+    tpl: &'a [U32],
+}
+
+/// Parses and validates a host-staged `CYWUCOD1` image from `UCODE_STAGE_ADDR`,
+/// then clears its magic so a later boot without staging cannot reuse it.
+fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> {
+    let hdr_ptr = UCODE_STAGE_ADDR as *mut u8;
+    let hdr_bytes = unsafe { core::slice::from_raw_parts(hdr_ptr, size_of::<UcodeStageHeader>()) };
+    let hdr = UcodeStageHeader::read_from_bytes(hdr_bytes).map_err(|_| D11Error::NoStage)?;
+    if hdr.magic != UCODE_STAGE_MAGIC {
+        return Err(D11Error::NoStage);
+    }
+
+    // Consume magic immediately so subsequent runs cannot accidentally boot stale SRAM.
+    unsafe {
+        ptr::write_bytes(hdr_ptr, 0, 8);
+    }
+    dmb();
+
+    let ucode_len = hdr.ucode_len.get() as usize;
+    let tpl_len = hdr.tpl_len.get() as usize;
+    let total = size_of::<UcodeStageHeader>()
+        .checked_add(ucode_len)
+        .and_then(|v| v.checked_add(tpl_len))
+        .ok_or(D11Error::BadStage)?;
+
+    if ucode_len < 4
+        || !ucode_len.is_multiple_of(4)
+        || !tpl_len.is_multiple_of(4)
+        || total > UCODE_STAGE_MAX_BYTES
+    {
+        return Err(D11Error::BadStage);
+    }
+    if tpl_offset.checked_add(tpl_len as u32).is_none_or(|e| e > MAX_TPL_END) {
+        return Err(D11Error::BadStage);
+    }
+
+    let ucode_base = (UCODE_STAGE_ADDR as usize + size_of::<UcodeStageHeader>()) as *const u8;
+    let ucode_bytes = unsafe { core::slice::from_raw_parts(ucode_base, ucode_len) };
+    let tpl_bytes = unsafe { core::slice::from_raw_parts(ucode_base.add(ucode_len), tpl_len) };
+
+    let ucode = <[U32]>::ref_from_bytes(ucode_bytes).map_err(|_| D11Error::BadStage)?;
+    let tpl = <[U32]>::ref_from_bytes(tpl_bytes).map_err(|_| D11Error::BadStage)?;
+    Ok(StagedImage { ucode, tpl })
+}
+
+pub struct Reset;
+pub struct Clocked;
+pub struct Loaded;
+pub struct Running;
+
+pub struct D11Core<S> {
+    _state: PhantomData<S>,
+}
+
+fn delay_us(us: u32) {
+    let target = us.saturating_mul(CYCLES_PER_US);
+    let start = crate::read_pmccntr();
+    while crate::read_pmccntr().wrapping_sub(start) < target {
+        core::hint::spin_loop();
+    }
+}
+
+fn wait_reset_status_clear() -> Result<(), D11Error> {
+    for _ in 0..10_000 {
+        if D11_WRAP.read32(D11_WRAP_BASE + bcma::RESET_STATUS_OFFSET) == 0 {
+            return Ok(());
+        }
+        delay_us(1);
+    }
+    Err(D11Error::ResetStatus)
+}
+
+/// Resets D11 core (`0x1810_1000`) with `flags`, matching `si_core_reset` (`0x0000_0A54`).
+///
+/// # Safety
+/// Must be called only once (exclusive ownership of the D11 core and wrapper).
+unsafe fn reset_d11(flags: u32) -> Result<D11Core<Reset>, D11Error> {
+    wait_reset_status_clear()?;
+    D11_WRAP.write32(
+        D11_WRAP_BASE + bcma::RESET_CTL_OFFSET,
+        BcmaResetCtl::RESET::SET.value,
+    );
+    delay_us(10);
+    wait_reset_status_clear()?;
+
+    let ioctl_fgc = flags | BcmaIoctl::FGC::SET.value | BcmaIoctl::CLK::SET.value;
+    D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, ioctl_fgc);
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    wait_reset_status_clear()?;
+
+    let mut cleared = false;
+    for _ in 0..20 {
+        if (D11_WRAP.read32(D11_WRAP_BASE + bcma::RESET_CTL_OFFSET)
+            & BcmaResetCtl::RESET::SET.value)
+            == 0
+        {
+            cleared = true;
+            break;
+        }
+        wait_reset_status_clear()?;
+        D11_WRAP.write32(D11_WRAP_BASE + bcma::RESET_CTL_OFFSET, 0);
+        delay_us(10);
+        wait_reset_status_clear()?;
+    }
+    if !cleared {
+        return Err(D11Error::ResetStatus);
+    }
+
+    D11_WRAP.write32(
+        D11_WRAP_BASE + bcma::IOCTL_OFFSET,
+        flags | BcmaIoctl::CLK::SET.value,
+    );
+    let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+    delay_us(10);
+
+    Ok(D11Core {
+        _state: PhantomData,
+    })
+}
+
+impl D11Core<Reset> {
+    /// Requests D11 + PHY PLL clocks via `clk_ctl_st` (`+0x1E0`), matching `0x0004_9198`.
+    fn enable_clocks(self) -> Result<D11Core<Clocked>, D11Error> {
+        let req = (D11ClkCtlSt::REQ_D11PLL::SET + D11ClkCtlSt::REQ_PHYPLL::SET).value;
+        let avail = (D11ClkCtlSt::AVAIL_D11PLL::SET + D11ClkCtlSt::AVAIL_PHYPLL::SET).value;
+        let cur = D11.read32(D11_BASE + d11::CLK_CTL_ST_OFFSET);
+        D11.write32(D11_BASE + d11::CLK_CTL_ST_OFFSET, cur | req);
+        for _ in 0..20_000 {
+            let st = D11.read32(D11_BASE + d11::CLK_CTL_ST_OFFSET);
+            if (st & avail) == avail {
+                // Enable IHR + WAKE and hold PSM at PC 0 (matching stock coreinit 0x0400_0404).
+                let mc = (MacControl::IHR_EN::SET
+                    + MacControl::WAKE::SET
+                    + MacControl::PSM_JMP_0::SET)
+                    .value;
+                D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
+                return Ok(D11Core {
+                    _state: PhantomData,
+                });
+            }
+            delay_us(10);
+        }
+        Err(D11Error::ClkTimeout)
+    }
+}
+
+impl D11Core<Clocked> {
+    fn write_amt(&mut self, slot: AmtSlot, mac_lo: u32, mac_hi_attr: u32) {
+        let off = slot.0 << 3;
+        ObjMem::write32(ObjSel::Amt, off, mac_lo);
+        ObjMem::write32(ObjSel::Amt, off + 4, mac_hi_attr);
+    }
+
+    fn read_amt(&self, slot: AmtSlot) -> (u32, u32) {
+        let off = slot.0 << 3;
+        (
+            ObjMem::read32(ObjSel::Amt, off),
+            ObjMem::read32(ObjSel::Amt, off + 4),
+        )
+    }
+
+    /// Poisons ucode RAM with `UCODE_POISON` and verifies readback so a broken
+    /// loader can never pass on stale SRAM retained across D11 core reset.
+    fn poison_and_verify_ucode(&mut self, word_count: usize) -> bool {
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            d11::OBJADDR_AUTO_INC | ObjSel::Ucm.bits(),
+        );
+        let _ = D11.read32(D11_BASE + d11::OBJADDR_OFFSET);
+        for _ in 0..word_count {
+            D11.write32(D11_BASE + d11::OBJDATA_OFFSET, UCODE_POISON);
+        }
+
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            d11::OBJADDR_RINC | ObjSel::Ucm.bits(),
+        );
+        let _ = D11.read32(D11_BASE + d11::OBJADDR_OFFSET);
+        for _ in 0..word_count {
+            let v = D11.read32(D11_BASE + d11::OBJDATA_OFFSET);
+            if v != UCODE_POISON {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Loads `ucode` via `objaddr = 0x0300_0000` (`0x0004_86E8`), verifies EVERY word
+    /// via `OBJADDR_RINC`, and writes template RAM via `tplatewrptr`/`tplatewrdata`.
+    fn load_ucode_and_verify(
+        self,
+        img: &StagedImage<'_>,
+        tpl_offset: u32,
+    ) -> (D11Core<Loaded>, u32, u32, u32) {
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            d11::OBJADDR_AUTO_INC | ObjSel::Ucm.bits(),
+        );
+        let _ = D11.read32(D11_BASE + d11::OBJADDR_OFFSET);
+        for w in img.ucode {
+            D11.write32(D11_BASE + d11::OBJDATA_OFFSET, w.get());
+        }
+
+        // Full readback verification of every single 32-bit word.
+        D11.write32(
+            D11_BASE + d11::OBJADDR_OFFSET,
+            d11::OBJADDR_RINC | ObjSel::Ucm.bits(),
+        );
+        let _ = D11.read32(D11_BASE + d11::OBJADDR_OFFSET);
+        let mut mismatches = 0u32;
+        let mut first_bad = u32::MAX;
+        let mut w0_read = 0u32;
+        for (i, w) in img.ucode.iter().enumerate() {
+            let rb = D11.read32(D11_BASE + d11::OBJDATA_OFFSET);
+            if i == 0 {
+                w0_read = rb;
+            }
+            if rb != w.get() {
+                if first_bad == u32::MAX {
+                    first_bad = i as u32;
+                }
+                mismatches = mismatches.saturating_add(1);
+            }
+        }
+
+        if !img.tpl.is_empty() {
+            D11.write32(D11_BASE + d11::TPLATEWRPTR_OFFSET, tpl_offset);
+            for w in img.tpl {
+                D11.write32(D11_BASE + d11::TPLATEWRDATA_OFFSET, w.get());
+            }
+        }
+
+        (
+            D11Core {
+                _state: PhantomData,
+            },
+            w0_read,
+            mismatches,
+            first_bad,
+        )
+    }
+}
+
+impl D11Core<Loaded> {
+    /// Releases the D11 PSM matching stock `0x0004_A7AC`:
+    /// clears `macintstatus`, sets `maccontrol = IHR_EN | WAKE | INFRA | PSM_RUN`
+    /// (`0x0402_0402`), and polls `macintstatus` bit 0 (`MACSSPNDD`) up to 1 second.
+    fn start_psm(self) -> Result<D11Core<Running>, D11Error> {
+        D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
+        let mc = (MacControl::IHR_EN::SET
+            + MacControl::WAKE::SET
+            + MacControl::INFRA::SET
+            + MacControl::PSM_RUN::SET)
+            .value;
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
+
+        for _ in 0..100_000 {
+            if (D11.read32(D11_BASE + d11::MACINTSTATUS_OFFSET) & 1) != 0 {
+                return Ok(D11Core {
+                    _state: PhantomData,
+                });
+            }
+            delay_us(10);
+        }
+        Err(D11Error::PsmStartTimeout)
+    }
+}
+
+impl D11Core<Running> {
+    pub fn psmdebug(&self) -> u32 {
+        D11.read32(D11_BASE + d11::PSMDEBUG_OFFSET)
+    }
+
+    pub fn tsf_low(&self) -> u32 {
+        D11.read32(D11_BASE + d11::TSF_TIMERLOW_OFFSET)
+    }
+
+    pub fn maccontrol(&self) -> u32 {
+        D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
+    }
+}
+
+fn publish_report(rep: &mut D11Report) {
+    let dst = D11_REPORT_ADDR as *mut D11Report;
+    // Write body first, then magic last with dmb() so host polling sees a complete report.
+    let mut tmp = *rep;
+    tmp.magic = [0; 8];
+    unsafe {
+        ptr::write_volatile(dst, tmp);
+    }
+    dmb();
+    let magic_dst = dst as *mut [u8; 8];
+    unsafe {
+        ptr::write_volatile(magic_dst, D11_REPORT_MAGIC);
+    }
+    dmb();
+    rep.magic = D11_REPORT_MAGIC;
+}
+
+/// Runs Milestone 3 D11 bring-up, SHM/AMT self-tests, and (if staged at `0x0024_4000`)
+/// poisons ucode RAM, loads & verifies every word of `ucode`, writes `templateram`,
+/// starts PSM matching stock `0x4A7AC`, and returns the live `Running` handle.
+///
+/// # Safety
+/// Must be called only once.
+pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Running>>, D11Error> {
+    let mut rep = D11Report {
+        ucode_first_bad_idx: U32::new(u32::MAX),
+        ..D11Report::default()
+    };
+
+    let core_rst = match unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN) } {
+        Ok(c) => c,
+        Err(e) => {
+            rep.state = U32::new(0xE001);
+            rep.err_code = U32::new(e as u32);
+            publish_report(&mut rep);
+            return Err(e);
+        }
+    };
+
+    let mut core_clk = match core_rst.enable_clocks() {
+        Ok(c) => c,
+        Err(e) => {
+            rep.state = U32::new(0xE002);
+            rep.err_code = U32::new(e as u32);
+            publish_report(&mut rep);
+            return Err(e);
+        }
+    };
+
+    rep.clk_ctl_st = U32::new(D11.read32(D11_BASE + d11::CLK_CTL_ST_OFFSET));
+    rep.machwcap = U32::new(D11.read32(D11_BASE + d11::MACHWCAP_OFFSET));
+    rep.phyversion = U32::new(D11.read16(D11_BASE + d11::PHYVERSION_OFFSET) as u32);
+    rep.phydebug = U32::new(D11.read32(D11_BASE + d11::PHYDEBUG_OFFSET));
+
+    // SHM 16-bit read/write round-trip while PSM is stopped.
+    if let Ok(off) = ShmOffset::try_from(d11::SHM_SELFTEST_OFF) {
+        ObjMem::write_shm16(off, 0xA55A);
+        let shm_rb = ObjMem::read_shm16(off);
+        ObjMem::write_shm16(off, 0x0000);
+        rep.shm_test_ok = U32::new(u32::from(shm_rb == 0xA55A));
+    }
+
+    // AMT slot 0 8-byte read/write round-trip, then clear slot so no stale MAC persists.
+    if let Ok(slot0) = AmtSlot::try_from(0) {
+        let mac_lo = 0x5545_4302u32;
+        let mac_hi_attr = 0x8001_0100u32;
+        core_clk.write_amt(slot0, mac_lo, mac_hi_attr);
+        let (rb_lo, rb_hi) = core_clk.read_amt(slot0);
+        core_clk.write_amt(slot0, 0, 0);
+        rep.amt_rb_mac_lo = U32::new(rb_lo);
+        rep.amt_rb_mac_hi_attr = U32::new(rb_hi);
+        rep.amt_test_ok = U32::new(u32::from(rb_lo == mac_lo && rb_hi == mac_hi_attr));
+    }
+
+    // Template RAM base from ChipCommon PMU chipctl reg 4 bits[25:16] << 8
+    // (ccrev 51 takes `FUN_0001_3210` in Ghidra `0x0021_F0E4`, mask 0x03FF_0000).
+    CHIPCOMMON.write32(
+        CC_BASE + chipcommon::CHIPCTL_ADDR_OFFSET,
+        chipcommon::PMU_CHIPCTL_TPL_REG,
+    );
+    let chipctl4 = CHIPCOMMON.read32(CC_BASE + chipcommon::CHIPCTL_DATA_OFFSET);
+    let tpl_offset = ((chipctl4 & 0x03FF_0000) >> 16) << 8;
+    rep.tpl_offset = U32::new(tpl_offset);
+
+    let img = match take_staged_image(tpl_offset) {
+        Ok(i) => i,
+        Err(D11Error::NoStage) => {
+            rep.state = U32::new(1);
+            rep.err_code = U32::new(D11Error::NoStage as u32);
+            publish_report(&mut rep);
+            return Ok(None);
+        }
+        Err(e) => {
+            rep.state = U32::new(0xE004);
+            rep.err_code = U32::new(e as u32);
+            publish_report(&mut rep);
+            return Err(e);
+        }
+    };
+
+    let poison_ok = core_clk.poison_and_verify_ucode(img.ucode.len());
+    rep.poison_ok = U32::new(u32::from(poison_ok));
+
+    let w0_wrote = img.ucode[0].get();
+    let (loaded, w0_read, mismatches, first_bad) = core_clk.load_ucode_and_verify(&img, tpl_offset);
+    rep.ucode_bytes = U32::new((img.ucode.len() * 4) as u32);
+    rep.ucode_w0_wrote = U32::new(w0_wrote);
+    rep.ucode_w0_read = U32::new(w0_read);
+    rep.ucode_rb_ok = U32::new(u32::from(w0_read == w0_wrote && mismatches == 0));
+    rep.ucode_mismatches = U32::new(mismatches);
+    rep.ucode_first_bad_idx = U32::new(first_bad);
+    rep.tpl_bytes = U32::new((img.tpl.len() * 4) as u32);
+
+    let running = match loaded.start_psm() {
+        Ok(r) => r,
+        Err(e) => {
+            rep.state = U32::new(0xE005);
+            rep.err_code = U32::new(e as u32);
+            publish_report(&mut rep);
+            return Err(e);
+        }
+    };
+
+    rep.psmdebug_0 = U32::new(running.psmdebug());
+    rep.tsf_0 = U32::new(running.tsf_low());
+    delay_us(200);
+    rep.psmdebug_1 = U32::new(running.psmdebug());
+    rep.tsf_1 = U32::new(running.tsf_low());
+    rep.maccontrol = U32::new(running.maccontrol());
+    if let Ok(maj) = ShmOffset::try_from(d11::SHM_BOM_REV_MAJOR) {
+        rep.bom_rev_major = U32::new(ObjMem::read_shm16(maj) as u32);
+    }
+    if let Ok(min) = ShmOffset::try_from(d11::SHM_BOM_REV_MINOR) {
+        rep.bom_rev_minor = U32::new(ObjMem::read_shm16(min) as u32);
+    }
+    if let Ok(dbg) = ShmOffset::try_from(d11::SHM_UCODE_DBGST) {
+        rep.ucode_dbgst = U32::new(ObjMem::read_shm16(dbg) as u32);
+    }
+    rep.state = U32::new(2);
+    publish_report(&mut rep);
+    Ok(Some(running))
+}

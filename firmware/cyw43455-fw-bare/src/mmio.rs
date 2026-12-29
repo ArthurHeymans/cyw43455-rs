@@ -39,6 +39,17 @@ impl RegisterWindow {
     }
 
     #[inline]
+    pub fn read16(&self, address: usize) -> u16 {
+        unsafe { self.checked::<u16>(address).read_volatile() }
+    }
+
+    /// Writes a non-DMA 16-bit control/data register.
+    #[inline]
+    pub fn write16(&self, address: usize, value: u16) {
+        unsafe { self.checked::<u16>(address).write_volatile(value) }
+    }
+
+    #[inline]
     pub fn read32(&self, address: usize) -> u32 {
         unsafe { self.checked::<u32>(address).read_volatile() }
     }

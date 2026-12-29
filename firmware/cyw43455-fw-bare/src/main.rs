@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod d11;
 mod dma64;
 mod erom;
 mod exception;
@@ -67,7 +68,7 @@ fn enable_cycle_counter() {
     }
 }
 
-fn read_pmccntr() -> u32 {
+pub(crate) fn read_pmccntr() -> u32 {
     let val: u32;
     unsafe {
         asm!("mrc p15, 0, {v}, c9, c13, 0", v = out(reg) val, options(nomem, nostack, preserves_flags));
@@ -137,6 +138,10 @@ pub extern "C" fn rust_main() -> ! {
         Err(_) => halt_always!(0xD001),
     };
     append_log(unsafe { &mut *tel_ptr }, b"DMA64 ready, F2_READY set\n");
+
+    // Milestone 3: bring up D11 MAC core, test SHM/AMT, and boot staged ucode if present.
+    let _d11_running = unsafe { d11::bring_up_and_report() };
+    append_log(unsafe { &mut *tel_ptr }, b"D11 bring-up done\n");
 
     let mut beat = 0u32;
     let mut hi = 0u32;

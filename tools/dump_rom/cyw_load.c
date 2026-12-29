@@ -26,19 +26,25 @@
 
 #define CC_BASE         0x18000000u
 #define CC_EROMPTR      0x180000FCu
+#define D11_BASE        0x18001000u
 #define SDIO_BASE       0x18004000u
 #define BCMA_IOCTL      0x408u
 #define BCMA_RESET_CTL  0x800u
 #define BCMA_IOCTL_CLK  0x1u
 #define BCMA_IOCTL_FGC  0x2u
 #define BCMA_IOCTL_CPUHALT 0x20u
-#define D11_IOCTL_PHYRESET    0x04u
-#define D11_IOCTL_PHYCLOCKEN  0x08u
+#define D11_IOCTL_PHYCLOCKEN  0x04u
+#define D11_IOCTL_PHYRESET    0x08u
 #define BCMA_RESET_RST  0x1u
 
 #define RAM_BASE        0x00198000u
+#define DMA_RING_BASE   0x00230000u
+#define UCODE_STAGE     0x00244000u
+#define UCODE_STAGE_MAX 0x00018000u
 #define TEL_BASE        0x0025F000u
+#define D11_REP_BASE    0x0025F400u
 #define TEL_SIZE        1024u
+#define D11_REP_SIZE    128u
 
 #define TEL_OFF_VER         8u
 #define TEL_OFF_STATE       12u
@@ -60,6 +66,9 @@ module_param(fw_name, charp, 0444);
 
 static int test_mode;
 module_param(test_mode, int, 0444);
+
+static bool load_ucode = true;
+module_param(load_ucode, bool, 0444);
 
 struct load_ctx {
 	struct sdio_func *func1;
@@ -304,6 +313,147 @@ static void dump_sdio_regs(struct load_ctx *ctx, const char *tag)
 		bp_read32(ctx, SDIO_BASE + 0x22c, &err),
 		bp_read32(ctx, SDIO_BASE + 0x230, &err),
 		bp_read32(ctx, SDIO_BASE + 0x234, &err));
+}
+
+static void dump_d11_regs(struct load_ctx *ctx, const char *tag)
+{
+	int err = 0;
+	u32 rst, ioctl;
+
+	if (!ctx->d11_wrap)
+		return;
+	rst = bp_read32(ctx, ctx->d11_wrap + BCMA_RESET_CTL, &err);
+	if (err)
+		return;
+	ioctl = bp_read32(ctx, ctx->d11_wrap + BCMA_IOCTL, &err);
+	if (err)
+		return;
+	if (rst & BCMA_RESET_RST) {
+		pr_info("cyw_load: [%s-d11] in reset (rst=0x%x ioctl=0x%x)\n", tag, rst, ioctl);
+		return;
+	}
+	pr_info("cyw_load: [%s-d11] active (rst=0x%x ioctl=0x%x mc=0x%08x clk=0x%08x)\n",
+		tag, rst, ioctl,
+		bp_read32(ctx, D11_BASE + 0x120, &err),
+		bp_read32(ctx, D11_BASE + 0x1e0, &err));
+}
+
+static int stage_ucode_if_present(struct load_ctx *ctx)
+{
+	const struct firmware *uc = NULL, *tpl = NULL;
+	u8 zeros[16] = { 0 };
+	u8 hdr[16];
+	size_t tpl_sz = 0, total;
+	int err;
+
+	/* Always clear the staging header first so stale images can never be reused. */
+	err = bp_rw(ctx, true, UCODE_STAGE, zeros, sizeof(zeros));
+	if (err)
+		return err;
+
+	if (!load_ucode)
+		return 0;
+
+	err = request_firmware(&uc, "cyw43455-ucode.bin", &ctx->func1->dev);
+	if (err) {
+		pr_info("cyw_load: no cyw43455-ucode.bin (%d); skipping ucode stage\n", err);
+		return 0;
+	}
+	if (request_firmware(&tpl, "cyw43455-tpl.bin", &ctx->func1->dev) == 0)
+		tpl_sz = tpl->size;
+
+	if (uc->size < 4 || (uc->size & 3) || (tpl_sz & 3) ||
+	    uc->size > UCODE_STAGE_MAX || tpl_sz > UCODE_STAGE_MAX) {
+		err = -EINVAL;
+		goto out_rel;
+	}
+	total = sizeof(hdr) + uc->size + tpl_sz;
+	if (total > UCODE_STAGE_MAX) {
+		err = -EFBIG;
+		goto out_rel;
+	}
+
+	/* Write payload BEFORE header/magic so a partial copy never looks valid. */
+	err = bp_rw(ctx, true, UCODE_STAGE + sizeof(hdr), (u8 *)uc->data, uc->size);
+	if (!err && tpl)
+		err = bp_rw(ctx, true, UCODE_STAGE + sizeof(hdr) + uc->size, (u8 *)tpl->data, tpl_sz);
+	if (err)
+		goto out_rel;
+
+	memcpy(hdr, "CYWUCOD1", 8);
+	put_unaligned_le32((u32)uc->size, hdr + 8);
+	put_unaligned_le32((u32)tpl_sz, hdr + 12);
+	err = bp_rw(ctx, true, UCODE_STAGE, hdr, sizeof(hdr));
+	if (!err)
+		pr_info("cyw_load: staged ucode=%zu tpl=%zu @0x%08x\n", uc->size, tpl_sz, UCODE_STAGE);
+
+out_rel:
+	if (tpl)
+		release_firmware(tpl);
+	release_firmware(uc);
+	return err;
+}
+
+static int wait_and_check_d11_report(struct load_ctx *ctx)
+{
+	u8 buf[D11_REP_SIZE];
+	int i, err = -ETIMEDOUT;
+	u32 state, err_code, shm_ok, amt_ok, poison_ok, rb_ok, mismatches;
+
+	for (i = 0; i < 150; i++) {
+		if (!bp_rw(ctx, false, D11_REP_BASE, buf, sizeof(buf)) &&
+		    memcmp(buf, "CYWD11R1", 8) == 0) {
+			err = 0;
+			break;
+		}
+		msleep(10);
+	}
+	if (err) {
+		pr_err("cyw_load: [d11-rs] timed out waiting for CYWD11R1\n");
+		return err;
+	}
+
+	state = get_unaligned_le32(buf + 8);
+	err_code = get_unaligned_le32(buf + 12);
+	shm_ok = get_unaligned_le32(buf + 36);
+	amt_ok = get_unaligned_le32(buf + 40);
+	rb_ok = get_unaligned_le32(buf + 48);
+	poison_ok = get_unaligned_le32(buf + 104);
+	mismatches = get_unaligned_le32(buf + 108);
+
+	pr_info("cyw_load: [d11-rs] magic=%.8s state=0x%x err=%u clk=0x%08x cap=0x%08x phyv=0x%04x pdbg=0x%08x mc=0x%08x\n",
+		buf, state, err_code,
+		get_unaligned_le32(buf + 16),
+		get_unaligned_le32(buf + 20),
+		get_unaligned_le32(buf + 24),
+		get_unaligned_le32(buf + 28),
+		get_unaligned_le32(buf + 32));
+	pr_info("cyw_load: [d11-rs] shm_ok=%u amt_ok=%u poison_ok=%u ucode=%uB rb_ok=%u mismatches=%u first_bad=0x%x tpl=0x%x/%uB\n",
+		shm_ok, amt_ok, poison_ok,
+		get_unaligned_le32(buf + 44),
+		rb_ok, mismatches,
+		get_unaligned_le32(buf + 112),
+		get_unaligned_le32(buf + 52),
+		get_unaligned_le32(buf + 56));
+	pr_info("cyw_load: [d11-rs] psm=0x%08x->0x%08x tsf=0x%08x->0x%08x rev=%u.%u dbgst=0x%04x\n",
+		get_unaligned_le32(buf + 60),
+		get_unaligned_le32(buf + 64),
+		get_unaligned_le32(buf + 68),
+		get_unaligned_le32(buf + 72),
+		get_unaligned_le32(buf + 76),
+		get_unaligned_le32(buf + 80),
+		get_unaligned_le32(buf + 84));
+
+	if (shm_ok != 1 || amt_ok != 1)
+		return -EIO;
+	if (load_ucode) {
+		if (state != 2 || err_code != 0 || poison_ok != 1 || rb_ok != 1 || mismatches != 0)
+			return -EIO;
+	} else {
+		if (state != 1 || err_code != 3)
+			return -EIO;
+	}
+	return 0;
 }
 
 static ssize_t read_tel1(struct file *f, char __user *buf, size_t len, loff_t *ppos)
@@ -614,7 +764,7 @@ static int start_bare(struct load_ctx *ctx)
 		pr_err("cyw_load: request_firmware(%s) err=%d\n", fw_name, err);
 		return err;
 	}
-	if (fw->size < 4 || fw->size > (TEL_BASE - RAM_BASE)) {
+	if (fw->size < 4 || fw->size > (DMA_RING_BASE - RAM_BASE)) {
 		pr_err("cyw_load: invalid fw size %zu\n", fw->size);
 		release_firmware(fw);
 		return -EINVAL;
@@ -666,6 +816,7 @@ static int start_bare(struct load_ctx *ctx)
 	}
 
 	dump_sdio_regs(ctx, "stock-pre");
+	dump_d11_regs(ctx, "stock-pre");
 	err = hold_passive(ctx);
 	if (err) {
 		pr_err("cyw_load: hold_passive err=%d\n", err);
@@ -678,9 +829,16 @@ static int start_bare(struct load_ctx *ctx)
 			goto err_dis;
 		}
 		err = bp_rw(ctx, true, TEL_BASE, zeros, TEL_SIZE);
+		if (!err)
+			err = bp_rw(ctx, true, D11_REP_BASE, zeros, D11_REP_SIZE);
 		kfree(zeros);
 		if (err)
 			goto err_dis;
+	}
+	err = stage_ucode_if_present(ctx);
+	if (err) {
+		pr_err("cyw_load: stage_ucode_if_present err=%d\n", err);
+		goto err_dis;
 	}
 
 	err = bp_rw(ctx, true, RAM_BASE, (u8 *)fw->data, fw->size);
@@ -702,18 +860,31 @@ static int start_bare(struct load_ctx *ctx)
 	}
 
 	release_cr4_reset(ctx);
-	msleep(100);
-	err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
-	pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x\n",
-		err, ctx->tel1,
-		get_unaligned_le32(ctx->tel1 + TEL_OFF_VER),
-		get_unaligned_le32(ctx->tel1 + TEL_OFF_STATE),
-		get_unaligned_le32(ctx->tel1 + TEL_OFF_SCTLR),
-		get_unaligned_le32(ctx->tel1 + TEL_OFF_BEAT),
-		get_unaligned_le32(ctx->tel1 + TEL_OFF_INTSTATUS));
-	if (err || memcmp(ctx->tel1, "CYW43RS1", 8) != 0) {
-		err = -EIO;
-		goto err_dis;
+	{
+		int d11_err = wait_and_check_d11_report(ctx);
+		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
+		pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x exc=%u pc=0x%x lr=0x%x spsr=0x%x dfsr=0x%x dfar=0x%x\n",
+			err, ctx->tel1,
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_VER),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_STATE),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_SCTLR),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_BEAT),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_INTSTATUS),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_EXC_KIND),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_EXC_PC),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_EXC_LR),
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_EXC_SPSR),
+			get_unaligned_le32(ctx->tel1 + 392),
+			get_unaligned_le32(ctx->tel1 + 396));
+		if (err || memcmp(ctx->tel1, "CYW43RS1", 8) != 0) {
+			err = -EIO;
+			goto err_dis;
+		}
+		if (d11_err) {
+			pr_err("cyw_load: D11 verification failed (%d)\n", d11_err);
+			err = d11_err;
+			goto err_dis;
+		}
 	}
 
 	test_err = run_f2_stress(ctx);

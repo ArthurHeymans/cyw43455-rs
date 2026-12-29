@@ -34,12 +34,17 @@ pub mod chipcommon {
     pub const CORECONTROL_OFFSET: usize = 0x008;
     pub const UART0_OFFSET: usize = 0x300;
     pub const EROMPTR_OFFSET: usize = 0x0FC;
+    pub const CHIPCTL_ADDR_OFFSET: usize = 0x650;
+    pub const CHIPCTL_DATA_OFFSET: usize = 0x654;
+    /// `chipcontrol` register index holding template RAM base (`bits[25:16] << 8`).
+    pub const PMU_CHIPCTL_TPL_REG: u32 = 4;
 }
 
 /// AXI/BCMA wrapper offsets (relative to a core's `wrapbase`).
 pub mod bcma {
     pub const IOCTL_OFFSET: usize = 0x408;
     pub const RESET_CTL_OFFSET: usize = 0x800;
+    pub const RESET_STATUS_OFFSET: usize = 0x804;
 }
 
 /// SDIO device core (`0x18004000`, `rev 21`) register offsets.
@@ -98,12 +103,48 @@ pub mod dma64 {
     pub const DESC_SIZE: usize = 16;
 }
 
-/// D11 MAC core register offsets.
+/// D11 MAC core register offsets (`0x1800_1000`, `corerev 54`).
 pub mod d11 {
     pub const MACCONTROL_OFFSET: usize = 0x120;
+    pub const MACCOMMAND_OFFSET: usize = 0x124;
+    pub const MACINTSTATUS_OFFSET: usize = 0x128;
+    pub const MACINTMASK_OFFSET: usize = 0x12C;
+    pub const TPLATEWRPTR_OFFSET: usize = 0x130;
+    pub const TPLATEWRDATA_OFFSET: usize = 0x134;
+    pub const PSMDEBUG_OFFSET: usize = 0x154;
+    pub const PHYDEBUG_OFFSET: usize = 0x158;
+    pub const MACHWCAP_OFFSET: usize = 0x15C;
+    pub const OBJADDR_OFFSET: usize = 0x160;
+    pub const OBJDATA_OFFSET: usize = 0x164;
+    pub const OBJDATA_HI_OFFSET: usize = 0x166;
+    pub const TSF_TIMERLOW_OFFSET: usize = 0x180;
+    pub const TSF_TIMERHIGH_OFFSET: usize = 0x184;
+    pub const CLK_CTL_ST_OFFSET: usize = 0x1E0;
+    pub const PHYVERSION_OFFSET: usize = 0x3E0;
     pub const PSM_MACCONTROL_H_OFFSET: usize = 0x482;
     pub const TXE_CTL_OFFSET: usize = 0x500;
     pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
+
+    /// BCMA wrapper IOCTL flags for D11 (`0x1810_1408`).
+    pub const IOCTL_PHYCLOCKEN: u32 = 0x04;
+    pub const IOCTL_PHYRESET: u32 = 0x08;
+
+    /// `objaddr` (`+0x160`) selectors and auto-increment flags.
+    pub const OBJADDR_UCM_SEL: u32 = 0x0000_0000;
+    pub const OBJADDR_SHM_SEL: u32 = 0x0001_0000;
+    pub const OBJADDR_SCR_SEL: u32 = 0x0002_0000;
+    pub const OBJADDR_IHR_SEL: u32 = 0x0003_0000;
+    pub const OBJADDR_AMT_SEL: u32 = 0x0004_0000;
+    pub const OBJADDR_WINC: u32 = 0x0100_0000;
+    pub const OBJADDR_RINC: u32 = 0x0200_0000;
+    pub const OBJADDR_AUTO_INC: u32 = 0x0300_0000;
+
+    /// Key PSM shared-memory (SHM) byte offsets.
+    pub const SHM_BOM_REV_MAJOR: u32 = 0x00;
+    pub const SHM_BOM_REV_MINOR: u32 = 0x02;
+    pub const SHM_UCODE_DBGST: u32 = 0x40;
+    /// Safe scratch byte offset for SHM round-trip self-test (while PSM is stopped).
+    pub const SHM_SELFTEST_OFF: u32 = 0x20;
 }
 
 register_bitfields! [u32,
@@ -309,9 +350,24 @@ register_bitfields! [u32,
         DISCARD_PMQ OFFSET(30) NUMBITS(1) [],
         GMODE OFFSET(31) NUMBITS(1) [],
     ],
+    /// D11 `clk_ctl_st` (`0x1E0`).
+    pub D11ClkCtlSt [
+        REQ_HT OFFSET(4) NUMBITS(1) [],
+        REQ_D11PLL OFFSET(8) NUMBITS(1) [],
+        REQ_PHYPLL OFFSET(9) NUMBITS(1) [],
+        AVAIL_HT OFFSET(17) NUMBITS(1) [],
+        AVAIL_D11PLL OFFSET(24) NUMBITS(1) [],
+        AVAIL_PHYPLL OFFSET(25) NUMBITS(1) [],
+    ],
 ];
 
 register_bitfields! [u16,
+    /// D11 `phyversion` (`0x3E0`). Stock reads `phyversion & 0xFF` for rev (`0x14` = 20).
+    pub PhyVersion [
+        REV OFFSET(0) NUMBITS(8) [],
+        TYPE OFFSET(8) NUMBITS(4) [],
+        ANALOG OFFSET(12) NUMBITS(4) [],
+    ],
     /// Upper half of D11 `maccontrol` as seen by the PSM (`0x482`, `spr041`).
     pub PsmMacControlH [
         BIGEND OFFSET(0) NUMBITS(1) [],
