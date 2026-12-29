@@ -26,30 +26,55 @@
 
 #define CC_BASE         0x18000000u
 #define CC_EROMPTR      0x180000FCu
+#define SDIO_BASE       0x18004000u
 #define BCMA_IOCTL      0x408u
 #define BCMA_RESET_CTL  0x800u
 #define BCMA_IOCTL_CLK  0x1u
 #define BCMA_IOCTL_FGC  0x2u
 #define BCMA_IOCTL_CPUHALT 0x20u
+#define D11_IOCTL_PHYRESET    0x04u
+#define D11_IOCTL_PHYCLOCKEN  0x08u
 #define BCMA_RESET_RST  0x1u
 
 #define RAM_BASE        0x00198000u
 #define TEL_BASE        0x0025F000u
 #define TEL_SIZE        1024u
 
+#define TEL_OFF_VER         8u
+#define TEL_OFF_STATE       12u
+#define TEL_OFF_BEAT        16u
+#define TEL_OFF_EXC_KIND    20u
+#define TEL_OFF_SCTLR       48u
+#define TEL_OFF_EXC_PC      384u
+#define TEL_OFF_EXC_LR      388u
+#define TEL_OFF_INTSTATUS   412u
+#define TEL_OFF_RX_FRAMES   416u
+#define TEL_OFF_TX_FRAMES   420u
+#define TEL_OFF_RX_ERRORS   424u
+#define TEL_OFF_EXC_SPSR    712u
+#define TEL_OFF_DMA_ERRS    716u
+#define TEL_OFF_RX_DROPPED  720u
+
 static char *fw_name = "cyw43455-rs-bare.bin";
 module_param(fw_name, charp, 0444);
 
+static int test_mode;
+module_param(test_mode, int, 0444);
+
 struct load_ctx {
-	struct sdio_func *func;
+	struct sdio_func *func1;
+	struct sdio_func *func2;
 	u32 sbwad;
 	u32 cr4_wrap;
+	u32 d11_wrap;
 	u8 *tel1;
 	u8 *tel2;
+	u8 *echo_rx;
+	int echo_len;
 	struct dentry *dir;
 };
 
-static struct load_ctx *g_ctx;
+static struct load_ctx g_ctx;
 
 static int bp_set_window(struct load_ctx *ctx, u32 addr)
 {
@@ -62,7 +87,7 @@ static int bp_set_window(struct load_ctx *ctx, u32 addr)
 
 	v = bar0 >> 8;
 	for (i = 0; i < 3 && !err; i++, v >>= 8)
-		sdio_writeb(ctx->func, v & 0xff, SBSDIO_FUNC1_SBADDRLOW + i, &err);
+		sdio_writeb(ctx->func1, v & 0xff, SBSDIO_FUNC1_SBADDRLOW + i, &err);
 
 	if (!err)
 		ctx->sbwad = bar0;
@@ -76,7 +101,7 @@ static u32 bp_read32(struct load_ctx *ctx, u32 addr, int *err)
 
 	ret = bp_set_window(ctx, addr);
 	if (!ret)
-		val = sdio_readl(ctx->func, (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG, &ret);
+		val = sdio_readl(ctx->func1, (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG, &ret);
 	if (err)
 		*err = ret;
 	return val;
@@ -86,7 +111,7 @@ static int bp_write32(struct load_ctx *ctx, u32 addr, u32 val)
 {
 	int ret = bp_set_window(ctx, addr);
 	if (!ret)
-		sdio_writel(ctx->func, val, (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG, &ret);
+		sdio_writel(ctx->func1, val, (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG, &ret);
 	return ret;
 }
 
@@ -116,9 +141,9 @@ static int bp_rw(struct load_ctx *ctx, bool write, u32 addr, u8 *buf, size_t len
 		if (write) {
 			memset(bounce, 0, aligned);
 			memcpy(bounce, buf + off, chunk);
-			err = sdio_memcpy_toio(ctx->func, sdaddr | SBSDIO_SB_ACCESS_2_4B_FLAG, bounce, aligned);
+			err = sdio_memcpy_toio(ctx->func1, sdaddr | SBSDIO_SB_ACCESS_2_4B_FLAG, bounce, aligned);
 		} else {
-			err = sdio_memcpy_fromio(ctx->func, bounce, sdaddr | SBSDIO_SB_ACCESS_2_4B_FLAG, aligned);
+			err = sdio_memcpy_fromio(ctx->func1, bounce, sdaddr | SBSDIO_SB_ACCESS_2_4B_FLAG, aligned);
 			if (!err)
 				memcpy(buf + off, bounce, chunk);
 		}
@@ -130,7 +155,7 @@ static int bp_rw(struct load_ctx *ctx, bool write, u32 addr, u8 *buf, size_t len
 	return err;
 }
 
-static u32 find_cr4_wrap(struct load_ctx *ctx, u32 erom)
+static void find_wraps(struct load_ctx *ctx, u32 erom)
 {
 	u32 p = erom;
 	int i, err = 0;
@@ -158,14 +183,16 @@ static u32 find_cr4_wrap(struct load_ctx *ctx, u32 erom)
 			if (err || ak == 0xf || ak == 0x1)
 				break;
 			p += 4;
-			if (ak == 0x5) {
+			if ((ak & 0x7) == 0x5) {
 				u32 stype = (aw >> 6) & 0x3;
 				u32 sz = (aw >> 4) & 0x3;
 				u32 abase = aw & 0xfffff000u;
+				if (ak & 0x8)
+					p += 4;
 				if (sz == 0x3) {
 					u32 sw = bp_read32(ctx, p, &err);
 					p += 4;
-					if (sw & 1)
+					if (sw & 0x8)
 						p += 4;
 				}
 				if ((stype == 2 || stype == 3) && !wrap)
@@ -173,21 +200,40 @@ static u32 find_cr4_wrap(struct load_ctx *ctx, u32 erom)
 			}
 		}
 		if (id == 0x83e)
-			return wrap;
+			ctx->cr4_wrap = wrap;
+		else if (id == 0x812 && !ctx->d11_wrap)
+			ctx->d11_wrap = wrap;
 	}
-	return 0;
 }
 
-static ssize_t read_tel1(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+static int core_disable(struct load_ctx *ctx, u32 wrap, u32 prereset, u32 reset)
 {
-	return simple_read_from_buffer(buf, len, ppos, g_ctx->tel1, TEL_SIZE);
+	int i, err = 0;
+	u32 rst;
+
+	if (!wrap)
+		return -ENODEV;
+	rst = bp_read32(ctx, wrap + BCMA_RESET_CTL, &err);
+	if (err)
+		return err;
+	if (rst & BCMA_RESET_RST)
+		return 0;
+	bp_write32(ctx, wrap + BCMA_IOCTL, prereset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK);
+	bp_read32(ctx, wrap + BCMA_IOCTL, &err);
+	usleep_range(10, 20);
+	bp_write32(ctx, wrap + BCMA_RESET_CTL, BCMA_RESET_RST);
+	for (i = 0; i < 30; i++) {
+		rst = bp_read32(ctx, wrap + BCMA_RESET_CTL, &err);
+		if (!err && (rst & BCMA_RESET_RST))
+			break;
+		usleep_range(10, 20);
+	}
+	if (!(rst & BCMA_RESET_RST))
+		return -ETIMEDOUT;
+	bp_write32(ctx, wrap + BCMA_IOCTL, reset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK);
+	bp_read32(ctx, wrap + BCMA_IOCTL, &err);
+	return err;
 }
-static ssize_t read_tel2(struct file *f, char __user *buf, size_t len, loff_t *ppos)
-{
-	return simple_read_from_buffer(buf, len, ppos, g_ctx->tel2, TEL_SIZE);
-}
-static const struct file_operations tel1_fops = { .owner = THIS_MODULE, .read = read_tel1, .llseek = default_llseek };
-static const struct file_operations tel2_fops = { .owner = THIS_MODULE, .read = read_tel2, .llseek = default_llseek };
 
 static void cr4_resetcore(struct load_ctx *ctx, u32 prereset, u32 reset, u32 postreset)
 {
@@ -217,11 +263,13 @@ static void cr4_resetcore(struct load_ctx *ctx, u32 prereset, u32 reset, u32 pos
 	bp_read32(ctx, ctx->cr4_wrap + BCMA_IOCTL, &err);
 }
 
-static void hold_cr4_reset(struct load_ctx *ctx)
+static int hold_passive(struct load_ctx *ctx)
 {
 	int err = 0;
 	u32 val = bp_read32(ctx, ctx->cr4_wrap + BCMA_IOCTL, &err) & BCMA_IOCTL_CPUHALT;
 	cr4_resetcore(ctx, val, BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT);
+	/* Keep D11 disabled so it cannot DMA into our SRAM rings. */
+	return core_disable(ctx, ctx->d11_wrap, D11_IOCTL_PHYRESET | D11_IOCTL_PHYCLOCKEN, D11_IOCTL_PHYCLOCKEN);
 }
 
 static void release_cr4_reset(struct load_ctx *ctx)
@@ -229,148 +277,530 @@ static void release_cr4_reset(struct load_ctx *ctx)
 	cr4_resetcore(ctx, BCMA_IOCTL_CPUHALT, 0, 0);
 }
 
-static int load_probe(struct sdio_func *func, const struct sdio_device_id *id)
+static void dump_sdio_regs(struct load_ctx *ctx, const char *tag)
 {
-	struct load_ctx *ctx;
+	int err = 0;
+	pr_info("cyw_load: [%s] cc=0x%08x cs=0x%08x is=0x%08x him=0x%08x im=0x%08x hmb=0x%08x\n",
+		tag,
+		bp_read32(ctx, SDIO_BASE + 0x00, &err),
+		bp_read32(ctx, SDIO_BASE + 0x04, &err),
+		bp_read32(ctx, SDIO_BASE + 0x20, &err),
+		bp_read32(ctx, SDIO_BASE + 0x24, &err),
+		bp_read32(ctx, SDIO_BASE + 0x28, &err),
+		bp_read32(ctx, SDIO_BASE + 0x44, &err));
+	pr_info("cyw_load: [%s] xmt0 ctrl=0x%08x ptr=0x%08x lo=0x%08x hi=0x%08x s0=0x%08x s1=0x%08x\n",
+		tag,
+		bp_read32(ctx, SDIO_BASE + 0x200, &err),
+		bp_read32(ctx, SDIO_BASE + 0x204, &err),
+		bp_read32(ctx, SDIO_BASE + 0x208, &err),
+		bp_read32(ctx, SDIO_BASE + 0x20c, &err),
+		bp_read32(ctx, SDIO_BASE + 0x210, &err),
+		bp_read32(ctx, SDIO_BASE + 0x214, &err));
+	pr_info("cyw_load: [%s] rcv0 ctrl=0x%08x ptr=0x%08x lo=0x%08x hi=0x%08x s0=0x%08x s1=0x%08x\n",
+		tag,
+		bp_read32(ctx, SDIO_BASE + 0x220, &err),
+		bp_read32(ctx, SDIO_BASE + 0x224, &err),
+		bp_read32(ctx, SDIO_BASE + 0x228, &err),
+		bp_read32(ctx, SDIO_BASE + 0x22c, &err),
+		bp_read32(ctx, SDIO_BASE + 0x230, &err),
+		bp_read32(ctx, SDIO_BASE + 0x234, &err));
+}
+
+static ssize_t read_tel1(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	return simple_read_from_buffer(buf, len, ppos, g_ctx.tel1, TEL_SIZE);
+}
+static ssize_t read_tel2(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	return simple_read_from_buffer(buf, len, ppos, g_ctx.tel2, TEL_SIZE);
+}
+static ssize_t read_echo(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	return simple_read_from_buffer(buf, len, ppos, g_ctx.echo_rx, max(0, g_ctx.echo_len));
+}
+static const struct file_operations tel1_fops = { .owner = THIS_MODULE, .read = read_tel1, .llseek = default_llseek };
+static const struct file_operations tel2_fops = { .owner = THIS_MODULE, .read = read_tel2, .llseek = default_llseek };
+static const struct file_operations echo_fops = { .owner = THIS_MODULE, .read = read_echo, .llseek = default_llseek };
+
+static int f2_send_sdpcm(struct load_ctx *ctx, u8 *tx, u8 seq, u8 ch, const u8 *payload, size_t plen)
+{
+	u16 flen = (u16)(12 + plen);
+	u16 faligned = (flen + 3) & ~3u;
+	int err;
+
+	memset(tx, 0, faligned);
+	put_unaligned_le16(flen, tx + 0);
+	put_unaligned_le16((u16)~flen, tx + 2);
+	tx[4] = seq;
+	tx[5] = ch;
+	tx[6] = 0;
+	tx[7] = 12;
+	memcpy(tx + 12, payload, plen);
+
+	err = bp_set_window(ctx, SDIO_BASE);
+	if (err)
+		return err;
+	return sdio_writesb(ctx->func2,
+			    (SDIO_BASE & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG,
+			    tx, faligned);
+}
+
+static int f2_wait_tx_count(struct load_ctx *ctx, u32 target)
+{
+	int j, err;
+	for (j = 0; j < 100; j++) {
+		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
+		if (err)
+			return err;
+		if (get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES) >= target)
+			return 0;
+		usleep_range(200, 500);
+	}
+	return -ETIMEDOUT;
+}
+
+static int f2_recv_sdpcm(struct load_ctx *ctx, u8 *rx, size_t read_len)
+{
+	int err = bp_set_window(ctx, SDIO_BASE);
+	if (err)
+		return err;
+	return sdio_readsb(ctx->func2, rx,
+			   (SDIO_BASE & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG,
+			   read_len);
+}
+
+static bool verify_echo_buf(const u8 *rx, u16 flen, const u8 *expected, size_t plen)
+{
+	return get_unaligned_le16(rx + 0) == flen &&
+	       get_unaligned_le16(rx + 2) == (u16)~flen &&
+	       memcmp(rx + 12, expected, plen) == 0;
+}
+
+static int run_f2_stress(struct load_ctx *ctx)
+{
+	u8 *tx = kzalloc(4224, GFP_KERNEL);
+	u8 *rx = kzalloc(2112, GFP_KERNEL);
+	u8 *pat = kzalloc(4224, GFP_KERNEL);
+	u32 expected_tx = 0;
+	int err, i, ok;
+
+	if (!tx || !rx || !pat) {
+		err = -ENOMEM;
+		goto out_free;
+	}
+
+	err = sdio_set_block_size(ctx->func2, 64);
+	if (err)
+		goto out_free;
+	ctx->func2->enable_timeout = 2000;
+	err = sdio_enable_func(ctx->func2);
+	pr_info("cyw_load: F2 enable err=%d\n", err);
+	if (err)
+		goto out_free;
+
+	msleep(50);
+	dump_sdio_regs(ctx, "pre-f2-test");
+
+	if (test_mode == 1) {
+		/* Deliberate fault test via real 0x199C00 Undef exception trampoline. */
+		pr_info("cyw_load: sending FAULT trigger on Test channel\n");
+		err = f2_send_sdpcm(ctx, tx, 1, 15, (const u8 *)"FAULT", 5);
+		msleep(50);
+		bp_rw(ctx, false, TEL_BASE, ctx->tel2, TEL_SIZE);
+		pr_info("cyw_load: fault-test err=%d state=0x%x exc_kind=%u exc_pc=0x%x exc_lr=0x%x exc_spsr=0x%x\n",
+			err,
+			get_unaligned_le32(ctx->tel2 + TEL_OFF_STATE),
+			get_unaligned_le32(ctx->tel2 + TEL_OFF_EXC_KIND),
+			get_unaligned_le32(ctx->tel2 + TEL_OFF_EXC_PC),
+			get_unaligned_le32(ctx->tel2 + TEL_OFF_EXC_LR),
+			get_unaligned_le32(ctx->tel2 + TEL_OFF_EXC_SPSR));
+		err = (get_unaligned_le32(ctx->tel2 + TEL_OFF_STATE) == 0xFA17 &&
+		       get_unaligned_le32(ctx->tel2 + TEL_OFF_EXC_KIND) == 1) ? 0 : -EIO;
+		goto out_dis;
+	}
+
+	/* 1) 1024 sequential echoes (64 full wraps of the 16-entry DMA64 ring). */
+	ok = 0;
+	for (i = 0; i < 1024; i++) {
+		char msg[48];
+		int mlen = snprintf(msg, sizeof(msg), "seq-%04d-pi5-rust", i);
+		u16 flen = (u16)(12 + mlen);
+
+		err = f2_send_sdpcm(ctx, tx, (u8)i, 2, (const u8 *)msg, mlen);
+		if (err) {
+			pr_err("cyw_load: seq tx[%d] err=%d\n", i, err);
+			goto out_dis;
+		}
+		expected_tx++;
+		err = f2_wait_tx_count(ctx, expected_tx);
+		if (err) {
+			pr_err("cyw_load: seq wait[%d] timeout (expected=%u)\n", i, expected_tx);
+			goto out_dis;
+		}
+		err = f2_recv_sdpcm(ctx, rx, 64);
+		if (err || !verify_echo_buf(rx, flen, (const u8 *)msg, mlen)) {
+			pr_err("cyw_load: seq echo[%d] FAIL err=%d len=%u\n",
+			       i, err, get_unaligned_le16(rx));
+			err = -EIO;
+			goto out_dis;
+		}
+		ok++;
+	}
+	pr_info("cyw_load: TEST1 sequential 1024/1024 PASS (ok=%d)\n", ok);
+
+	/* 2) Burst of 15 frames back-to-back without reading, then drain all 15 in order. */
+	for (i = 0; i < 15; i++) {
+		char msg[32];
+		int mlen = snprintf(msg, sizeof(msg), "burst-%02d-ok", i);
+		err = f2_send_sdpcm(ctx, tx, (u8)(i + 1), 2, (const u8 *)msg, mlen);
+		if (err) {
+			pr_err("cyw_load: burst tx[%d] err=%d\n", i, err);
+			goto out_dis;
+		}
+		expected_tx++;
+	}
+	err = f2_wait_tx_count(ctx, expected_tx);
+	if (err) {
+		pr_err("cyw_load: burst wait timeout (tx_cnt=%u expected=%u)\n",
+		       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), expected_tx);
+		goto out_dis;
+	}
+	for (i = 0; i < 15; i++) {
+		char msg[32];
+		int mlen = snprintf(msg, sizeof(msg), "burst-%02d-ok", i);
+		u16 flen = (u16)(12 + mlen);
+		err = f2_recv_sdpcm(ctx, rx, 64);
+		if (err || !verify_echo_buf(rx, flen, (const u8 *)msg, mlen)) {
+			pr_err("cyw_load: burst echo[%d] FAIL err=%d len=%u\n",
+			       i, err, get_unaligned_le16(rx));
+			err = -EIO;
+			goto out_dis;
+		}
+	}
+	pr_info("cyw_load: TEST2 burst 15/15 PASS\n");
+
+	/* 2b) Burst of 28 frames (> 15-slot ring) exercising TX backpressure.
+	 * Send all 28 without reading; firmware must fill the 15-slot TX ring and
+	 * pause cleanly without dropping or overwriting, then drain all 28 in order. */
+	{
+		u32 base_tx = expected_tx;
+		for (i = 0; i < 28; i++) {
+			char msg[32];
+			int mlen = snprintf(msg, sizeof(msg), "bp-%02d-backpressure", i);
+			err = f2_send_sdpcm(ctx, tx, (u8)(i + 1), 2, (const u8 *)msg, mlen);
+			if (err) {
+				pr_err("cyw_load: bp tx[%d] err=%d\n", i, err);
+				goto out_dis;
+			}
+			expected_tx++;
+		}
+		err = f2_wait_tx_count(ctx, base_tx + 15);
+		if (err) {
+			pr_err("cyw_load: bp initial fill timeout (tx_cnt=%u)\n",
+			       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES));
+			goto out_dis;
+		}
+		pr_info("cyw_load: TEST2b backpressure paused cleanly at tx_cnt=%u (base=%u, +15)\n",
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), base_tx);
+		for (i = 0; i < 28; i++) {
+			char msg[32];
+			int mlen = snprintf(msg, sizeof(msg), "bp-%02d-backpressure", i);
+			u16 flen = (u16)(12 + mlen);
+			err = f2_wait_tx_count(ctx, base_tx + (u32)i + 1);
+			if (err) {
+				pr_err("cyw_load: bp drain wait[%d] timeout (tx_cnt=%u)\n",
+				       i, get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES));
+				goto out_dis;
+			}
+			err = f2_recv_sdpcm(ctx, rx, 64);
+			if (err || !verify_echo_buf(rx, flen, (const u8 *)msg, mlen)) {
+				pr_err("cyw_load: bp echo[%d] FAIL err=%d len=%u\n",
+				       i, err, get_unaligned_le16(rx));
+				err = -EIO;
+				goto out_dis;
+			}
+		}
+	}
+	pr_info("cyw_load: TEST2b burst-28 backpressure 28/28 PASS\n");
+
+	/* 3) Max single-descriptor payload (2028 B -> 2040 B SDPCM). */
+	for (i = 0; i < 2028; i++)
+		pat[i] = (u8)(i * 37 + 0x5A);
+	err = f2_send_sdpcm(ctx, tx, 0x33, 2, pat, 2028);
+	if (err)
+		goto out_dis;
+	expected_tx++;
+	err = f2_wait_tx_count(ctx, expected_tx);
+	if (err) {
+		pr_err("cyw_load: max-payload wait timeout\n");
+		goto out_dis;
+	}
+	err = f2_recv_sdpcm(ctx, rx, 2040);
+	if (err || !verify_echo_buf(rx, 2040, pat, 2028)) {
+		pr_err("cyw_load: max-payload FAIL err=%d len=%u\n", err, get_unaligned_le16(rx));
+		err = -EIO;
+		goto out_dis;
+	}
+	pr_info("cyw_load: TEST3 max-payload 2028B (2040B SDPCM) PASS\n");
+
+	/* 4) Oversize >4 KB frame (4100 B payload -> 4112 B SDPCM -> 3 descriptors): must drop cleanly. */
+	for (i = 0; i < 4100; i++)
+		pat[i] = 0xCC;
+	{
+		u32 errs_before = get_unaligned_le32(ctx->tel1 + TEL_OFF_RX_ERRORS);
+		u32 drop_before = get_unaligned_le32(ctx->tel1 + TEL_OFF_RX_DROPPED);
+		u32 errs_after, drop_after;
+
+		err = f2_send_sdpcm(ctx, tx, 0x44, 2, pat, 4100);
+		if (err)
+			goto out_dis;
+		msleep(30);
+		bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
+		errs_after = get_unaligned_le32(ctx->tel1 + TEL_OFF_RX_ERRORS);
+		drop_after = get_unaligned_le32(ctx->tel1 + TEL_OFF_RX_DROPPED);
+		pr_info("cyw_load: TEST4 oversize-4100B errs %u->%u drops %u->%u\n",
+			errs_before, errs_after, drop_before, drop_after);
+		if (errs_after <= errs_before || (drop_after - drop_before) < 2) {
+			pr_err("cyw_load: 3-desc oversize did not drop all tail descriptors\n");
+			err = -EIO;
+			goto out_dis;
+		}
+	}
+
+	/* 5) Recovery echo right after oversize multi-descriptor drop. */
+	{
+		const char *rec = "after-oversize-ok";
+		size_t rlen = strlen(rec);
+		err = f2_send_sdpcm(ctx, tx, 0x55, 2, (const u8 *)rec, rlen);
+		if (err)
+			goto out_dis;
+		expected_tx++;
+		err = f2_wait_tx_count(ctx, expected_tx);
+		if (err) {
+			pr_err("cyw_load: recovery wait timeout\n");
+			goto out_dis;
+		}
+		err = f2_recv_sdpcm(ctx, rx, 64);
+		if (err || !verify_echo_buf(rx, (u16)(12 + rlen), (const u8 *)rec, rlen)) {
+			pr_err("cyw_load: recovery echo FAIL err=%d\n", err);
+			err = -EIO;
+			goto out_dis;
+		}
+		memcpy(ctx->echo_rx, rx, 64);
+		ctx->echo_len = 64;
+	}
+	pr_info("cyw_load: TEST5 post-oversize recovery echo PASS\n");
+	dump_sdio_regs(ctx, "after-f2");
+	err = 0;
+
+out_dis:
+	sdio_disable_func(ctx->func2);
+out_free:
+	kfree(tx);
+	kfree(rx);
+	kfree(pat);
+	return err;
+}
+
+static int start_bare(struct load_ctx *ctx)
+{
 	const struct firmware *fw = NULL;
 	u8 clk = 0;
 	u32 chipid, erom, rstvec, vec_rb;
-	int err, i;
+	int err, test_err, i;
 
-	if (func->num != 1)
-		return -ENODEV;
-
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return -ENOMEM;
-	ctx->func = func;
-	ctx->sbwad = 0xFFFFFFFFu;
-	ctx->tel1 = kzalloc(TEL_SIZE, GFP_KERNEL);
-	ctx->tel2 = kzalloc(TEL_SIZE, GFP_KERNEL);
-	if (!ctx->tel1 || !ctx->tel2) {
-		kfree(ctx->tel1);
-		kfree(ctx->tel2);
-		kfree(ctx);
-		return -ENOMEM;
-	}
-
-	err = request_firmware(&fw, fw_name, &func->dev);
+	err = request_firmware(&fw, fw_name, &ctx->func1->dev);
 	if (err) {
 		pr_err("cyw_load: request_firmware(%s) err=%d\n", fw_name, err);
-		goto err_mem;
+		return err;
+	}
+	if (fw->size < 4 || fw->size > (TEL_BASE - RAM_BASE)) {
+		pr_err("cyw_load: invalid fw size %zu\n", fw->size);
+		release_firmware(fw);
+		return -EINVAL;
 	}
 
-	sdio_claim_host(func);
-	err = sdio_set_block_size(func, 64);
+	sdio_claim_host(ctx->func1);
+	err = sdio_set_block_size(ctx->func1, 64);
 	if (err)
 		goto err_rel;
-	err = sdio_enable_func(func);
+	err = sdio_enable_func(ctx->func1);
 	if (err)
 		goto err_rel;
 
-	sdio_writeb(func, SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_ALP_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+	sdio_writeb(ctx->func1, SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_ALP_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
 	for (i = 0; i < 50 && !err; i++) {
-		clk = sdio_readb(func, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+		clk = sdio_readb(ctx->func1, SBSDIO_FUNC1_CHIPCLKCSR, &err);
 		if (clk & SBSDIO_ALP_AVAIL)
 			break;
 		msleep(10);
 	}
-	sdio_writeb(func, SBSDIO_HT_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+	if (err || !(clk & SBSDIO_ALP_AVAIL)) {
+		pr_err("cyw_load: ALP clock timeout clk=0x%02x err=%d\n", clk, err);
+		err = err ? err : -ETIMEDOUT;
+		goto err_dis;
+	}
+	sdio_writeb(ctx->func1, SBSDIO_HT_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
 	for (i = 0; i < 50 && !err; i++) {
-		clk = sdio_readb(func, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+		clk = sdio_readb(ctx->func1, SBSDIO_FUNC1_CHIPCLKCSR, &err);
 		if ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) == (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))
 			break;
 		msleep(10);
 	}
+	if (err || ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) != (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))) {
+		pr_err("cyw_load: HT clock timeout clk=0x%02x err=%d\n", clk, err);
+		err = err ? err : -ETIMEDOUT;
+		goto err_dis;
+	}
 
 	chipid = bp_read32(ctx, CC_BASE, &err);
 	erom = bp_read32(ctx, CC_EROMPTR, &err);
-	ctx->cr4_wrap = find_cr4_wrap(ctx, erom);
-	pr_info("cyw_load: chipid=0x%08x erom=0x%08x cr4_wrap=0x%08x fw_size=%zu\n",
-		chipid, erom, ctx->cr4_wrap, fw->size);
+	if (err)
+		goto err_dis;
+	find_wraps(ctx, erom);
+	pr_info("cyw_load: chipid=0x%08x erom=0x%08x cr4_wrap=0x%08x d11_wrap=0x%08x fw_size=%zu\n",
+		chipid, erom, ctx->cr4_wrap, ctx->d11_wrap, fw->size);
 	if (!ctx->cr4_wrap) {
 		err = -ENODEV;
-		goto err_rel;
+		goto err_dis;
 	}
 
-	hold_cr4_reset(ctx);
-	/* Zero telemetry region before starting bare-metal firmware. */
+	dump_sdio_regs(ctx, "stock-pre");
+	err = hold_passive(ctx);
+	if (err) {
+		pr_err("cyw_load: hold_passive err=%d\n", err);
+		goto err_dis;
+	}
 	{
 		u8 *zeros = kzalloc(TEL_SIZE, GFP_KERNEL);
-		if (zeros) {
-			bp_rw(ctx, true, TEL_BASE, zeros, TEL_SIZE);
-			kfree(zeros);
+		if (!zeros) {
+			err = -ENOMEM;
+			goto err_dis;
 		}
+		err = bp_rw(ctx, true, TEL_BASE, zeros, TEL_SIZE);
+		kfree(zeros);
+		if (err)
+			goto err_dis;
 	}
 
 	err = bp_rw(ctx, true, RAM_BASE, (u8 *)fw->data, fw->size);
 	if (err) {
 		pr_err("cyw_load: upload RAM err=%d\n", err);
-		goto err_rel;
+		goto err_dis;
 	}
 	rstvec = get_unaligned_le32(fw->data);
 	err = bp_write32(ctx, 0x00000000u, rstvec);
+	if (err) {
+		pr_err("cyw_load: rstvec write err=%d\n", err);
+		goto err_dis;
+	}
 	vec_rb = bp_read32(ctx, 0x00000000u, &err);
-	pr_info("cyw_load: rstvec=0x%08x readback=0x%08x err=%d\n", rstvec, vec_rb, err);
+	if (err || vec_rb != rstvec) {
+		pr_err("cyw_load: rstvec mismatch wrote=0x%08x read=0x%08x err=%d\n", rstvec, vec_rb, err);
+		err = err ? err : -EIO;
+		goto err_dis;
+	}
 
 	release_cr4_reset(ctx);
-	pr_info("cyw_load: CR4 released, waiting for telemetry...\n");
-	msleep(150);
-	bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
-	msleep(150);
-	bp_rw(ctx, false, TEL_BASE, ctx->tel2, TEL_SIZE);
-	sdio_release_host(func);
-	release_firmware(fw);
-
-	pr_info("cyw_load: tel1 magic=%.8s state=0x%x beat=%u cyc=%llu cores=%u\n",
-		ctx->tel1,
-		get_unaligned_le32(ctx->tel1 + 12),
-		get_unaligned_le32(ctx->tel1 + 16),
-		(unsigned long long)get_unaligned_le64(ctx->tel1 + 24),
-		get_unaligned_le32(ctx->tel1 + 60));
-	pr_info("cyw_load: tel2 magic=%.8s state=0x%x beat=%u cyc=%llu cores=%u\n",
-		ctx->tel2,
-		get_unaligned_le32(ctx->tel2 + 12),
-		get_unaligned_le32(ctx->tel2 + 16),
-		(unsigned long long)get_unaligned_le64(ctx->tel2 + 24),
-		get_unaligned_le32(ctx->tel2 + 60));
-
-	ctx->dir = debugfs_create_dir("cyw43455_load", NULL);
-	if (!IS_ERR_OR_NULL(ctx->dir)) {
-		debugfs_create_file("tel1", 0400, ctx->dir, NULL, &tel1_fops);
-		debugfs_create_file("tel2", 0400, ctx->dir, NULL, &tel2_fops);
+	msleep(100);
+	err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
+	pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x\n",
+		err, ctx->tel1,
+		get_unaligned_le32(ctx->tel1 + TEL_OFF_VER),
+		get_unaligned_le32(ctx->tel1 + TEL_OFF_STATE),
+		get_unaligned_le32(ctx->tel1 + TEL_OFF_SCTLR),
+		get_unaligned_le32(ctx->tel1 + TEL_OFF_BEAT),
+		get_unaligned_le32(ctx->tel1 + TEL_OFF_INTSTATUS));
+	if (err || memcmp(ctx->tel1, "CYW43RS1", 8) != 0) {
+		err = -EIO;
+		goto err_dis;
 	}
-	g_ctx = ctx;
-	sdio_set_drvdata(func, ctx);
-	return 0;
 
-err_rel:
-	sdio_disable_func(func);
-	sdio_release_host(func);
+	test_err = run_f2_stress(ctx);
+	msleep(100);
+	bp_rw(ctx, false, TEL_BASE, ctx->tel2, TEL_SIZE);
+	pr_info("cyw_load: tel2a state=0x%x beat=%u is=0x%08x rx=%u tx=%u err=%u drop=%u dma_err=%u\n",
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_STATE),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_BEAT),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_INTSTATUS),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_FRAMES),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_TX_FRAMES),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_ERRORS),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_DROPPED),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_DMA_ERRS));
+	msleep(100);
+	bp_rw(ctx, false, TEL_BASE, ctx->tel2, TEL_SIZE);
+	pr_info("cyw_load: tel2b state=0x%x beat=%u is=0x%08x rx=%u tx=%u err=%u drop=%u dma_err=%u\n",
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_STATE),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_BEAT),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_INTSTATUS),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_FRAMES),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_TX_FRAMES),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_ERRORS),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_RX_DROPPED),
+		get_unaligned_le32(ctx->tel2 + TEL_OFF_DMA_ERRS));
+
+	sdio_release_host(ctx->func1);
 	release_firmware(fw);
-err_mem:
-	kfree(ctx->tel1);
-	kfree(ctx->tel2);
-	kfree(ctx);
+	return test_err;
+
+err_dis:
+	sdio_disable_func(ctx->func1);
+err_rel:
+	sdio_release_host(ctx->func1);
+	release_firmware(fw);
 	return err;
+}
+
+static int load_probe(struct sdio_func *func, const struct sdio_device_id *id)
+{
+	if (func->num == 1) {
+		g_ctx.func1 = func;
+		g_ctx.sbwad = 0xFFFFFFFFu;
+		g_ctx.tel1 = kzalloc(TEL_SIZE, GFP_KERNEL);
+		g_ctx.tel2 = kzalloc(TEL_SIZE, GFP_KERNEL);
+		g_ctx.echo_rx = kzalloc(256, GFP_KERNEL);
+		if (!g_ctx.tel1 || !g_ctx.tel2 || !g_ctx.echo_rx) {
+			kfree(g_ctx.tel1);
+			kfree(g_ctx.tel2);
+			kfree(g_ctx.echo_rx);
+			memset(&g_ctx, 0, sizeof(g_ctx));
+			return -ENOMEM;
+		}
+		g_ctx.dir = debugfs_create_dir("cyw43455_load", NULL);
+		if (!IS_ERR_OR_NULL(g_ctx.dir)) {
+			debugfs_create_file("tel1", 0400, g_ctx.dir, NULL, &tel1_fops);
+			debugfs_create_file("tel2", 0400, g_ctx.dir, NULL, &tel2_fops);
+			debugfs_create_file("echo", 0400, g_ctx.dir, NULL, &echo_fops);
+		}
+		sdio_set_drvdata(func, &g_ctx);
+		return 0;
+	}
+	if (func->num == 2) {
+		g_ctx.func2 = func;
+		sdio_set_drvdata(func, &g_ctx);
+		if (g_ctx.func1)
+			return start_bare(&g_ctx);
+		return 0;
+	}
+	return -ENODEV;
 }
 
 static void load_remove(struct sdio_func *func)
 {
-	struct load_ctx *ctx = sdio_get_drvdata(func);
-	if (!ctx)
-		return;
-	debugfs_remove_recursive(ctx->dir);
-	sdio_claim_host(func);
-	if (ctx->cr4_wrap)
-		hold_cr4_reset(ctx);
-	sdio_disable_func(func);
-	sdio_release_host(func);
-	kfree(ctx->tel1);
-	kfree(ctx->tel2);
-	kfree(ctx);
-	g_ctx = NULL;
-	pr_info("cyw_load: removed\n");
+	if (func->num == 1) {
+		debugfs_remove_recursive(g_ctx.dir);
+		sdio_claim_host(func);
+		if (g_ctx.cr4_wrap)
+			hold_passive(&g_ctx);
+		sdio_disable_func(func);
+		sdio_release_host(func);
+		kfree(g_ctx.tel1);
+		kfree(g_ctx.tel2);
+		kfree(g_ctx.echo_rx);
+		memset(&g_ctx, 0, sizeof(g_ctx));
+		pr_info("cyw_load: removed\n");
+	}
 }
 
 static const struct sdio_device_id load_ids[] = {
@@ -388,4 +818,4 @@ static struct sdio_driver load_driver = {
 
 module_sdio_driver(load_driver);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("CYW43455 SDIO bare-metal firmware loader");
+MODULE_DESCRIPTION("CYW43455 SDIO bare-metal firmware loader & F2 DMA64 stress test");
