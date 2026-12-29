@@ -1,6 +1,6 @@
 //! Broadcom DMA64 descriptor ring and typestate channel driver for SDIO core rev 21.
 
-use crate::mmio::{SDIODEV, dmb};
+use crate::mmio::{RegisterWindow, SDIODEV, dmb};
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::ptr;
@@ -38,6 +38,7 @@ pub enum DmaError {
 
 pub trait Direction {
     const BASE: usize;
+    fn window() -> &'static RegisterWindow;
 }
 
 pub struct Tx;
@@ -45,10 +46,16 @@ pub struct Rx;
 
 impl Direction for Tx {
     const BASE: usize = 0x1800_4200;
+    fn window() -> &'static RegisterWindow {
+        &SDIODEV
+    }
 }
 
 impl Direction for Rx {
     const BASE: usize = 0x1800_4220;
+    fn window() -> &'static RegisterWindow {
+        &SDIODEV
+    }
 }
 
 pub struct Disabled;
@@ -72,10 +79,11 @@ pub enum RxOutcome {
     Stalled,
 }
 
-fn wait_state(base: usize, target: D64Status0::STATE::Value) -> Result<(), DmaError> {
+fn wait_state<D: Direction>(target: D64Status0::STATE::Value) -> Result<(), DmaError> {
+    let win = D::window();
     for _ in 0..50_000 {
         let s = LocalRegisterCopy::<u32, D64Status0::Register>::new(
-            SDIODEV.read32(base + dma64::STATUS0_OFFSET),
+            win.read32(D::BASE + dma64::STATUS0_OFFSET),
         );
         if s.read_as_enum(D64Status0::STATE) == Some(target) {
             return Ok(());
@@ -113,7 +121,7 @@ impl Channel<Tx, Disabled> {
         unsafe {
             SDIODEV.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, 0);
         }
-        wait_state(Tx::BASE, D64Status0::STATE::Value::Disabled)?;
+        wait_state::<Tx>(D64Status0::STATE::Value::Disabled)?;
         Ok(Self {
             _dir: PhantomData,
             _state: PhantomData,
@@ -133,7 +141,7 @@ impl Channel<Tx, Disabled> {
             let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + D64TxCtrl::BL::Burst64).value;
             SDIODEV.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
-        wait_state(Tx::BASE, D64Status0::STATE::Value::Idle)?;
+        wait_state::<Tx>(D64Status0::STATE::Value::Idle)?;
         Ok(Channel {
             _dir: PhantomData,
             _state: PhantomData,
@@ -141,14 +149,17 @@ impl Channel<Tx, Disabled> {
     }
 }
 
-impl Channel<Rx, Disabled> {
+impl<D: Direction> Channel<D, Disabled> {
+    /// Resets a generic DMA64 RX channel (`SDIO` or `D11`).
+    ///
     /// # Safety
-    /// Caller must hold exclusive ownership of `RCV0`.
-    pub unsafe fn reset() -> Result<Self, DmaError> {
+    /// Caller must hold exclusive ownership of `D::BASE`.
+    pub unsafe fn reset_rx() -> Result<Self, DmaError> {
+        let win = D::window();
         unsafe {
-            SDIODEV.write_dma32(Rx::BASE + dma64::CONTROL_OFFSET, 0);
+            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, 0);
         }
-        wait_state(Rx::BASE, D64Status0::STATE::Value::Disabled)?;
+        wait_state::<D>(D64Status0::STATE::Value::Disabled)?;
         Ok(Self {
             _dir: PhantomData,
             _state: PhantomData,
@@ -160,23 +171,24 @@ impl Channel<Rx, Disabled> {
     ///
     /// # Safety
     /// `ring_addr` must point to a populated RX descriptor ring of `RING_LEN` entries.
-    pub unsafe fn enable(
+    pub unsafe fn enable_rx(
         self,
         ring_addr: u32,
         rx_offset: usize,
-    ) -> Result<Channel<Rx, Enabled>, DmaError> {
+    ) -> Result<Channel<D, Enabled>, DmaError> {
+        let win = D::window();
         dmb();
         unsafe {
-            SDIODEV.write_dma32(Rx::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
-            SDIODEV.write_dma32(Rx::BASE + dma64::ADDRHIGH_OFFSET, 0);
+            win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
+            win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
             let ctrl = (D64RxCtrl::RE::SET
                 + D64RxCtrl::PD::SET
                 + D64RxCtrl::RO.val(rx_offset as u32)
                 + D64RxCtrl::BL::Burst64)
                 .value;
-            SDIODEV.write_dma32(Rx::BASE + dma64::CONTROL_OFFSET, ctrl);
+            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
-        wait_state(Rx::BASE, D64Status0::STATE::Value::Idle)?;
+        wait_state::<D>(D64Status0::STATE::Value::Idle)?;
         Ok(Channel {
             _dir: PhantomData,
             _state: PhantomData,
@@ -186,13 +198,18 @@ impl Channel<Rx, Disabled> {
 
 impl<D: Direction> Channel<D, Enabled> {
     #[inline]
+    pub fn control(&self) -> u32 {
+        D::window().read32(D::BASE + dma64::CONTROL_OFFSET)
+    }
+
+    #[inline]
     pub fn status0(&self) -> u32 {
-        SDIODEV.read32(D::BASE + dma64::STATUS0_OFFSET)
+        D::window().read32(D::BASE + dma64::STATUS0_OFFSET)
     }
 
     #[inline]
     pub fn status1(&self) -> u32 {
-        SDIODEV.read32(D::BASE + dma64::STATUS1_OFFSET)
+        D::window().read32(D::BASE + dma64::STATUS1_OFFSET)
     }
 
     #[inline]
@@ -215,7 +232,7 @@ impl<D: Direction> Channel<D, Enabled> {
     pub unsafe fn write_ptr(&self, ptr_off: u16) {
         dmb();
         unsafe {
-            SDIODEV.write_dma32(D::BASE + dma64::PTR_OFFSET, ptr_off as u32);
+            D::window().write_dma32(D::BASE + dma64::PTR_OFFSET, ptr_off as u32);
         }
     }
 }
@@ -312,7 +329,7 @@ impl SdioDma {
     /// Must only be called once (exclusive ownership of `XMT0`, `RCV0`, and the fixed TCM rings).
     pub unsafe fn init(rx_offset: usize) -> Result<Self, DmaError> {
         let tx_dis = unsafe { Channel::<Tx, Disabled>::reset()? };
-        let rx_dis = unsafe { Channel::<Rx, Disabled>::reset()? };
+        let rx_dis = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
 
         let mut tx_ring = unsafe { Ring::<RING_LEN>::new(TX_RING_ADDR, TX_BUF_BASE) };
         let mut rx_ring = unsafe { Ring::<RING_LEN>::new(RX_RING_ADDR, RX_BUF_BASE) };
@@ -324,7 +341,7 @@ impl SdioDma {
             rx_ring.post_rx_desc(i);
         }
 
-        let rx = unsafe { rx_dis.enable(RX_RING_ADDR as u32, rx_offset)? };
+        let rx = unsafe { rx_dis.enable_rx(RX_RING_ADDR as u32, rx_offset)? };
         // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
         unsafe {
             rx.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));

@@ -17,6 +17,11 @@ pub const D11_REPORT_MAGIC: [u8; 8] = *b"CYWD11R2";
 pub const PHY_REPORT_ADDR: u32 = 0x0025_F500;
 pub const PHY_REPORT_MAGIC: [u8; 8] = *b"CYWPHY01";
 
+/// Address of `RxReport` in the telemetry page (immediately after `PhyReport`).
+pub const RX_REPORT_ADDR: u32 = 0x0025_F600;
+pub const RX_REPORT_MAGIC: [u8; 8] = *b"CYWRX001";
+pub const RX_SAMPLE_LEN: usize = 160;
+
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct UcodeStageHeader {
@@ -86,4 +91,91 @@ pub struct PhyReport {
     pub phy_wr_read: U32,
     pub maccontrol: U32,
     pub psmdebug: U32,
+}
+
+/// 24-byte Broadcom D11 RX DMA header (`struct d11rxhdr_le` in `brcmsmac/d11.h`).
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct D11RxHdr {
+    pub rx_frame_size: U16,
+    pub pad: U16,
+    pub phy_rx_status: [U16; 6],
+    pub rx_status1: U16,
+    pub rx_status2: U16,
+    pub rx_tsf_time: U16,
+    pub rx_chan: U16,
+}
+
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct RxReport {
+    pub magic: [u8; 8],
+    pub state: U32,
+    pub err_code: U32,
+    pub rc_cal: [U32; 3],
+    pub radio_pll_status: U32,
+    pub channel_tuned: U32,
+    pub freq_mhz: U32,
+    pub maccontrol: U32,
+    pub macintstatus: U32,
+    pub psmdebug: U32,
+    pub tsf_0: U32,
+    pub tsf_1: U32,
+    pub d11_rx_ctrl: U32,
+    pub d11_rx_status0: U32,
+    pub d11_rx_status1: U32,
+    pub rx_frames: U32,
+    pub beacon_frames: U32,
+    pub mgmt_frames: U32,
+    pub data_frames: U32,
+    pub ctrl_frames: U32,
+    pub fcs_ok_frames: U32,
+    pub last_hw_len: U32,
+    pub sample_len: U32,
+    pub sample: [u8; RX_SAMPLE_LEN],
+    pub sample_bcn_len: U32,
+    pub sample_bcn: [u8; RX_SAMPLE_LEN],
+    pub pll_ch: [U32; 3],
+    pub dbg_phy: [U32; 6],
+    pub dbg_rad: [U32; 4],
+    pub d11_phydebug: U32,
+    pub shm_dbgst: U32,
+}
+
+impl Default for RxReport {
+    fn default() -> Self {
+        Self {
+            magic: [0; 8],
+            state: U32::default(),
+            err_code: U32::default(),
+            rc_cal: [U32::default(); 3],
+            radio_pll_status: U32::default(),
+            channel_tuned: U32::default(),
+            freq_mhz: U32::default(),
+            maccontrol: U32::default(),
+            macintstatus: U32::default(),
+            psmdebug: U32::default(),
+            tsf_0: U32::default(),
+            tsf_1: U32::default(),
+            d11_rx_ctrl: U32::default(),
+            d11_rx_status0: U32::default(),
+            d11_rx_status1: U32::default(),
+            rx_frames: U32::default(),
+            beacon_frames: U32::default(),
+            mgmt_frames: U32::default(),
+            data_frames: U32::default(),
+            ctrl_frames: U32::default(),
+            fcs_ok_frames: U32::default(),
+            last_hw_len: U32::default(),
+            sample_len: U32::default(),
+            sample: [0; RX_SAMPLE_LEN],
+            sample_bcn_len: U32::default(),
+            sample_bcn: [0; RX_SAMPLE_LEN],
+            pll_ch: [U32::default(); 3],
+            dbg_phy: [U32::default(); 6],
+            dbg_rad: [U32::default(); 4],
+            d11_phydebug: U32::default(),
+            shm_dbgst: U32::default(),
+        }
+    }
 }

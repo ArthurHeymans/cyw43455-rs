@@ -44,9 +44,12 @@
 #define TEL_BASE        0x0025F000u
 #define D11_REP_BASE    0x0025F400u
 #define PHY_REP_BASE    0x0025F500u
+#define RX_REP_BASE     0x0025F600u
 #define TEL_SIZE        1024u
 #define D11_REP_SIZE    128u
 #define PHY_REP_SIZE    128u
+#define RX_REP_SIZE     512u
+#define RX_SAMPLE_LEN   160u
 
 #define TEL_OFF_VER         8u
 #define TEL_OFF_STATE       12u
@@ -449,6 +452,131 @@ static int wait_and_check_phy_report(struct load_ctx *ctx)
 
 	if (state != 1 || err_code != 0 || rid != 0x0058030bu ||
 	    (phyv & 0xfffu) != 0xb14u || wr_ok != 1)
+		return -EIO;
+	return 0;
+}
+
+static void try_print_beacon_info(const char *tag, const u8 *sample, u32 slen)
+{
+	u32 off;
+
+	for (off = 24; off + 36 <= slen; off++) {
+		/* Look for 802.11 Beacon FC (0x0080) with broadcast DA (ff:ff:ff:ff:ff:ff) */
+		if (sample[off] == 0x80 && sample[off + 1] == 0x00 &&
+		    sample[off + 4] == 0xff && sample[off + 5] == 0xff &&
+		    sample[off + 6] == 0xff && sample[off + 7] == 0xff &&
+		    sample[off + 8] == 0xff && sample[off + 9] == 0xff) {
+			const u8 *bssid = sample + off + 16;
+			u32 ie_off = off + 24 + 12; /* mac hdr + fixed params */
+			u32 ssid_len = 0;
+			char ssid[33];
+
+			memset(ssid, 0, sizeof(ssid));
+			if (ie_off + 2 <= slen && sample[ie_off] == 0) {
+				ssid_len = sample[ie_off + 1];
+				if (ssid_len > 32)
+					ssid_len = 32;
+				if (ie_off + 2 + ssid_len <= slen)
+					memcpy(ssid, sample + ie_off + 2, ssid_len);
+			}
+			pr_info("cyw_load: [rx-rs] %s BEACON @off=%u bssid=%pM ssid=\"%s\" (len=%u)\n",
+				tag, off, bssid, ssid, ssid_len);
+			return;
+		}
+	}
+}
+
+static int wait_and_check_rx_report(struct load_ctx *ctx)
+{
+	u8 *buf;
+	int i, err = -ETIMEDOUT;
+	u32 state, err_code, rx_frames, bcn_frames, slen, bslen;
+
+	if (!load_ucode)
+		return 0;
+
+	buf = kzalloc(RX_REP_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/* Allow up to ~3.5s for AC-PHY init + ch 6/1/11 scan (350ms each). */
+	for (i = 0; i < 350; i++) {
+		if (!bp_rw(ctx, false, RX_REP_BASE, buf, RX_REP_SIZE) &&
+		    memcmp(buf, "CYWRX001", 8) == 0) {
+			err = 0;
+			break;
+		}
+		msleep(10);
+	}
+	if (err) {
+		pr_err("cyw_load: [rx-rs] timed out waiting for CYWRX001\n");
+		kfree(buf);
+		return err;
+	}
+
+	state = get_unaligned_le32(buf + 8);
+	err_code = get_unaligned_le32(buf + 12);
+	rx_frames = get_unaligned_le32(buf + 72);
+	bcn_frames = get_unaligned_le32(buf + 76);
+	slen = get_unaligned_le32(buf + 100);
+	bslen = get_unaligned_le32(buf + 264);
+
+	pr_info("cyw_load: [rx-rs] state=0x%x err=%u rc_cal=%08x,%08x,%08x pll=0x%04x ch=%u (%uMHz)\n",
+		state, err_code,
+		get_unaligned_le32(buf + 16),
+		get_unaligned_le32(buf + 20),
+		get_unaligned_le32(buf + 24),
+		get_unaligned_le32(buf + 28),
+		get_unaligned_le32(buf + 32),
+		get_unaligned_le32(buf + 36));
+	pr_info("cyw_load: [rx-rs] mc=0x%08x mis=0x%08x psm=0x%08x tsf=%u->%u d11_rx=ctrl:%08x s0:%08x s1:%08x\n",
+		get_unaligned_le32(buf + 40),
+		get_unaligned_le32(buf + 44),
+		get_unaligned_le32(buf + 48),
+		get_unaligned_le32(buf + 52),
+		get_unaligned_le32(buf + 56),
+		get_unaligned_le32(buf + 60),
+		get_unaligned_le32(buf + 64),
+		get_unaligned_le32(buf + 68));
+	pr_info("cyw_load: [rx-rs] frames=%u beacon=%u mgmt=%u data=%u ctrl=%u fcs_ok=%u last_hw_len=%u slen=%u bslen=%u\n",
+		rx_frames, bcn_frames,
+		get_unaligned_le32(buf + 80),
+		get_unaligned_le32(buf + 84),
+		get_unaligned_le32(buf + 88),
+		get_unaligned_le32(buf + 92),
+		get_unaligned_le32(buf + 96),
+		slen, bslen);
+	pr_info("cyw_load: [rx-rs] pll_ch[1,6,11]=%04x,%04x,%04x pdbg=0x%08x dbgst=%u\n",
+		get_unaligned_le32(buf + 428),
+		get_unaligned_le32(buf + 432),
+		get_unaligned_le32(buf + 436),
+		get_unaligned_le32(buf + 480),
+		get_unaligned_le32(buf + 484));
+	pr_info("cyw_load: [rx-rs] dbg_phy[003,047,048,049,19e,400]=%04x,%04x,%04x,%04x,%04x,%04x dbg_rad[03,26,2c,3b]=%04x,%04x,%04x,%04x\n",
+		get_unaligned_le32(buf + 440),
+		get_unaligned_le32(buf + 444),
+		get_unaligned_le32(buf + 448),
+		get_unaligned_le32(buf + 452),
+		get_unaligned_le32(buf + 456),
+		get_unaligned_le32(buf + 460),
+		get_unaligned_le32(buf + 464),
+		get_unaligned_le32(buf + 468),
+		get_unaligned_le32(buf + 472),
+		get_unaligned_le32(buf + 476));
+	if (slen > 0 && slen <= RX_SAMPLE_LEN) {
+		print_hex_dump(KERN_INFO, "cyw_load: [rx-rs] sample: ", DUMP_PREFIX_OFFSET,
+			       16, 1, buf + 104, min_t(u32, slen, 96), false);
+		try_print_beacon_info("sample", buf + 104, slen);
+	}
+	if (bslen > 0 && bslen <= RX_SAMPLE_LEN) {
+		print_hex_dump(KERN_INFO, "cyw_load: [rx-rs] beacon: ", DUMP_PREFIX_OFFSET,
+			       16, 1, buf + 268, min_t(u32, bslen, 128), false);
+		try_print_beacon_info("beacon", buf + 268, bslen);
+	}
+	u32 fcs_ok = get_unaligned_le32(buf + 92);
+
+	kfree(buf);
+	if (state != 1 || err_code != 0 || bcn_frames == 0 || fcs_ok == 0)
 		return -EIO;
 	return 0;
 }
@@ -902,6 +1030,8 @@ static int start_bare(struct load_ctx *ctx)
 			err = bp_rw(ctx, true, D11_REP_BASE, zeros, D11_REP_SIZE);
 		if (!err)
 			err = bp_rw(ctx, true, PHY_REP_BASE, zeros, PHY_REP_SIZE);
+		if (!err)
+			err = bp_rw(ctx, true, RX_REP_BASE, zeros, RX_REP_SIZE);
 		kfree(zeros);
 		if (err)
 			goto err_dis;
@@ -934,6 +1064,7 @@ static int start_bare(struct load_ctx *ctx)
 	{
 		int d11_err = wait_and_check_d11_report(ctx);
 		int phy_err = d11_err ? 0 : wait_and_check_phy_report(ctx);
+		int rx_err = (d11_err || phy_err) ? 0 : wait_and_check_rx_report(ctx);
 		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
 		pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x exc=%u pc=0x%x lr=0x%x spsr=0x%x dfsr=0x%x dfar=0x%x\n",
 			err, ctx->tel1,
@@ -952,9 +1083,9 @@ static int start_bare(struct load_ctx *ctx)
 			err = -EIO;
 			goto err_dis;
 		}
-		if (d11_err || phy_err) {
-			pr_err("cyw_load: D11/PHY verification failed (d11=%d phy=%d)\n", d11_err, phy_err);
-			err = d11_err ? d11_err : phy_err;
+		if (d11_err || phy_err || rx_err) {
+			pr_err("cyw_load: D11/PHY/RX verification failed (d11=%d phy=%d rx=%d)\n", d11_err, phy_err, rx_err);
+			err = d11_err ? d11_err : (phy_err ? phy_err : rx_err);
 			goto err_dis;
 		}
 	}

@@ -127,9 +127,37 @@ pub mod d11 {
     pub const PHYANACORE_OFFSET: usize = 0x3E6;
     pub const PHYREGADDR_OFFSET: usize = 0x3FC;
     pub const PHYREGDATA_OFFSET: usize = 0x3FE;
+    pub const XMTFIFODEF_OFFSET: usize = 0x406;
+    pub const RXFIFO_START_OFFSET: usize = 0x42C;
+    pub const RXFIFO_END_OFFSET: usize = 0x42E;
+    pub const RXFIFO_BASE_OFFSET: usize = 0x43A;
+    pub const RXFIFO_LIMIT_OFFSET: usize = 0x43C;
     pub const PSM_MACCONTROL_H_OFFSET: usize = 0x482;
     pub const TXE_CTL_OFFSET: usize = 0x500;
     pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
+    pub const TXFIFO_SZ_OFFSET: usize = 0x520;
+    pub const TXQ_CTL_OFFSET: usize = 0x530;
+    pub const TXQ_ARG0_OFFSET: usize = 0x532;
+    pub const TXQ_ARG1_OFFSET: usize = 0x534;
+    pub const TXQ_ARG2_OFFSET: usize = 0x536;
+    pub const FIFO_ALLOC_CMD_OFFSET: usize = 0x540;
+    pub const FIFO_ALLOC_SZ_OFFSET: usize = 0x542;
+    pub const TXFIFO_CTL_OFFSET: usize = 0x548;
+    pub const TXFIFO_START_OFFSET: usize = 0x54A;
+    pub const TXFIFO_END_OFFSET: usize = 0x54C;
+    pub const TXFIFO_DEF_OFFSET: usize = 0x54E;
+    pub const TXFIFO_DEF2_OFFSET: usize = 0x550;
+    pub const TXFIFO_EXTRA_OFFSET: usize = 0xB00;
+    pub const TXFIFO_EXTRA2_OFFSET: usize = 0xB04;
+
+    /// D11 DMA64 RX FIFO 0 register block offset (`0x1800_1220`).
+    pub const RCV0_OFFSET: usize = 0x220;
+
+    /// Key PSM shared-memory (SHM) byte offsets (added for `FUN_001C_1408` FIFO setup).
+    pub const SHM_FIFO_CFG_A: u32 = 0x19E;
+    pub const SHM_FIFO_CFG_B: u32 = 0x1A0;
+    pub const SHM_RX_CFG_80: u32 = 0x80;
+    pub const SHM_RX_CFG_5C: u32 = 0x5C;
 
     /// BCMA wrapper IOCTL flags for D11 (`0x1810_1408`).
     pub const IOCTL_PHYCLOCKEN: u32 = 0x04;

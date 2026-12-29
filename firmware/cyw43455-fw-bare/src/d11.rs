@@ -8,6 +8,7 @@
 //! - `PSM` start & suspend wait: `0x0004_A7AC` (`maccontrol = 0x0402_0402`, poll `MACSSPNDD`)
 //! - `objmem`/`SHM`/`AMT`: `0x0004_82F8`, `0x0004_831C`, `0x0004_845C`, `0x0004_847C`, `0x0004_9B8C`
 
+use crate::dma64;
 use crate::mmio::{CHIPCOMMON, RegisterWindow, dmb};
 use core::marker::PhantomData;
 use core::ptr;
@@ -29,6 +30,16 @@ const CC_BASE: usize = 0x1800_0000;
 /// Private windows so external modules cannot bypass `D11Core<S>` typestate.
 static D11: RegisterWindow = unsafe { RegisterWindow::new(D11_BASE, 0x1000) };
 static D11_WRAP: RegisterWindow = unsafe { RegisterWindow::new(D11_WRAP_BASE, 0x1000) };
+
+/// Marker type for D11 RX FIFO 0 DMA64 channel (`0x1800_1220`), keeping `D11` private.
+pub struct D11Rx;
+
+impl dma64::Direction for D11Rx {
+    const BASE: usize = D11_BASE + d11::RCV0_OFFSET;
+    fn window() -> &'static RegisterWindow {
+        &D11
+    }
+}
 
 /// ARM Cortex-R4 clock inferred from 1 MHz D11 TSF measurement (~160 MHz).
 const CYCLES_PER_US: u32 = 160;
@@ -278,6 +289,7 @@ pub struct Reset;
 pub struct Clocked;
 pub struct Loaded;
 pub struct Suspended;
+pub struct RxEnabled;
 
 pub struct D11Core<S> {
     _state: PhantomData<S>,
@@ -313,10 +325,29 @@ impl Phy<'_> {
         );
     }
 
+    /// Read-modify-write a 16-bit AC-PHY register (`0x001E_3330`).
+    pub fn mod_phy(&mut self, reg: PhyReg, mask: u16, val: u16) {
+        let cur = self.read_phy(reg);
+        self.write_phy(reg, (cur & !mask) | (val & mask));
+    }
+
     /// Reads a 16-bit Radio 20691 register via `radioregaddr` (`+0x3D8`) / `radioregdata` (`+0x3DA`).
     pub fn read_radio(&mut self, reg: RadioReg) -> u16 {
         D11.write16(D11_BASE + d11::RADIOREGADDR_OFFSET, reg.0);
         D11.read16(D11_BASE + d11::RADIOREGDATA_OFFSET)
+    }
+
+    /// Writes a 16-bit Radio 20691 register via `radioregaddr` (`+0x3D8`) / `radioregdata` (`+0x3DA`)
+    /// matching stock `0x001D_FACC`.
+    pub fn write_radio(&mut self, reg: RadioReg, val: u16) {
+        D11.write16(D11_BASE + d11::RADIOREGADDR_OFFSET, reg.0);
+        D11.write16(D11_BASE + d11::RADIOREGDATA_OFFSET, val);
+    }
+
+    /// Read-modify-write a 16-bit Radio 20691 register (`0x001E_32BA`).
+    pub fn mod_radio(&mut self, reg: RadioReg, mask: u16, val: u16) {
+        let cur = self.read_radio(reg);
+        self.write_radio(reg, (cur & !mask) | (val & mask));
     }
 
     /// Reads the 32-bit BCM20691 radio ID matching Ghidra `0x001D_FADA` (`(reg0 << 16) | reg1`).
@@ -325,9 +356,139 @@ impl Phy<'_> {
         let lo = self.read_radio(RadioReg(1)) as u32;
         RadioId((hi << 16) | lo)
     }
+
+    /// Executes stock's compact AC-PHY/Radio batch register sequencer (`0x001E_3354`).
+    pub fn apply_batch(&mut self, ops: &[u16]) {
+        let mut i = 0;
+        while i < ops.len() {
+            let cmd = ops[i];
+            let op = cmd & 0xE000;
+            let reg = cmd & 0x1FFF;
+            match op {
+                0x0000 if i + 2 < ops.len() => {
+                    self.mod_phy(PhyReg(reg), ops[i + 1], ops[i + 2]);
+                    i += 3;
+                }
+                0x2000 if i + 1 < ops.len() => {
+                    let v = self.read_phy(PhyReg(reg));
+                    self.write_phy(PhyReg(reg), v & ops[i + 1]);
+                    i += 2;
+                }
+                0x4000 if i + 1 < ops.len() => {
+                    self.write_phy(PhyReg(reg), ops[i + 1]);
+                    i += 2;
+                }
+                0x6000 if i + 1 < ops.len() => {
+                    let v = self.read_phy(PhyReg(reg));
+                    self.write_phy(PhyReg(reg), v | ops[i + 1]);
+                    i += 2;
+                }
+                0x8000 if i + 2 < ops.len() => {
+                    self.mod_radio(RadioReg(reg), ops[i + 1], ops[i + 2]);
+                    i += 3;
+                }
+                0xA000 if i + 1 < ops.len() => {
+                    let v = self.read_radio(RadioReg(reg));
+                    self.write_radio(RadioReg(reg), v & ops[i + 1]);
+                    i += 2;
+                }
+                0xC000 if i + 1 < ops.len() => {
+                    self.write_radio(RadioReg(reg), ops[i + 1]);
+                    i += 2;
+                }
+                0xE000 if i + 1 < ops.len() => {
+                    let v = self.read_radio(RadioReg(reg));
+                    self.write_radio(RadioReg(reg), v | ops[i + 1]);
+                    i += 2;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    pub fn delay_us(&self, us: u32) {
+        delay_us(us);
+    }
+
+    /// Toggles `PSM_LOCK` (`0x1E2038`/`0x1E21A0` simplified for suspended MAC).
+    pub fn write_table_zero(&mut self, table_id: u16, count: u16, width_bits: u16) {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        // AC-PHY table address/data indirect ports (0x001D_2D64 / 0x001E_3750).
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), 0);
+        for _ in 0..count {
+            match width_bits {
+                32 => {
+                    self.write_phy(PhyReg(0x010), 0);
+                    self.write_phy(PhyReg(0x00F), 0);
+                }
+                _ => {
+                    self.write_phy(PhyReg(0x00F), 0);
+                }
+            }
+        }
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+    }
+
+    pub fn write_table_u8(&mut self, table_id: u16, offset: u16, vals: &[u8]) {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), offset);
+        for &v in vals {
+            self.write_phy(PhyReg(0x00F), v as u16);
+        }
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+    }
+
+    pub fn write_table_u16(&mut self, table_id: u16, offset: u16, vals: &[u16]) {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), offset);
+        for &v in vals {
+            self.write_phy(PhyReg(0x00F), v);
+        }
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+    }
+
+    pub fn read_table_u16(&mut self, table_id: u16, offset: u16) -> u16 {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), offset);
+        let v = self.read_phy(PhyReg(0x00F));
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        v
+    }
+
+    pub fn write_table_u32(&mut self, table_id: u16, offset: u16, vals: &[u32]) {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), offset);
+        for &v in vals {
+            self.write_phy(PhyReg(0x010), (v >> 16) as u16);
+            self.write_phy(PhyReg(0x00F), v as u16);
+        }
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+    }
+
+    /// 48-bit table entry write matching `0x001E_3750` (`0x011` then two writes to `0x3FE`).
+    pub fn write_table_u48(&mut self, table_id: u16, offset: u16, w0: u16, w1: u16, w2: u16) {
+        let saved = self.read_phy(PhyReg(0x19E));
+        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
+        self.write_phy(PhyReg(0x00D), table_id);
+        self.write_phy(PhyReg(0x00E), offset);
+        self.write_phy(PhyReg(0x011), w0);
+        D11.write16(D11_BASE + d11::PHYREGDATA_OFFSET, w1);
+        D11.write16(D11_BASE + d11::PHYREGDATA_OFFSET, w2);
+        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+    }
 }
 
-fn delay_us(us: u32) {
+pub(crate) fn delay_us(us: u32) {
     let target = us.saturating_mul(CYCLES_PER_US);
     let start = crate::read_pmccntr();
     while crate::read_pmccntr().wrapping_sub(start) < target {
@@ -638,6 +799,233 @@ impl D11Core<Suspended> {
 
     pub fn maccontrol(&self) -> u32 {
         D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
+    }
+
+    pub fn phydebug(&self) -> u32 {
+        D11.read32(D11_BASE + d11::PHYDEBUG_OFFSET)
+    }
+
+    pub fn read_dbgst(&self) -> u16 {
+        ShmOffset::try_from(d11::SHM_UCODE_DBGST)
+            .map(ObjMem::read_shm16)
+            .unwrap_or(0xFFFF)
+    }
+
+    pub fn write_shm16_checked(&self, byte_off: u32, val: u16) {
+        if let Ok(o) = ShmOffset::try_from(byte_off) {
+            ObjMem::write_shm16(o, val);
+        }
+    }
+
+    /// Applies 2.4 GHz band-specific D11 initvals (`0x1F3B3C`), `intrcvlazy` (`+0x100`),
+    /// `MacControl::DISCARD_PMQ | INFRA` (`FUN_001C_15F4` `0x0004_9780`), and `SHM[0x64] = 0x0480`
+    /// matching `FUN_001C_0668` / `FUN_001C_15F4` / `FUN_0004_7B54`.
+    pub fn apply_bs_initvals(&mut self, recs: &[(u16, u16, u32)]) {
+        for &(addr, sz, val) in recs {
+            let full = D11_BASE + addr as usize;
+            if sz == 2 {
+                D11.write16(full, val as u16);
+            } else {
+                D11.write32(full, val);
+            }
+        }
+        // FUN_001c15f4: set DISCARD_PMQ (bit 30) and INFRA (bit 17) matching 0x4002_0401
+        // before configure_fifos() (measured on Pi 5: RXE stalls at 0x40E=0x0838 without
+        // DISCARD_PMQ + EN_MAC set before configure_fifos()).
+        let mc_pre = (MacControl::EN_MAC::SET
+            + MacControl::IHR_EN::SET
+            + MacControl::INFRA::SET
+            + MacControl::DISCARD_PMQ::SET)
+            .value;
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc_pre);
+        // Stock 7.45.265 `maccontrol` RX-path defaults (`0x12C`, `0x500`, `0x50C`) from live snap.
+        D11.write32(D11_BASE + 0x12C, 0xBAE7_A86C);
+        D11.write16(D11_BASE + 0x500, 0x4000);
+        D11.write16(D11_BASE + 0x50C, 0xFF00);
+        // intrcvlazy: deliver DMA RX immediately per frame (FRAME_CNT = 1, TIMEOUT = 0).
+        D11.write32(D11_BASE + 0x100, 0x0100_0000);
+        // Coreinit RX/TX/GPIO/TSF setup matching FUN_001C_15F4 + FUN_001C_044A.
+        D11.write32(D11_BASE + 0x188, 0x8000_0000);
+        D11.write32(D11_BASE + 0x18C, 0x0200_0000);
+        let g688 = D11.read16(D11_BASE + 0x688);
+        D11.write16(D11_BASE + 0x688, g688 & 0x0FFF);
+        D11.write16(D11_BASE + 0x69C, 1);
+        let oe = D11.read16(D11_BASE + 0x49E);
+        D11.write16(D11_BASE + 0x49E, oe | 0x3000);
+        let ov = D11.read16(D11_BASE + 0x49C);
+        D11.write16(D11_BASE + 0x49C, ov | 0x3000);
+        // FUN_001c15f4 sets macintmask = 0x10000 (MI_DMAINT), d11[0x128] = 0x4000, d11[0x24] = 0x10000.
+        D11.write32(D11_BASE + 0x128, 0x0000_4000);
+        D11.write32(D11_BASE + 0x024, 0x0001_0000);
+        D11.write32(D11_BASE + d11::MACINTMASK_OFFSET, 0x0001_0000);
+        // FUN_0004976c(1): enable SICF_MPCLKE (0x10) and clear bit 13 (0x2000) matching live 7.45.265 (0x0155).
+        let ioctl = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+        D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, (ioctl & !0x2000) | 0x10);
+        let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
+        // Stock 7.45.265 clears FORCE_ALP/FORCE_HT bits in clk_ctl_st (0x030B_0040).
+        D11.write32(D11_BASE + d11::CLK_CTL_ST_OFFSET, 0x030B_0040);
+        // FUN_001c15f4: write M_MACHW_VER (0x16), M_MACHW_CAP_L (0xC0), M_MACHW_CAP_H (0xC2).
+        let cap = D11.read32(D11_BASE + d11::MACHWCAP_OFFSET);
+        if let Ok(o) = ShmOffset::try_from(0x16) {
+            ObjMem::write_shm16(o, 54);
+        }
+        if let Ok(o) = ShmOffset::try_from(0xC0) {
+            ObjMem::write_shm16(o, cap as u16);
+        }
+        if let Ok(o) = ShmOffset::try_from(0xC2) {
+            ObjMem::write_shm16(o, (cap >> 16) as u16);
+        }
+        if let Ok(o) = ShmOffset::try_from(0x64) {
+            ObjMem::write_shm16(o, 0x0480);
+        }
+    }
+
+    /// Configures D11 RX/TX FIFO memory bounds matching stock `FUN_001C_1408` and
+    /// `coreinit` SHM settings (`0x19E`, `0x1A0`, `0x80`, `0x5C`).
+    pub fn configure_fifos(&mut self) {
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_FIFO_CFG_A) {
+            ObjMem::write_shm16(o, 0xFFFF);
+        }
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_FIFO_CFG_B) {
+            ObjMem::write_shm16(o, 0x2F00);
+        }
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_80) {
+            ObjMem::write_shm16(o, 8);
+        }
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_5C) {
+            ObjMem::write_shm16(o, 10);
+        }
+
+        let hw_sz = (D11.read32(D11_BASE + d11::MACHWCAP_OFFSET) & 0x0FF8) as u16;
+        D11.write16(D11_BASE + d11::RXFIFO_START_OFFSET, 0x0000);
+        D11.write16(D11_BASE + d11::RXFIFO_END_OFFSET, 0x3FFF);
+        D11.write16(D11_BASE + d11::RXFIFO_BASE_OFFSET, 0x4000);
+        D11.write16(D11_BASE + d11::RXFIFO_LIMIT_OFFSET, 0x7FFF);
+        D11.write16(D11_BASE + d11::XMTFIFODEF_OFFSET, 0x0101);
+        D11.write16(D11_BASE + d11::XMTFIFODEF_OFFSET, 0x0001);
+        D11.write16(D11_BASE + d11::FIFO_ALLOC_SZ_OFFSET, hw_sz);
+        D11.write16(D11_BASE + d11::FIFO_ALLOC_CMD_OFFSET, 1);
+        for _ in 0..21 {
+            if (D11.read16(D11_BASE + d11::FIFO_ALLOC_CMD_OFFSET) & 0x8000) == 0 {
+                break;
+            }
+            delay_us(10);
+        }
+
+        // Exact FIFO config table from stock DAT_001c15d8 (0x1F9576) and order DAT_001c15d4 (0x1F22A4).
+        const FIFO_CFG: [u16; 14] = [
+            0x0001, 0x0080, 0x0080, 0x0101, 0x0000, 0x0010, 0x0020, 0x0020, 0x0010, 0x0008,
+            0x0002, 0x0060, 0x0000, 0x000A,
+        ];
+        const FIFO_ORDER: [u16; 9] = [7, 0, 1, 2, 3, 4, 5, 6, 8];
+        for &idx in &FIFO_ORDER {
+            let (s6, s9, u4, s10, s11) = if idx == 7 {
+                (0x54u16, 0x50u16, 0x54u16, 0x54u16, 0x54u16)
+            } else {
+                let word = FIFO_CFG[(idx as usize) + 5];
+                let (s6, s10, s11) = if idx == 6 || idx == 8 {
+                    let s = word << 1;
+                    D11.write16(D11_BASE + d11::TXFIFO_EXTRA_OFFSET, s);
+                    (s, s.wrapping_add(3), s.wrapping_add(3))
+                } else {
+                    (1u16, word << 1, hw_sz.saturating_sub(0x54))
+                };
+                // FIFO_CFG byte[7] == 1 -> s9 = 2, u4 = 2 (s6 overridden to 1 except idx 6/8).
+                (s6, 2u16, 2u16, s10, s11)
+            };
+            D11.write16(D11_BASE + d11::TXFIFO_START_OFFSET, s11);
+            D11.write16(D11_BASE + d11::TXFIFO_END_OFFSET, s10);
+            D11.write16(D11_BASE + d11::TXFIFO_SZ_OFFSET, s6);
+            D11.write16(D11_BASE + d11::TXFIFO_DEF_OFFSET, u4 | (s9 << 11));
+            D11.write16(D11_BASE + d11::TXFIFO_EXTRA2_OFFSET, 8);
+            D11.write16(D11_BASE + d11::TXFIFO_DEF2_OFFSET, 0x740C);
+            D11.write16(D11_BASE + d11::TXFIFO_CTL_OFFSET, idx | 0x10);
+        }
+
+        // TX descriptor allocator table (0..84) matching FUN_001c1408.
+        let mut s6: i16 = 1;
+        for (i14, i12) in (3_i16..).zip(0..84u16) {
+            let s11 = if i14 < 0x53 { i14 } else { 0x53 };
+            D11.write16(D11_BASE + d11::TXQ_ARG1_OFFSET, i12);
+            D11.write16(D11_BASE + d11::TXQ_ARG2_OFFSET, s11 as u16);
+            D11.write16(D11_BASE + d11::TXQ_ARG0_OFFSET, s11.wrapping_add(s6) as u16);
+            D11.write16(D11_BASE + d11::TXQ_CTL_OFFSET, 0x8007 | (i12 << 4));
+            for _ in 0..21 {
+                if (D11.read16(D11_BASE + d11::TXQ_CTL_OFFSET) & 0x8000) == 0 {
+                    break;
+                }
+                delay_us(10);
+            }
+            s6 -= 1;
+        }
+    }
+
+    /// Resumes the PSM (`MacControl::PSM_RUN`) after FIFO reconfiguration.
+    pub fn resume_psm(&mut self) {
+        let mc = D11.read32(D11_BASE + d11::MACCONTROL_OFFSET);
+        D11.write32(
+            D11_BASE + d11::MACCONTROL_OFFSET,
+            mc | MacControl::PSM_RUN::SET.value,
+        );
+    }
+
+    /// Enables D11 MAC RX in promiscuous monitor mode, clearing `macintstatus = 1`
+    /// matching stock `0x001B_FF24` so a future suspend waits for a fresh `MACSSPNDD`.
+    pub fn enable_rx(self) -> D11Core<RxEnabled> {
+        // Also clear PHY lock bit as stock coreinit/chanspec does.
+        let mc = (MacControl::EN_MAC::SET
+            + MacControl::PSM_RUN::SET
+            + MacControl::IHR_EN::SET
+            + MacControl::INFRA::SET
+            + MacControl::BCNS_PROMISC::SET
+            + MacControl::WAKE::SET
+            + MacControl::DISCARD_PMQ::SET)
+            .value;
+        D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
+        // Stock 0x1BFF24 explicitly clears stale MACSSPNDD (bit 0).
+        D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 1);
+        D11Core {
+            _state: PhantomData,
+        }
+    }
+}
+
+impl D11Core<RxEnabled> {
+    pub fn psmdebug(&self) -> u32 {
+        D11.read32(D11_BASE + d11::PSMDEBUG_OFFSET)
+    }
+
+    pub fn tsf_low(&self) -> u32 {
+        D11.read32(D11_BASE + d11::TSF_TIMERLOW_OFFSET)
+    }
+
+    pub fn maccontrol(&self) -> u32 {
+        D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
+    }
+
+    pub fn macintstatus(&self) -> u32 {
+        D11.read32(D11_BASE + d11::MACINTSTATUS_OFFSET)
+    }
+
+    /// Suspends the MAC cleanly and waits for `MACSSPNDD` (`0x001C_06F4` style).
+    pub fn disable_rx(self) -> Result<D11Core<Suspended>, D11Error> {
+        let mc = (MacControl::IHR_EN::SET
+            + MacControl::WAKE::SET
+            + MacControl::INFRA::SET
+            + MacControl::DISCARD_PMQ::SET
+            + MacControl::PSM_RUN::SET)
+            .value;
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
+        for _ in 0..50_000 {
+            if (D11.read32(D11_BASE + d11::MACINTSTATUS_OFFSET) & 1) != 0 {
+                return Ok(D11Core {
+                    _state: PhantomData,
+                });
+            }
+            delay_us(10);
+        }
+        Err(D11Error::PsmStartTimeout)
     }
 }
 

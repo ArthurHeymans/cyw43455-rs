@@ -1,10 +1,15 @@
-//! Milestone 4a: AC-PHY (`phytype 11`, `phyrev 20`) and Radio 20691 (`0.88.3.11`)
-//! identity probe and `write_phy` readback/restore verification on a suspended D11 core.
+//! Milestone 4a/4c: AC-PHY (`phytype 11`, `phyrev 20`) and Radio 20691 (`0.88.3.11`)
+//! identity probe, 2.4 GHz init/RC-cal/PLL tune, and D11 RX FIFO 0 beacon capture.
 
-use crate::d11::{D11Core, PhyReg, RadioId, RadioReg, Suspended};
+use crate::d11::{D11Core, D11Rx, Phy, PhyReg, RadioId, RadioReg, Suspended, delay_us};
+use crate::dma64::{BUF_SIZE, Channel, Disabled, RING_LEN, Ring};
 use crate::mmio::dmb;
+use crate::phy_tables;
 use core::ptr;
-use cyw43455_fw::d11_report::{PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport};
+use cyw43455_fw::d11_report::{
+    PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport, RX_REPORT_ADDR, RX_REPORT_MAGIC, RX_SAMPLE_LEN,
+    RxReport,
+};
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
 
@@ -13,12 +18,21 @@ pub const EXPECTED_RADIO_ID: u16 = 0x030B;
 const EXPECTED_PHY_TYPE: u16 = 11;
 const EXPECTED_PHY_REV: u16 = 20;
 
+/// Reclaimed TCM SRAM region (`UCODE_STAGE_ADDR`, already consumed by `d11::bring_up_and_report`).
+const D11_RX_RING_ADDR: usize = 0x0024_4000;
+const D11_RX_BUF_BASE: usize = 0x0024_6000;
+/// `BRCMS_HWRXOFF` default (38 bytes); we also dump raw bytes starting at offset 0.
+const D11_RX_OFFSET: usize = 38;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PhyError {
     BadRadioId = 1,
     BadPhyVersion = 2,
     WriteReadbackMismatch = 3,
+    UnknownChannel = 4,
+    DmaError = 5,
+    MacSuspendTimeout = 6,
 }
 
 pub struct PhyIdentity {
@@ -35,6 +49,20 @@ fn publish_report(rep: &PhyReport) {
     dmb();
     unsafe {
         ptr::write_volatile(dst as *mut [u8; 8], PHY_REPORT_MAGIC);
+    }
+    dmb();
+}
+
+fn publish_rx_report(rep: &RxReport) {
+    let dst = RX_REPORT_ADDR as *mut RxReport;
+    let mut tmp = *rep;
+    tmp.magic = [0; 8];
+    unsafe {
+        ptr::write_volatile(dst, tmp);
+    }
+    dmb();
+    unsafe {
+        ptr::write_volatile(dst as *mut [u8; 8], RX_REPORT_MAGIC);
     }
     dmb();
 }
@@ -112,4 +140,966 @@ pub fn probe_and_report(core: &mut D11Core<Suspended>) -> Result<PhyIdentity, Ph
 
     publish_report(&rep);
     result
+}
+
+/// Runs stock Radio 20691 RC calibration (`FUN_001D_2354`) with params from `0x1F22F4+0x3E1`.
+fn radio20691_rc_cal(phy: &mut Phy<'_>) -> [u32; 3] {
+    const P1: [u16; 3] = [0x01, 0x01, 0x00];
+    const P2: [u16; 3] = [0x00, 0x01, 0x02];
+    const P3: [u16; 3] = [0x1C, 0x70, 0x40];
+    const P4: [u16; 3] = [0x022D, 0x00F0, 0x010A];
+    let mut results = [0u32; 3];
+
+    if let (Ok(r3), Ok(r44), Ok(r4e), Ok(r8e), Ok(r8f), Ok(r90), Ok(r91), Ok(r92), Ok(r93), Ok(r94)) = (
+        RadioReg::try_from(0x03),
+        RadioReg::try_from(0x44),
+        RadioReg::try_from(0x4E),
+        RadioReg::try_from(0x8E),
+        RadioReg::try_from(0x8F),
+        RadioReg::try_from(0x90),
+        RadioReg::try_from(0x91),
+        RadioReg::try_from(0x92),
+        RadioReg::try_from(0x93),
+        RadioReg::try_from(0x94),
+    ) {
+        phy.mod_radio(r3, 0x0080, 0x0080);
+        for i in 0..3 {
+            phy.mod_radio(r8e, 0x0020, P1[i] << 5);
+            phy.mod_radio(r8e, 0x0018, P2[i] << 3);
+            phy.mod_radio(r8f, 0xFF00, P3[i] << 8);
+            phy.write_radio(r90, P4[i]);
+            if i == 2 {
+                phy.mod_radio(r44, 0x0001, 0x0000);
+                phy.mod_radio(r4e, 0x0008, 0x0008);
+            }
+            phy.mod_radio(r8e, 0x0001, 0x0000);
+            phy.delay_us(1);
+            phy.mod_radio(r8e, 0x0001, 0x0001);
+            phy.delay_us(35);
+            phy.mod_radio(r8f, 0x0001, 0x0001);
+            for _ in 0..100 {
+                phy.delay_us(100);
+                if (phy.read_radio(r91) & 0x0001) != 0 {
+                    break;
+                }
+            }
+            phy.mod_radio(r8f, 0x0001, 0x0000);
+            let lo = phy.read_radio(r92) & 0x1FFF;
+            let hi = phy.read_radio(r93) & 0x1FFF;
+            results[i] = ((hi as u32) << 16) | (lo as u32);
+            if i == 2 {
+                let _ = phy.read_radio(r94);
+                phy.mod_radio(r4e, 0x0008, 0x0000);
+            }
+            phy.mod_radio(r8e, 0x0001, 0x0000);
+        }
+        phy.mod_radio(r3, 0x0080, 0x0000);
+    }
+    results
+}
+
+/// Executes AC-PHY rev 20 & Radio 20691 bring-up (`0x1D2E30`, `0x1D231C`, `0x1D2354`, `0x1DDC74`).
+fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
+    // FUN_001d2e30: digital PHY clock/reset + Radio 20691 register init pairs (0x201298).
+    phy.apply_batch(&phy_tables::BATCH_PHY_INIT_A);
+    phy.delay_us(100);
+    if let Ok(r) = PhyReg::try_from(0x408) {
+        phy.write_phy(r, 6);
+    }
+    for &(reg, val) in &phy_tables::RADIO_INIT_PAIRS {
+        if let Ok(rr) = RadioReg::try_from(reg) {
+            phy.write_radio(rr, val);
+        }
+    }
+    if let (Ok(raa), Ok(ra6), Ok(r65), Ok(r71), Ok(r6f)) = (
+        RadioReg::try_from(0xAA),
+        RadioReg::try_from(0xA6),
+        RadioReg::try_from(0x65),
+        RadioReg::try_from(0x71),
+        RadioReg::try_from(0x6F),
+    ) {
+        phy.mod_radio(raa, 0x0008, 0x0008);
+        phy.mod_radio(ra6, 0x0800, 0x0000);
+        phy.apply_batch(&phy_tables::BATCH_RAD_PWR_A);
+        phy.apply_batch(&phy_tables::BATCH_RAD_PWR_B);
+        phy.mod_radio(r65, 0x3C00, 0x2000);
+        phy.mod_radio(r71, 0x3F00, 0x1600);
+        phy.mod_radio(r6f, 0x000F, 0x000F);
+    }
+    phy.apply_batch(&phy_tables::BATCH_PHY_INIT_B);
+    phy.delay_us(100);
+    phy.apply_batch(&phy_tables::BATCH_PHY_INIT_C);
+
+    // FUN_001d231c: Radio 20691 analog power-up + bias cal (0x1D2160).
+    phy.apply_batch(&phy_tables::BATCH_RAD_INIT_A);
+    phy.delay_us(200);
+    phy.apply_batch(&phy_tables::BATCH_RAD_INIT_B);
+    phy.apply_batch(&phy_tables::BATCH_RAD_INIT_C);
+    phy.delay_us(100);
+    if let (Ok(r97), Ok(r98), Ok(r9a), Ok(r9b)) = (
+        RadioReg::try_from(0x97),
+        RadioReg::try_from(0x98),
+        RadioReg::try_from(0x9A),
+        RadioReg::try_from(0x9B),
+    ) {
+        phy.mod_radio(r98, 0x4000, 0x4000);
+        phy.delay_us(100);
+        phy.mod_radio(r98, 0x4000, 0x0000);
+        phy.delay_us(100);
+        phy.mod_radio(r97, 0x0002, 0x0002);
+        phy.delay_us(100);
+        phy.mod_radio(r98, 0x4000, 0x4000);
+        let mut ok = false;
+        for _ in 0..101 {
+            if (phy.read_radio(r97) & 0x0001) != 0 {
+                ok = true;
+                break;
+            }
+            phy.delay_us(100);
+        }
+        phy.mod_radio(r98, 0x4000, 0x0000);
+        phy.mod_radio(r97, 0x0002, 0x0000);
+        if ok {
+            let v = (phy.read_radio(r97) & 0x0780) >> 7;
+            let next = if v == 0x0F { 0x0F } else { v + 1 };
+            phy.mod_radio(r9b, 0x000F, next);
+            phy.mod_radio(r9a, 0x0008, 0x0008);
+        }
+    }
+    if let Ok(r87) = RadioReg::try_from(0x87) {
+        phy.mod_radio(r87, 0x00F0, 0x0080);
+    }
+    phy.apply_batch(&phy_tables::BATCH_RAD_INIT_D);
+
+    // FUN_001d2354: Radio 20691 RC calibration.
+    let rc_cal = radio20691_rc_cal(phy);
+
+    // FUN_001ddc74: AC-PHY core init + zero tables 3, 4, 0x5D.
+    if let Ok(r) = PhyReg::try_from(0x410) {
+        phy.write_phy(r, 0x0077);
+    }
+    phy.apply_batch(&phy_tables::BATCH_ACPHY_CORE_A);
+    for &(reg, val) in &[
+        (0x728u16, 0x0080u16),
+        (0x720, 0x0180),
+        (0x729, 0x0000),
+        (0x721, 0x5000),
+        (0x645, 0x025C),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, val);
+        }
+    }
+    if let Ok(r) = PhyReg::try_from(0x73A) {
+        let v = phy.read_phy(r);
+        phy.write_phy(r, v | 0x0100);
+    }
+    if let Ok(r) = PhyReg::try_from(0x725) {
+        let v = phy.read_phy(r);
+        phy.write_phy(r, v | 0x0400);
+    }
+    if let (Ok(r729), Ok(r721)) = (PhyReg::try_from(0x729), PhyReg::try_from(0x721)) {
+        phy.mod_phy(r729, 0x0001, 0x0000);
+        phy.mod_phy(r721, 0x0001, 0x0001);
+    }
+    phy.apply_batch(&phy_tables::BATCH_ACPHY_CORE_B);
+    phy.write_table_zero(3, 256, 32);
+    phy.write_table_zero(4, 256, 8);
+    phy.write_table_zero(0x5D, 128, 8);
+    if let Ok(r42) = RadioReg::try_from(0x42) {
+        phy.mod_radio(r42, 0x8000, 0x0000);
+    }
+
+    // Program baseband filter bandwidth regs (0x47..0x4C) from measured RC cal (FUN_001D_08F8).
+    let d0 = ((rc_cal[0] >> 16).saturating_sub(rc_cal[0] & 0xFFFF)) as u64;
+    let d1 = ((rc_cal[1] >> 16).saturating_sub(rc_cal[1] & 0xFFFF)) as u64;
+    let xtal_shift = 37_400_000u64 >> 12;
+    let rc0 = ((0x18CA5u64 * d0) / xtal_shift) as u32;
+    let rc1 = ((0x18CA5u64 * d1) / xtal_shift) as u32;
+    if d0 > 0 {
+        let v47 = ((rc0 * 0x29D2) >> 15).min(0x1FFF) as u16;
+        let v4b = ((rc0 * 0x202B) >> 15).min(0x1FFF) as u16;
+        let v48 = ((rc0 * 0x28DE) >> 15).min(0x1FFF) as u16;
+        let v49 = ((rc0 * 0x1952) >> 15).min(0x1FFF) as u16;
+        let v4a = ((rc1 * 0x0202) >> 15).min(0x01FF) as u16;
+        if let (Ok(r47), Ok(r48), Ok(r49), Ok(r4a), Ok(r4b), Ok(r4c)) = (
+            RadioReg::try_from(0x47),
+            RadioReg::try_from(0x48),
+            RadioReg::try_from(0x49),
+            RadioReg::try_from(0x4A),
+            RadioReg::try_from(0x4B),
+            RadioReg::try_from(0x4C),
+        ) {
+            phy.mod_radio(r47, 0x1FFF, v47);
+            phy.mod_radio(r4b, 0x1FFF, v4b);
+            phy.mod_radio(r48, 0x1FFF, v48);
+            phy.mod_radio(r49, 0x1FFF, v49);
+            phy.mod_radio(r4a, 0x01FF, v4a);
+            phy.mod_radio(r4c, 0x00FF, 0x0060);
+        }
+    }
+
+    // FUN_001D_6838 + FUN_001D_784C + FUN_001D_73CC + FUN_001C_EC40 + FUN_001D_04C4 + FUN_001D_2B74:
+    // Full AC-PHY rev 20 cold init & RFSEQ table 7 (TX/RX/LNA/TR switch state machine).
+    if let (Ok(r5ab), Ok(r3c4), Ok(r19e), Ok(r19f), Ok(r40f), Ok(r176), Ok(r1f2), Ok(r25)) = (
+        PhyReg::try_from(0x5AB),
+        PhyReg::try_from(0x3C4),
+        PhyReg::try_from(0x19E),
+        PhyReg::try_from(0x19F),
+        PhyReg::try_from(0x40F),
+        PhyReg::try_from(0x176),
+        PhyReg::try_from(0x1F2),
+        PhyReg::try_from(0x025),
+    ) {
+        phy.mod_phy(r5ab, 0x4000, 0x4000);
+        phy.write_phy(r3c4, 0x0668);
+        phy.mod_phy(r19e, 0x0200, 0x0200);
+        phy.mod_phy(r19e, 0x003C, 0x0010);
+        phy.mod_phy(r19e, 0x0001, 0x0001);
+        phy.mod_phy(r19e, 0x0001, 0x0000);
+        phy.mod_phy(r19f, 0x2000, 0x0000);
+        phy.mod_phy(r40f, 0x4000, 0x0000);
+        phy.mod_phy(r176, 0x0010, 0x0010);
+        phy.write_phy(r1f2, 200);
+        phy.write_phy(r25, 0x0030);
+        phy.mod_phy(r40f, 0x0200, 0x0000);
+    }
+    phy.apply_batch(&phy_tables::BATCH_D6A4C);
+    phy.apply_batch(&phy_tables::BATCH_D6A50);
+    phy.apply_batch(&phy_tables::BATCH_D6A54);
+    for &(reg, val) in &[(0x1E3u16, 0x0048u16), (0x197, 0x0018)] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, val);
+        }
+    }
+    phy.apply_batch(&phy_tables::BATCH_D6A58);
+    phy.apply_batch(&phy_tables::BATCH_D6A5C);
+    phy.apply_batch(&phy_tables::BATCH_D6A60);
+    if let Ok(r) = PhyReg::try_from(0x400) {
+        phy.write_phy(r, 0x0000);
+    }
+    if let Ok(r) = PhyReg::try_from(0x1CA) {
+        phy.mod_phy(r, 0x1000, 0x1000);
+    }
+    if let (Ok(r01), Ok(r19e)) = (PhyReg::try_from(0x001), PhyReg::try_from(0x19E)) {
+        phy.mod_phy(r01, 0x4000, 0x4000);
+        phy.delay_us(1);
+        phy.mod_phy(r19e, 0x0001, 0x0001);
+        phy.delay_us(1);
+        phy.mod_phy(r01, 0x4000, 0x0000);
+        phy.delay_us(1);
+        phy.mod_phy(r19e, 0x0001, 0x0000);
+    }
+    if let Ok(r) = PhyReg::try_from(0x072) {
+        phy.mod_phy(r, 0x0004, 0x0004);
+    }
+    phy.apply_batch(&phy_tables::BATCH_D6A64);
+    if let Ok(r) = PhyReg::try_from(0x690) {
+        phy.mod_phy(r, 0x0600, 0x0600);
+    }
+    for &(reg, val) in &[
+        (0x1E6u16, 0x0030u16),
+        (0x160, 0x0029),
+        (0x401, 0x1111),
+        (0x020, 0x0012),
+        (0x027, 0x02A8),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, val);
+        }
+    }
+    // FUN_001d04c4: radio/phy misc defaults.
+    if let (Ok(rea), Ok(reb)) = (RadioReg::try_from(0xEA), RadioReg::try_from(0xEB)) {
+        phy.write_radio(rea, 0xFC00);
+        phy.write_radio(reb, 0x003F);
+    }
+    for &(reg, mask, val) in &[
+        (0x500u16, 0x0400u16, 0x0400u16),
+        (0xD21, 0x8000, 0x0000),
+        (0x6F7, 0x0100, 0x0100),
+        (0xC17, 0x0800, 0x0800),
+        (0x1F7, 0xFF00, 0x2200),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.mod_phy(r, mask, val);
+        }
+    }
+    phy.apply_batch(&phy_tables::BATCH_D0648);
+    if let (Ok(r1a9), Ok(r29c)) = (PhyReg::try_from(0x1A9), PhyReg::try_from(0x29C)) {
+        phy.mod_phy(r1a9, 0x4000, 0x0000);
+        phy.mod_phy(r29c, 0x1FE0, 0x0C00);
+    }
+    phy.apply_batch(&phy_tables::BATCH_D064C);
+    if let Ok(r) = PhyReg::try_from(0x298) {
+        phy.mod_phy(r, 0xFF00, 0x7700);
+    }
+    if let Ok(r) = PhyReg::try_from(0x3A9) {
+        phy.mod_phy(r, 0x8000, 0x0000);
+    }
+    phy.apply_batch(&phy_tables::BATCH_D6A68);
+
+    // FUN_001d784c: populate RFSEQ table 7 + tables 0x19, 0x1A, 0x14, 2.
+    phy.write_table_u16(7, 0x000, &phy_tables::T7_00);
+    phy.write_table_u16(7, 0x010, &phy_tables::T7_10);
+    phy.write_table_u16(7, 0x020, &phy_tables::T7_20);
+    phy.write_table_u16(7, 0x070, &phy_tables::T7_70);
+    phy.write_table_u16(7, 0x080, &phy_tables::T7_80);
+    phy.write_table_u16(7, 0x090, &phy_tables::T7_90);
+    phy.write_table_u16(7, 0x121, &phy_tables::T7_121);
+    phy.write_table_u16(7, 0x131, &phy_tables::T7_121);
+    phy.write_table_u16(7, 0x124, &phy_tables::T7_124);
+    phy.write_table_u16(7, 0x137, &phy_tables::T7_124);
+    for off in [0x3C6u16, 0x3C7, 0x3D6, 0x3D7, 0x3E6, 0x3E7] {
+        phy.write_table_u16(7, off, &[0x0020]);
+    }
+    phy.write_table_u16(7, 0x0E7, &[0x0028]);
+    phy.write_table_u16(7, 0x0E8, &[0x002B]);
+    phy.write_table_u16(7, 0x14B, &[0x82C0]);
+    phy.write_table_u32(0x19, 0, &phy_tables::T19);
+    phy.write_table_u32(0x1A, 0, &phy_tables::T1A);
+    phy.write_table_u48(0x14, 0, 0x0000, 0x0002, 0x0000);
+    phy.write_table_u48(0x14, 1, 0x0034, 0x0003, 0x0000);
+    phy.write_table_u48(0x14, 2, 0x0000, 0x0002, 0x0000);
+    phy.write_table_u48(0x14, 3, 0x000C, 0x0003, 0x0000);
+    phy.write_table_u48(0x14, 4, 0x4000, 0x0000, 0x0000);
+    phy.write_table_u48(0x14, 5, 0x0000, 0x0000, 0x0000);
+    phy.write_table_u8(2, 0, &phy_tables::T2);
+
+    // FUN_001d73cc (20 MHz) + FUN_001cec40 (20 MHz 2.4 GHz).
+    for &(reg, mask, val) in &[
+        (0x076u16, 0x0010u16, 0x0010u16),
+        (0x076, 0x0007, 0x0001),
+        (0x140, 0x0800, 0x0800),
+        (0x164, 0x0010, 0x0010),
+        (0x180, 0x001F, 0x0015),
+        (0x176, 0x0020, 0x0000),
+        (0x1AE, 0x01FC, 0x0030),
+        (0x1AE, 0xFE00, 0x1600),
+        (0x1B5, 0x00FF, 0x0097),
+        (0x312, 0x00FF, 0x0013),
+        (0x313, 0xFF00, 0x1300),
+        (0x361, 0x1FFF, 0x0080),
+        (0x6ED, 0x00FF, 0x000A),
+        (0x6EF, 0x00FF, 0x000F),
+        (0x6EF, 0xFF00, 0x0E00),
+        (0x73A, 0x0080, 0x0080),
+        (0x725, 0x0200, 0x0200),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.mod_phy(r, mask, val);
+        }
+    }
+    // Set rfseq table 7 @ 0x142..0x14A bits [8:3] = 5 (20 MHz, FUN_001d7280).
+    for idx in 0..9u16 {
+        let lo = phy.read_table_u16(7, 0x142 + idx);
+        let hi = phy.read_table_u16(7, 0x362 + idx);
+        let mut combined = (lo as u32) | ((hi as u32) << 16);
+        combined = (combined & !0x01F8) | (5 << 3) | (5 << 6);
+        phy.write_table_u16(7, 0x142 + idx, &[combined as u16]);
+        phy.write_table_u16(7, 0x362 + idx, &[(combined >> 16) as u16]);
+    }
+    phy.write_table_u16(7, 0x030, &phy_tables::T7_30);
+    phy.write_table_u16(7, 0x0A0, &phy_tables::T7_A0);
+    phy.write_table_u16(7, 0x040, &phy_tables::T7_40);
+    phy.write_table_u16(7, 0x0B0, &phy_tables::T7_B0);
+    phy.write_table_u16(7, 0x050, &phy_tables::T7_50);
+    phy.write_table_u16(7, 0x0C0, &phy_tables::T7_C0);
+    phy.apply_batch(&phy_tables::BATCH_D75B8);
+    for &(reg, val) in &[(0x197u16, 0x0014u16), (0x198, 0x0010)] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, val);
+        }
+    }
+
+    // FUN_001d2b74 (20 MHz, bw/clock mux): phy[0x175] and rad[0xAB].
+    phy.apply_batch(&phy_tables::BATCH_D2D20);
+    phy.apply_batch(&phy_tables::BATCH_D2D24);
+    if let Ok(rab) = RadioReg::try_from(0xAB) {
+        phy.mod_radio(rab, 0x000E, 0x0008);
+    }
+    if let Ok(r175) = PhyReg::try_from(0x175) {
+        phy.mod_phy(r175, 0x0010, 0x0000);
+    }
+
+    // FUN_001D_70B4 (2G RF/LNA/TR switch) + FUN_001D_70FC (CCA/ED thresholds).
+    const BATCH_2G_RF_SW: [u16; 18] = [
+        0x80C0, 0x0001, 0x0001, 0x80C1, 0x0040, 0x0000, 0x80C3, 0x0020, 0x0020, 0x80C1, 0x0400,
+        0x0400, 0x80C3, 0x0010, 0x0010, 0x80C4, 0x0200, 0x0200,
+    ];
+    phy.apply_batch(&BATCH_2G_RF_SW);
+    if let Ok(rcc) = RadioReg::try_from(0xCC) {
+        phy.mod_radio(rcc, 0x007E, 0x0008);
+    }
+
+    // FUN_001d35dc + FUN_001d36a4 + FUN_001d6c34 + FUN_001de506 + FUN_001dc74c:
+    // Populate 2.4 GHz RX gain tables (0x0B, 0x44, 0x45) and initial AGC gains (0x6DC..0x6FE).
+    phy.write_table_u8(0x0B, 0x10, &phy_tables::T0B_10_MAX);
+    phy.write_table_u8(0x0B, 0x50, &phy_tables::T0B_10_MAX);
+    phy.write_table_u8(0x0B, 0x20, &phy_tables::T0B_20_CLIP);
+    phy.write_table_u8(0x0B, 0x60, &phy_tables::T0B_20_CLIP);
+    phy.write_table_u8(0x44, 0x08, &phy_tables::T44_08_LNA1);
+    phy.write_table_u8(0x45, 0x08, &phy_tables::T45_08_IDX);
+    phy.write_table_u8(0x44, 0x10, &phy_tables::T44_08_LNA1);
+    phy.write_table_u8(0x45, 0x10, &phy_tables::T45_08_IDX);
+    phy.write_table_u8(0x44, 0x20, &phy_tables::T44_20_GAIN);
+    phy.write_table_u8(0x45, 0x20, &phy_tables::T45_20_IDX);
+    phy.write_table_u8(0x45, 0x73, &[2]);
+    phy.write_table_u8(0x0B, 0x08, &phy_tables::T45_08_IDX);
+    phy.write_table_u8(0x0B, 0x48, &phy_tables::T45_08_IDX);
+    // Initial RX gain targets (FUN_001dc74c / FUN_001d484e, elna_on=0, 2.4 GHz):
+    // phy[0x6DC..0x6E5] = lna1/lna2/tia/lpf codes, phy[0x6E8/0x6FE] = initgain clip, phy[0x6F9/0x6FA].
+    for &(reg, val) in &[
+        (0x6DCu16, 0x000Au16),
+        (0x6DD, 0x0004),
+        (0x6DE, 0x0008),
+        (0x6DF, 0x0004),
+        (0x6E0, 0x0006),
+        (0x6E1, 0x0004),
+        (0x6E2, 0x0004),
+        (0x6E3, 0x0004),
+        (0x6E4, 0x0002),
+        (0x6E5, 0x0004),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, val);
+        }
+    }
+    for &(reg, mask, val) in &[
+        (0x6E8u16, 0xFF00u16, 0x3700u16),
+        (0x6FE, 0xFF00, 0x3700),
+        (0x6F9, 0x007F, 0x0002),
+        (0x6FA, 0x0001, 0x0000),
+        (0x40F, 0x2000, 0x0000),
+    ] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.mod_phy(r, mask, val);
+        }
+    }
+    const CCA_REGS: [(u16, u16, u16); 13] = [
+        (0xD10, 0x001C, 0x0018),
+        (0xD11, 0x000F, 0x000F),
+        (0xD12, 0x000F, 0x0002),
+        (0xD13, 0x000F, 0x0004),
+        (0xD14, 0x000F, 0x0005),
+        (0xD15, 0x000F, 0x0006),
+        (0xD16, 0x000F, 0x0008),
+        (0xD17, 0x07FF, 0x0001),
+        (0xD18, 0x07FF, 0x0050),
+        (0xD19, 0x07FF, 0x0050),
+        (0xD1A, 0x07FF, 0x0050),
+        (0xD1B, 0x07FF, 0x0050),
+        (0xD1C, 0x07FF, 0x0014),
+    ];
+    for &(reg, mask, val) in &CCA_REGS {
+        if let Ok(pr) = PhyReg::try_from(reg) {
+            phy.mod_phy(pr, mask, val);
+        }
+    }
+
+    // FUN_001D_7064: run rfseq RX/TX switch sequence to ungate analog RX path.
+    if let (Ok(r720), Ok(r728), Ok(r73e), Ok(r406), Ok(r400), Ok(r402), Ok(r403), Ok(r19e)) = (
+        PhyReg::try_from(0x720),
+        PhyReg::try_from(0x728),
+        PhyReg::try_from(0x73E),
+        PhyReg::try_from(0x406),
+        PhyReg::try_from(0x400),
+        PhyReg::try_from(0x402),
+        PhyReg::try_from(0x403),
+        PhyReg::try_from(0x19E),
+    ) {
+        phy.mod_phy(r720, 0x0002, 0x0002);
+        phy.mod_phy(r728, 0x0002, 0x0000);
+        // FUN_001d6f48(1)
+        phy.write_phy(r73e, 0x1C00);
+        phy.mod_phy(r406, 0x0008, 0x0008);
+        phy.mod_phy(r406, 0xF000, 0x0000);
+        // FUN_001d6f94(0) and (1): trigger rfseq events 0 (RX) and 1 (TX)
+        for ev_bit in [0x0001u16, 0x0002u16] {
+            let s400 = phy.read_phy(r400);
+            let s19e = phy.read_phy(r19e);
+            phy.mod_phy(r19e, 0x0001, 0x0001);
+            let v400 = phy.read_phy(r400);
+            phy.write_phy(r400, v400 | 0x0003);
+            let v402 = phy.read_phy(r402);
+            phy.write_phy(r402, v402 | ev_bit);
+            for _ in 0..2000 {
+                if (phy.read_phy(r403) & ev_bit) == 0 {
+                    break;
+                }
+                phy.delay_us(10);
+            }
+            phy.write_phy(r400, s400);
+            phy.write_phy(r19e, s19e);
+        }
+        phy.mod_phy(r720, 0x0002, 0x0000);
+        // FUN_001d6f48(0)
+        phy.write_phy(r73e, 0x0000);
+        phy.mod_phy(r406, 0x0008, 0x0000);
+    }
+
+    // FUN_001D_0E7C + FUN_001D_0814 + FUN_001D_0E08: 2.4 GHz RX front-end, ADC, and FIR LUTs.
+    phy.apply_batch(&phy_tables::BATCH_2G_RX_FE);
+    phy.apply_batch(&phy_tables::BATCH_RAD_ADC_A);
+    phy.apply_batch(&phy_tables::BATCH_RAD_ADC_B);
+    for (i, &v) in phy_tables::RAD_RX_LUT_EF.iter().enumerate() {
+        if let Ok(rr) = RadioReg::try_from(0xEF + i as u16) {
+            phy.write_radio(rr, v as u16);
+        }
+    }
+    for (i, &v) in phy_tables::RAD_RX_LUT_123.iter().enumerate() {
+        if let Ok(rr) = RadioReg::try_from(0x123 + i as u16) {
+            phy.write_radio(rr, v);
+        }
+    }
+
+    // Restore normal 2.4 GHz RX path (FUN_001d851c exit): do NOT leave DC-cal override
+    // (`rad[0xC4]`/`rad[0xBA]` bits 0..1) active, as that mutes/shorts the LNA input!
+    if let (Ok(rc4), Ok(rba), Ok(r402)) = (
+        RadioReg::try_from(0xC4),
+        RadioReg::try_from(0xBA),
+        PhyReg::try_from(0x402),
+    ) {
+        phy.mod_radio(rc4, 0x0003, 0x0000);
+        phy.mod_radio(rba, 0x0003, 0x0000);
+        phy.mod_phy(r402, 0x8000, 0x8000);
+    }
+    phy.apply_batch(&phy_tables::BATCH_PAPD_IDLE);
+
+    // FUN_001D_11F8: reset RX baseband classifier/AGC (phy[0x16a] pulse bit 15).
+    if let Ok(r16a) = PhyReg::try_from(0x16A) {
+        let v = phy.read_phy(r16a);
+        phy.write_phy(r16a, v | 0x8000);
+        phy.write_phy(r16a, v & 0x7FFF);
+        phy.delay_us(10);
+    }
+
+    // FUN_001D_8490(0): enable 2.4 GHz RX front-end (phy[0x140] |= 7, DAT_001d8488).
+    if let Ok(r140) = PhyReg::try_from(0x140) {
+        phy.mod_phy(r140, 0x0007, 0x0007);
+    }
+    for reg in [0x2EDu16, 0x2F1, 0x2F5, 0x2F9] {
+        if let Ok(pr) = PhyReg::try_from(reg) {
+            phy.mod_phy(pr, 0x0010, 0x0010);
+        }
+    }
+    // FUN_001C_EF1C: enable 1-core RX chain/classifier config (phy[0x7F0..0x7F4]).
+    for &(reg, mask, val) in &[
+        (0x7F0u16, 0x0001u16, 0x0001u16),
+        (0x7F0, 0x0002, 0x0000),
+        (0x7F1, 0x001F, 0x0001),
+        (0x7F1, 0x03E0, 0x0020),
+        (0x7F2, 0x007F, 0x0005),
+        (0x7F2, 0x3F80, 0x0280),
+        (0x7F3, 0x007F, 0x0005),
+        (0x7F4, 0x0007, 0x0007),
+    ] {
+        if let Ok(pr) = PhyReg::try_from(reg) {
+            phy.mod_phy(pr, mask, val);
+        }
+    }
+    // FUN_001C_E7F2(1): clear radio/phy 0x6D4 bit 14.
+    if let Ok(r6d4) = PhyReg::try_from(0x6D4) {
+        phy.mod_phy(r6d4, 0x4000, 0x0000);
+    }
+    // FUN_001D_7C4E(1, 0): ungate RX gain table mux (phy[0x678] bit 2).
+    if let Ok(r678) = PhyReg::try_from(0x678) {
+        phy.mod_phy(r678, 0x0004, 0x0004);
+    }
+    // Ensure ADC/RX path active (phy[0x400] bit 0 = 1?) - keep dump to inspect!
+
+    rc_cal
+}
+
+fn vco_cal(phy: &mut Phy<'_>) {
+    if let (Ok(r3f), Ok(r35), Ok(r24), Ok(r38), Ok(r2c)) = (
+        RadioReg::try_from(0x3F),
+        RadioReg::try_from(0x35),
+        RadioReg::try_from(0x24),
+        RadioReg::try_from(0x38),
+        RadioReg::try_from(0x2C),
+    ) {
+        phy.mod_radio(r3f, 0x000F, 0x000F);
+        phy.mod_radio(r3f, 0x0F00, 0x0F00);
+        phy.mod_radio(r35, 0x4000, 0x0000);
+        phy.apply_batch(&phy_tables::BATCH_VCO_CAL);
+        phy.delay_us(11);
+        phy.mod_radio(r24, 0x0001, 0x0001);
+        phy.mod_radio(r38, 0x0040, 0x0040);
+        phy.delay_us(1);
+        phy.mod_radio(r2c, 0x2000, 0x2000);
+    }
+}
+
+/// Tunes Radio 20691 + AC-PHY rev 20 to a 2.4 GHz 20 MHz channel (`0x1D1938` + `0x1DC38C`).
+fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, u16), PhyError> {
+    let entry = phy_tables::RADIO20691_2G_CHANNELS
+        .iter()
+        .find(|e| e.ch == ch)
+        .ok_or(PhyError::UnknownChannel)?;
+
+    // Band select 2.4 GHz (FUN_001D_EC9C: phy[0x003] bit 8 = 0).
+    if let Ok(r03) = PhyReg::try_from(0x003) {
+        phy.mod_phy(r03, 0x0100, 0x0000);
+    }
+
+    // Save radio 0xC3 bits [5:4] for 2.4 GHz.
+    let saved_c3 = RadioReg::try_from(0xC3)
+        .map(|r| phy.read_radio(r))
+        .unwrap_or(0);
+    if let Ok(rc3) = RadioReg::try_from(0xC3) {
+        phy.mod_radio(rc3, 0x0030, 0x0000);
+    }
+
+    phy.apply_batch(&phy_tables::BATCH_TUNE_PRE);
+    if band_reset && let Ok(r728) = PhyReg::try_from(0x728) {
+        phy.mod_phy(r728, 0x0100, 0x0100);
+        phy.delay_us(1);
+        phy.mod_phy(r728, 0x0100, 0x0000);
+    }
+    if let Ok(r2a) = RadioReg::try_from(0x2A) {
+        phy.mod_radio(r2a, 0x0F00, 0x0F00);
+    }
+    // 2.4 GHz PLL charge pump / loop filter setup (FUN_001D_03A8 -> 0x1FD012).
+    phy.apply_batch(&phy_tables::BATCH_2G_PLL_CFG);
+
+    // Exact Radio 20691 PLL register order from FUN_001D_1938 (entry.vals[i] == param_2[i+2]).
+    const PLL_WRITE_ORDER: [(u16, usize); 18] = [
+        (0x2C, 0),
+        (0x36, 1),
+        (0x37, 2),
+        (0x18, 3),
+        (0x19, 4),
+        (0xA6, 11),
+        (0x1D, 5),
+        (0x1E, 6),
+        (0x20, 7),
+        (0x1B, 8),
+        (0x1C, 9),
+        (0xA5, 10),
+        (0xBC, 12),
+        (0x55, 13),
+        (0x58, 14),
+        (0xAD, 15),
+        (0x6A, 16),
+        (0x70, 17),
+    ];
+    for &(reg, idx) in &PLL_WRITE_ORDER {
+        if let Ok(rr) = RadioReg::try_from(reg) {
+            phy.write_radio(rr, entry.vals[idx]);
+        }
+    }
+    if let Ok(r26) = RadioReg::try_from(0x26) {
+        phy.mod_radio(r26, 0x0010, 0x0000);
+    }
+    phy.apply_batch(&phy_tables::BATCH_TUNE_POST);
+
+    let mut pll_st = 0u16;
+    for _ in 0..3 {
+        vco_cal(phy);
+        phy.delay_us(200);
+        if let Ok(r39) = RadioReg::try_from(0x39) {
+            pll_st = phy.read_radio(r39);
+            if (pll_st & 0x0004) == 0 {
+                break;
+            }
+        }
+    }
+    let pll_3b_pre = RadioReg::try_from(0x3B)
+        .map(|r| phy.read_radio(r))
+        .unwrap_or(0xDEAD);
+
+    // Post-tune 2.4 GHz RX path setup (FUN_001D_03E8 + FUN_001D_2B74 20MHz).
+    phy.apply_batch(&phy_tables::BATCH_RX_POST_A);
+    phy.apply_batch(&phy_tables::BATCH_RX_POST_2G);
+    if let Ok(rab) = RadioReg::try_from(0xAB) {
+        phy.mod_radio(rab, 0x000E, 0x0008);
+    }
+
+    if let Ok(rc3) = RadioReg::try_from(0xC3) {
+        phy.mod_radio(rc3, 0x0030, saved_c3 & 0x0030);
+    }
+
+    // AC-PHY channel-dependent frequency/resampler regs (FUN_001D_2A80 + 0x1CF626 + 0x1CF65A).
+    let freq = entry.freq_mhz as u32;
+    let cfo = ((3u64 * freq as u64) << 24) / 3840u64;
+    if let (Ok(r1a6), Ok(r1a7), Ok(r601)) = (
+        PhyReg::try_from(0x1A6),
+        PhyReg::try_from(0x1A7),
+        PhyReg::try_from(0x601),
+    ) {
+        phy.write_phy(r1a6, (cfo & 0xFFFF) as u16);
+        phy.mod_phy(r1a7, 0x03FF, ((cfo >> 16) & 0x03FF) as u16);
+        phy.mod_phy(r601, 0x0001, 0x0001);
+    }
+    if let (Ok(r372), Ok(r375)) = (PhyReg::try_from(0x372), PhyReg::try_from(0x375)) {
+        phy.write_phy(r372, ((freq * 4 + 5) / 10) as u16);
+        phy.write_phy(r375, (((freq >> 1) + 0x0028_0000) / freq) as u16);
+    }
+    for reg in [0x31Cu16, 0x31D, 0x31E, 0x31F] {
+        if let Ok(r) = PhyReg::try_from(reg) {
+            phy.write_phy(r, 0x00FF);
+        }
+    }
+    if let (Ok(r164), Ok(r30f), Ok(r600), Ok(r19e), Ok(r40a), Ok(r03)) = (
+        PhyReg::try_from(0x164),
+        PhyReg::try_from(0x30F),
+        PhyReg::try_from(0x600),
+        PhyReg::try_from(0x19E),
+        PhyReg::try_from(0x40A),
+        RadioReg::try_from(0x03),
+    ) {
+        phy.mod_phy(r164, 0x0010, 0x0000);
+        phy.mod_phy(r30f, 0xC000, 0x0000);
+        phy.mod_phy(r600, 0x0008, 0x0008);
+        phy.mod_phy(r19e, 0x0040, 0x0040);
+        phy.mod_phy(r40a, 0x0200, 0x0200);
+        phy.mod_radio(r03, 0x0010, 0x0000);
+    }
+
+    // Reset PHY RX/TX state machine (FUN_001D_61C8).
+    if let (Ok(r01), Ok(r19e)) = (PhyReg::try_from(0x001), PhyReg::try_from(0x19E)) {
+        phy.mod_phy(r01, 0x4000, 0x4000);
+        phy.delay_us(1);
+        phy.mod_phy(r19e, 0x0001, 0x0001);
+        phy.delay_us(1);
+        phy.mod_phy(r01, 0x4000, 0x0000);
+        phy.delay_us(1);
+        phy.mod_phy(r19e, 0x0001, 0x0000);
+        phy.delay_us(2);
+    }
+
+    // Settle PLL (FUN_001D_212E).
+    let mut pll_3b_post = 0u16;
+    if let Ok(r3b) = RadioReg::try_from(0x3B) {
+        for _ in 0..100 {
+            phy.delay_us(10);
+            pll_3b_post = phy.read_radio(r3b);
+            if (pll_3b_post & 0x0100) != 0 {
+                break;
+            }
+        }
+    }
+    phy.delay_us(120);
+
+    // Pack (r39 low 8 bits | r3b_pre << 8) if r3b_post is 0, else r3b_post!
+    let _ = pll_3b_pre;
+    let combined_pll = if pll_3b_post != 0 {
+        pll_3b_post
+    } else {
+        (pll_st & 0x00FF) | (pll_3b_pre << 8)
+    };
+    Ok((entry.freq_mhz, combined_pll))
+}
+
+/// `d11rxhdr_le` (4 B DMA `RxFrameSize`/pad + 34 B `d11rxhdr` = 38 B `RO`) followed by
+/// 6-byte PLCP header places the 802.11 MAC header at offset 44 on `corerev 54`.
+const D11_MAC_HDR_OFFSET: usize = D11_RX_OFFSET + 6;
+
+/// Parses `RxStatus1` (`d11rxhdr_le` offset 16 bit 0 = `RXS_FCSERR`) and the 802.11
+/// Frame Control at `D11_MAC_HDR_OFFSET` (with fallback check at `D11_RX_OFFSET`).
+fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
+    let fcs_err = buf.len() >= 18 && (u16::from_le_bytes([buf[16], buf[17]]) & 1) != 0;
+    for &off in &[D11_MAC_HDR_OFFSET, D11_RX_OFFSET, 40usize, 42] {
+        if off + 24 <= buf.len() {
+            let fc = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            let ver = fc & 0x3;
+            let ftype = ((fc >> 2) & 0x3) as u8;
+            let subtype = ((fc >> 4) & 0xF) as u8;
+            if ver == 0
+                && ftype == 0
+                && subtype == 8
+                && buf[off + 4..off + 10] == [0xFF; 6]
+            {
+                return (true, ftype, subtype, !fcs_err);
+            }
+        }
+    }
+    if D11_MAC_HDR_OFFSET + 2 <= buf.len() {
+        let fc = u16::from_le_bytes([buf[D11_MAC_HDR_OFFSET], buf[D11_MAC_HDR_OFFSET + 1]]);
+        let ftype = ((fc >> 2) & 0x3) as u8;
+        let subtype = ((fc >> 4) & 0xF) as u8;
+        return (false, ftype, subtype, !fcs_err);
+    }
+    (false, 3, 0, !fcs_err)
+}
+
+/// Milestone 4c: initializes AC-PHY rev 20 + Radio 20691, applies 2.4 GHz band initvals
+/// (including `MacControl::DISCARD_PMQ` before `configure_fifos`), sets up RX FIFO 0
+/// DMA64 (`0x1800_1220`), scans 2.4 GHz channels `[1, 6, 11]`, captures real 802.11
+/// frames off the air, and publishes `CYWRX001` at `0x0025_F600`.
+pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Suspended>, PhyError> {
+    let mut rep = RxReport::default();
+
+    // Bring up AC-PHY rev 20 + Radio 20691 + RC cal while MAC is suspended.
+    let rc_cal = {
+        let mut phy = core.phy();
+        init_acphy_2g(&mut phy)
+    };
+    rep.rc_cal = [
+        U32::new(rc_cal[0]),
+        U32::new(rc_cal[1]),
+        U32::new(rc_cal[2]),
+    ];
+
+    // Apply 2.4 GHz band initvals (sets DISCARD_PMQ | INFRA) and configure FIFOs.
+    core.configure_fifos();
+    core.apply_bs_initvals(&phy_tables::D11_BS_INITVALS_2G);
+    core.configure_fifos();
+    // Restore PSM_RUN=1 before tune_2g_channel & RX.
+    core.resume_psm();
+
+    // Set up D11 RX FIFO 0 DMA64 ring in reclaimed UCODE_STAGE SRAM.
+    let mut rx_ring = unsafe { Ring::<RING_LEN>::new(D11_RX_RING_ADDR, D11_RX_BUF_BASE) };
+    let rx_dis = unsafe { Channel::<D11Rx, Disabled>::reset_rx() }.map_err(|_| {
+        rep.state = U32::new(0xE200);
+        rep.err_code = U32::new(PhyError::DmaError as u32);
+        publish_rx_report(&rep);
+        PhyError::DmaError
+    })?;
+    rx_ring.zero_descs();
+    for i in 0..RING_LEN {
+        unsafe {
+            ptr::write_bytes(rx_ring.buf_addr(i) as *mut u8, 0, BUF_SIZE);
+        }
+        rx_ring.post_rx_desc(i);
+    }
+    let rx_ch = unsafe { rx_dis.enable_rx(D11_RX_RING_ADDR as u32, D11_RX_OFFSET) }.map_err(|_| {
+        rep.state = U32::new(0xE201);
+        rep.err_code = U32::new(PhyError::DmaError as u32);
+        publish_rx_report(&rep);
+        PhyError::DmaError
+    })?;
+    unsafe {
+        rx_ch.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
+    }
+
+    let mut rx_in = 0usize;
+    let mut rx_frames = 0u32;
+    let mut beacon_frames = 0u32;
+    let mut mgmt_frames = 0u32;
+    let mut data_frames = 0u32;
+    let mut ctrl_frames = 0u32;
+    let mut fcs_ok_frames = 0u32;
+
+    for (ci, &ch) in [1u8, 6, 11].iter().enumerate() {
+        let (freq_mhz, pll_st) = {
+            let mut phy = core.phy();
+            tune_2g_channel(&mut phy, ch, ci == 0)?
+        };
+        rep.pll_ch[ci] = U32::new(pll_st as u32);
+        rep.channel_tuned = U32::new(ch as u32);
+        rep.freq_mhz = U32::new(freq_mhz as u32);
+        rep.radio_pll_status = U32::new(pll_st as u32);
+
+        // Set M_CURCHANNEL (0x00A0) = 2.4 GHz, 20 MHz, channel `ch`.
+        core.write_shm16_checked(0x00A0, 0x1000 | ch as u16);
+        let rx_core = core.enable_rx();
+        rep.tsf_0 = U32::new(rx_core.tsf_low());
+
+        for _ in 0..600 {
+            delay_us(1000);
+            while let Some(curr_idx) = rx_ring.idx_from_curr(rx_ch.curr_desc_offset()) {
+                if curr_idx == rx_in {
+                    break;
+                }
+                dmb();
+                let buf_ptr = rx_ring.buf_addr(rx_in) as *const u8;
+                let hw_word = unsafe { ptr::read_volatile(buf_ptr as *const u32) };
+                let hw_len = (hw_word & 0xFFFF) as usize;
+                let total_len = hw_len.saturating_add(D11_MAC_HDR_OFFSET).min(BUF_SIZE);
+                if hw_len > 0 {
+                    let raw = unsafe { core::slice::from_raw_parts(buf_ptr, total_len) };
+                    rx_frames = rx_frames.wrapping_add(1);
+                    rep.last_hw_len = U32::new(hw_len as u32);
+
+                    if rep.sample_len.get() == 0 {
+                        let copy_n = total_len.min(RX_SAMPLE_LEN);
+                        rep.sample[..copy_n].copy_from_slice(&raw[..copy_n]);
+                        rep.sample_len = U32::new(copy_n as u32);
+                    }
+
+                    let (is_bcn, ftype, _subtype, fcs_ok) = classify_d11_frame(raw);
+                    if fcs_ok {
+                        fcs_ok_frames = fcs_ok_frames.wrapping_add(1);
+                    }
+                    match ftype {
+                        0 => mgmt_frames = mgmt_frames.wrapping_add(1),
+                        1 => ctrl_frames = ctrl_frames.wrapping_add(1),
+                        2 => data_frames = data_frames.wrapping_add(1),
+                        _ => {}
+                    }
+                    if is_bcn {
+                        beacon_frames = beacon_frames.wrapping_add(1);
+                        if rep.sample_bcn_len.get() == 0 {
+                            let copy_n = total_len.min(RX_SAMPLE_LEN);
+                            rep.sample_bcn[..copy_n].copy_from_slice(&raw[..copy_n]);
+                            rep.sample_bcn_len = U32::new(copy_n as u32);
+                        }
+                    }
+                }
+
+                // Clear header & repost descriptor, keeping 1 gap (PTR = rx_in).
+                unsafe {
+                    ptr::write_bytes(buf_ptr as *mut u8, 0, 64);
+                }
+                rx_ring.post_rx_desc(rx_in);
+                let ptr_off = rx_ring.ptr_offset(rx_in);
+                rx_in = (rx_in + 1) % RING_LEN;
+                unsafe {
+                    rx_ch.write_ptr(ptr_off);
+                }
+            }
+            if beacon_frames >= 3 {
+                break;
+            }
+        }
+
+        rep.tsf_1 = U32::new(rx_core.tsf_low());
+        rep.maccontrol = U32::new(rx_core.maccontrol());
+        rep.macintstatus = U32::new(rx_core.macintstatus());
+        rep.psmdebug = U32::new(rx_core.psmdebug());
+        rep.d11_rx_ctrl = U32::new(rx_ch.control());
+        rep.d11_rx_status0 = U32::new(rx_ch.status0());
+        rep.d11_rx_status1 = U32::new(rx_ch.status1());
+
+        core = rx_core.disable_rx().map_err(|_| {
+            rep.state = U32::new(0xE202);
+            rep.err_code = U32::new(PhyError::MacSuspendTimeout as u32);
+            publish_rx_report(&rep);
+            PhyError::MacSuspendTimeout
+        })?;
+
+        if beacon_frames >= 3 {
+            break;
+        }
+    }
+
+    rep.d11_phydebug = U32::new(core.phydebug());
+    rep.shm_dbgst = U32::new(core.read_dbgst() as u32);
+    {
+        let mut phy = core.phy();
+        const DBG_PHY: [u16; 6] = [0x003, 0x047, 0x048, 0x049, 0x19E, 0x400];
+        for (dst, &r) in rep.dbg_phy.iter_mut().zip(DBG_PHY.iter()) {
+            if let Ok(pr) = PhyReg::try_from(r) {
+                *dst = U32::new(phy.read_phy(pr) as u32);
+            }
+        }
+        const DBG_RAD: [u16; 4] = [0x003, 0x026, 0x02C, 0x03B];
+        for (dst, &r) in rep.dbg_rad.iter_mut().zip(DBG_RAD.iter()) {
+            if let Ok(rr) = RadioReg::try_from(r) {
+                *dst = U32::new(phy.read_radio(rr) as u32);
+            }
+        }
+    }
+
+    rep.rx_frames = U32::new(rx_frames);
+    rep.beacon_frames = U32::new(beacon_frames);
+    rep.mgmt_frames = U32::new(mgmt_frames);
+    rep.data_frames = U32::new(data_frames);
+    rep.ctrl_frames = U32::new(ctrl_frames);
+    rep.fcs_ok_frames = U32::new(fcs_ok_frames);
+    rep.state = U32::new(1);
+    rep.err_code = U32::new(0);
+    publish_rx_report(&rep);
+    Ok(core)
 }
