@@ -78,6 +78,7 @@ struct load_ctx {
 	u32 sbwad;
 	u32 cr4_wrap;
 	u32 d11_wrap;
+	u32 expected_iv_cnt;
 	u8 *tel1;
 	u8 *tel2;
 	u8 *echo_rx;
@@ -342,10 +343,10 @@ static void dump_d11_regs(struct load_ctx *ctx, const char *tag)
 
 static int stage_ucode_if_present(struct load_ctx *ctx)
 {
-	const struct firmware *uc = NULL, *tpl = NULL;
-	u8 zeros[16] = { 0 };
-	u8 hdr[16];
-	size_t tpl_sz = 0, total;
+	const struct firmware *uc = NULL, *tpl = NULL, *iv = NULL;
+	u8 zeros[20] = { 0 };
+	u8 hdr[20];
+	size_t tpl_sz = 0, iv_sz = 0, total;
 	int err;
 
 	/* Always clear the staging header first so stale images can never be reused. */
@@ -363,13 +364,20 @@ static int stage_ucode_if_present(struct load_ctx *ctx)
 	}
 	if (request_firmware(&tpl, "cyw43455-tpl.bin", &ctx->func1->dev) == 0)
 		tpl_sz = tpl->size;
+	err = request_firmware(&iv, "cyw43455-initvals.bin", &ctx->func1->dev);
+	if (err) {
+		pr_err("cyw_load: cyw43455-initvals.bin required (%d)\n", err);
+		goto out_rel;
+	}
+	iv_sz = iv->size;
 
-	if (uc->size < 4 || (uc->size & 3) || (tpl_sz & 3) ||
-	    uc->size > UCODE_STAGE_MAX || tpl_sz > UCODE_STAGE_MAX) {
+	if (uc->size < 4 || (uc->size & 3) || (tpl_sz & 3) || iv_sz == 0 || (iv_sz & 7) ||
+	    uc->size > UCODE_STAGE_MAX || tpl_sz > UCODE_STAGE_MAX || iv_sz > UCODE_STAGE_MAX) {
 		err = -EINVAL;
 		goto out_rel;
 	}
-	total = sizeof(hdr) + uc->size + tpl_sz;
+	ctx->expected_iv_cnt = (u32)(iv_sz / 8);
+	total = sizeof(hdr) + uc->size + tpl_sz + iv_sz;
 	if (total > UCODE_STAGE_MAX) {
 		err = -EFBIG;
 		goto out_rel;
@@ -379,17 +387,23 @@ static int stage_ucode_if_present(struct load_ctx *ctx)
 	err = bp_rw(ctx, true, UCODE_STAGE + sizeof(hdr), (u8 *)uc->data, uc->size);
 	if (!err && tpl)
 		err = bp_rw(ctx, true, UCODE_STAGE + sizeof(hdr) + uc->size, (u8 *)tpl->data, tpl_sz);
+	if (!err && iv)
+		err = bp_rw(ctx, true, UCODE_STAGE + sizeof(hdr) + uc->size + tpl_sz, (u8 *)iv->data, iv_sz);
 	if (err)
 		goto out_rel;
 
-	memcpy(hdr, "CYWUCOD1", 8);
+	memcpy(hdr, "CYWUCOD2", 8);
 	put_unaligned_le32((u32)uc->size, hdr + 8);
 	put_unaligned_le32((u32)tpl_sz, hdr + 12);
+	put_unaligned_le32((u32)iv_sz, hdr + 16);
 	err = bp_rw(ctx, true, UCODE_STAGE, hdr, sizeof(hdr));
 	if (!err)
-		pr_info("cyw_load: staged ucode=%zu tpl=%zu @0x%08x\n", uc->size, tpl_sz, UCODE_STAGE);
+		pr_info("cyw_load: staged ucode=%zu tpl=%zu initvals=%zu @0x%08x\n",
+			uc->size, tpl_sz, iv_sz, UCODE_STAGE);
 
 out_rel:
+	if (iv)
+		release_firmware(iv);
 	if (tpl)
 		release_firmware(tpl);
 	release_firmware(uc);
@@ -447,14 +461,14 @@ static int wait_and_check_d11_report(struct load_ctx *ctx)
 
 	for (i = 0; i < 150; i++) {
 		if (!bp_rw(ctx, false, D11_REP_BASE, buf, sizeof(buf)) &&
-		    memcmp(buf, "CYWD11R1", 8) == 0) {
+		    memcmp(buf, "CYWD11R2", 8) == 0) {
 			err = 0;
 			break;
 		}
 		msleep(10);
 	}
 	if (err) {
-		pr_err("cyw_load: [d11-rs] timed out waiting for CYWD11R1\n");
+		pr_err("cyw_load: [d11-rs] timed out waiting for CYWD11R2\n");
 		return err;
 	}
 
@@ -480,23 +494,33 @@ static int wait_and_check_d11_report(struct load_ctx *ctx)
 		get_unaligned_le32(buf + 112),
 		get_unaligned_le32(buf + 52),
 		get_unaligned_le32(buf + 56));
-	pr_info("cyw_load: [d11-rs] psm=0x%08x->0x%08x tsf=0x%08x->0x%08x rev=%u.%u dbgst=0x%04x\n",
-		get_unaligned_le32(buf + 60),
-		get_unaligned_le32(buf + 64),
-		get_unaligned_le32(buf + 68),
-		get_unaligned_le32(buf + 72),
-		get_unaligned_le32(buf + 76),
-		get_unaligned_le32(buf + 80),
-		get_unaligned_le32(buf + 84));
+	{
+		u32 tsf0 = get_unaligned_le32(buf + 68);
+		u32 tsf1 = get_unaligned_le32(buf + 72);
+		u32 tsf_d = tsf1 - tsf0;
+		u32 dbg_pre = get_unaligned_le32(buf + 84);
+		u32 dbg_post = get_unaligned_le32(buf + 120);
+		u32 iv_cnt = get_unaligned_le32(buf + 116);
 
-	if (shm_ok != 1 || amt_ok != 1)
-		return -EIO;
-	if (load_ucode) {
-		if (state != 2 || err_code != 0 || poison_ok != 1 || rb_ok != 1 || mismatches != 0)
+		pr_info("cyw_load: [d11-rs] psm=0x%08x->0x%08x tsf=%u->%u (delta=%uus) initvals=%u rev=%u.%u dbgst=%u->%u\n",
+			get_unaligned_le32(buf + 60),
+			get_unaligned_le32(buf + 64),
+			tsf0, tsf1, tsf_d, iv_cnt,
+			get_unaligned_le32(buf + 76),
+			get_unaligned_le32(buf + 80),
+			dbg_pre, dbg_post);
+
+		if (shm_ok != 1 || amt_ok != 1)
 			return -EIO;
-	} else {
-		if (state != 1 || err_code != 3)
-			return -EIO;
+		if (load_ucode) {
+			if (state != 2 || err_code != 0 || poison_ok != 1 || rb_ok != 1 ||
+			    mismatches != 0 || iv_cnt != ctx->expected_iv_cnt ||
+			    dbg_pre != 3 || dbg_post != 0 || tsf_d < 490 || tsf_d > 510)
+				return -EIO;
+		} else {
+			if (state != 1 || err_code != 3)
+				return -EIO;
+		}
 	}
 	return 0;
 }

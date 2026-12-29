@@ -12,7 +12,7 @@ use crate::mmio::{CHIPCOMMON, RegisterWindow, dmb};
 use core::marker::PhantomData;
 use core::ptr;
 use cyw43455_fw::d11_report::{
-    D11_REPORT_ADDR, D11_REPORT_MAGIC, D11Report, UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC,
+    D11_REPORT_ADDR, D11_REPORT_MAGIC, D11Report, InitVal, UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC,
     UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
 };
 use cyw43455_regs::{
@@ -30,12 +30,14 @@ const CC_BASE: usize = 0x1800_0000;
 static D11: RegisterWindow = unsafe { RegisterWindow::new(D11_BASE, 0x1000) };
 static D11_WRAP: RegisterWindow = unsafe { RegisterWindow::new(D11_WRAP_BASE, 0x1000) };
 
-/// Measured ARM Cortex-R4 clock on Pi 5 CYW43455 (~166 MHz).
-const CYCLES_PER_US: u32 = 166;
+/// ARM Cortex-R4 clock inferred from 1 MHz D11 TSF measurement (~160 MHz).
+const CYCLES_PER_US: u32 = 160;
 /// Maximum SHM byte offset (corerev 54 has 0xD00+ 16-bit words -> < 0x2000 B).
 const MAX_SHM_BYTE_OFF: u32 = 0x2000;
 /// Maximum AMT slot count allocated by stock firmware (`0x0006_75D8`).
 const MAX_AMT_SLOTS: u32 = 12;
+/// Full hardware AMT slot count cleared by stock `0x0004_8334`.
+const AMT_CLEAR_COUNT: u32 = 64;
 /// Maximum template RAM end offset (byte address in template memory).
 const MAX_TPL_END: u32 = 0x1_0000;
 /// Distinct poison pattern written before ucode load to prove loader works.
@@ -50,6 +52,8 @@ pub enum D11Error {
     BadStage = 4,
     PsmStartTimeout = 5,
     BadOffset = 6,
+    PoisonFailed = 7,
+    UcodeMismatch = 8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,12 +143,44 @@ impl ObjMem {
     }
 }
 
+/// Validated D11 initvals table that cannot bypass `D11Core<S>` typestate or `Phy<'_>`.
+struct InitTable<'a>(&'a [InitVal]);
+
+impl<'a> TryFrom<&'a [InitVal]> for InitTable<'a> {
+    type Error = D11Error;
+
+    fn try_from(records: &'a [InitVal]) -> Result<Self, Self::Error> {
+        if records.is_empty() {
+            return Err(D11Error::BadStage);
+        }
+        for iv in records {
+            let addr = iv.addr.get() as usize;
+            let sz = iv.size.get() as usize;
+            let val = iv.value.get();
+            let valid_size = sz == 2 || sz == 4;
+            let high_ok = sz == 4 || (val >> 16) == 0;
+            let allowed_addr = (0x100..0x1000).contains(&addr)
+                && addr + sz <= 0x1000
+                && addr.is_multiple_of(sz)
+                && !(0x120..0x124).contains(&addr) // maccontrol
+                && !(0x1E0..0x1E4).contains(&addr) // clk_ctl_st
+                && !(0x200..0x380).contains(&addr) // DMA engines
+                && !(0x3D8..0x400).contains(&addr); // radio/PHY indirect ports
+            if !valid_size || !high_ok || !allowed_addr {
+                return Err(D11Error::BadStage);
+            }
+        }
+        Ok(Self(records))
+    }
+}
+
 struct StagedImage<'a> {
     ucode: &'a [U32],
     tpl: &'a [U32],
+    initvals: InitTable<'a>,
 }
 
-/// Parses and validates a host-staged `CYWUCOD1` image from `UCODE_STAGE_ADDR`,
+/// Parses and validates a host-staged `CYWUCOD2` image from `UCODE_STAGE_ADDR`,
 /// then clears its magic so a later boot without staging cannot reuse it.
 fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> {
     let hdr_ptr = UCODE_STAGE_ADDR as *mut u8;
@@ -162,14 +198,18 @@ fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> 
 
     let ucode_len = hdr.ucode_len.get() as usize;
     let tpl_len = hdr.tpl_len.get() as usize;
+    let iv_len = hdr.initvals_len.get() as usize;
     let total = size_of::<UcodeStageHeader>()
         .checked_add(ucode_len)
         .and_then(|v| v.checked_add(tpl_len))
+        .and_then(|v| v.checked_add(iv_len))
         .ok_or(D11Error::BadStage)?;
 
     if ucode_len < 4
         || !ucode_len.is_multiple_of(4)
         || !tpl_len.is_multiple_of(4)
+        || iv_len == 0
+        || !iv_len.is_multiple_of(size_of::<InitVal>())
         || total > UCODE_STAGE_MAX_BYTES
     {
         return Err(D11Error::BadStage);
@@ -181,10 +221,19 @@ fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> 
     let ucode_base = (UCODE_STAGE_ADDR as usize + size_of::<UcodeStageHeader>()) as *const u8;
     let ucode_bytes = unsafe { core::slice::from_raw_parts(ucode_base, ucode_len) };
     let tpl_bytes = unsafe { core::slice::from_raw_parts(ucode_base.add(ucode_len), tpl_len) };
+    let iv_bytes =
+        unsafe { core::slice::from_raw_parts(ucode_base.add(ucode_len + tpl_len), iv_len) };
 
     let ucode = <[U32]>::ref_from_bytes(ucode_bytes).map_err(|_| D11Error::BadStage)?;
     let tpl = <[U32]>::ref_from_bytes(tpl_bytes).map_err(|_| D11Error::BadStage)?;
-    Ok(StagedImage { ucode, tpl })
+    let raw_iv = <[InitVal]>::ref_from_bytes(iv_bytes).map_err(|_| D11Error::BadStage)?;
+    let initvals = InitTable::try_from(raw_iv)?;
+
+    Ok(StagedImage {
+        ucode,
+        tpl,
+        initvals,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -515,7 +564,10 @@ impl D11Core<Loaded> {
     /// Releases the D11 PSM matching stock `0x0004_A7AC`:
     /// clears `macintstatus`, sets `maccontrol = IHR_EN | WAKE | INFRA | PSM_RUN`
     /// (`0x0402_0402`), and polls `macintstatus` bit 0 (`MACSSPNDD`) up to 1 second.
-    fn start_psm(self) -> Result<D11Core<Suspended>, D11Error> {
+    /// Releases the D11 PSM matching stock `0x0004_A7AC`, reads `M_UCODE_DBGST` before
+    /// initvals overwrite it, clears AMT slots 0..63 (`0x0004_8334`), and applies the
+    /// validated `InitTable` (`0x0004_881C`). Returns `(core, dbgst_pre, iv_applied)`.
+    fn start_psm(self, initvals: &InitTable<'_>) -> Result<(D11Core<Suspended>, u16, u32), D11Error> {
         D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
         let mc = (MacControl::IHR_EN::SET
             + MacControl::WAKE::SET
@@ -524,15 +576,50 @@ impl D11Core<Loaded> {
             .value;
         D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
 
+        let mut suspended = false;
         for _ in 0..100_000 {
             if (D11.read32(D11_BASE + d11::MACINTSTATUS_OFFSET) & 1) != 0 {
-                return Ok(D11Core {
-                    _state: PhantomData,
-                });
+                suspended = true;
+                break;
             }
             delay_us(10);
         }
-        Err(D11Error::PsmStartTimeout)
+        if !suspended {
+            return Err(D11Error::PsmStartTimeout);
+        }
+
+        // Capture M_UCODE_DBGST (expected 3 = DBGST_SUSPENDED) before initvals zero it.
+        let dbgst_pre = ShmOffset::try_from(d11::SHM_UCODE_DBGST)
+            .map(ObjMem::read_shm16)
+            .unwrap_or(0xFFFF);
+
+        // Clear all 64 hardware AMT slots matching stock 0x0004_8334.
+        for slot in 0..AMT_CLEAR_COUNT {
+            let off = slot << 3;
+            ObjMem::write32(ObjSel::Amt, off, 0);
+            ObjMem::write32(ObjSel::Amt, off + 4, 0);
+        }
+
+        // Apply validated D11 initvals (0x001F_3D8C).
+        let mut applied = 0u32;
+        for iv in initvals.0 {
+            let addr = D11_BASE + iv.addr.get() as usize;
+            if iv.size.get() == 2 {
+                D11.write16(addr, iv.value.get() as u16);
+                applied += 1;
+            } else {
+                D11.write32(addr, iv.value.get());
+                applied += 1;
+            }
+        }
+
+        Ok((
+            D11Core {
+                _state: PhantomData,
+            },
+            dbgst_pre,
+            applied,
+        ))
     }
 }
 
@@ -571,9 +658,10 @@ fn publish_report(rep: &mut D11Report) {
     rep.magic = D11_REPORT_MAGIC;
 }
 
-/// Runs Milestone 3 D11 bring-up, SHM/AMT self-tests, and (if staged at `0x0024_4000`)
-/// poisons ucode RAM, loads & verifies every word of `ucode`, writes `templateram`,
-/// starts PSM matching stock `0x4A7AC`, and returns the live `Running` handle.
+/// Runs Milestone 3/4b D11 bring-up, SHM/AMT self-tests, poisons ucode RAM, loads &
+/// verifies every word of `ucode`, writes `templateram`, starts PSM matching stock
+/// `0x4A7AC`, applies validated initvals (`0x001F_3D8C`), and returns the live
+/// `Suspended` handle.
 ///
 /// # Safety
 /// Must be called only once.
@@ -656,6 +744,12 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
 
     let poison_ok = core_clk.poison_and_verify_ucode(img.ucode.len());
     rep.poison_ok = U32::new(u32::from(poison_ok));
+    if !poison_ok {
+        rep.state = U32::new(0xE007);
+        rep.err_code = U32::new(D11Error::PoisonFailed as u32);
+        publish_report(&mut rep);
+        return Err(D11Error::PoisonFailed);
+    }
 
     let w0_wrote = img.ucode[0].get();
     let (loaded, w0_read, mismatches, first_bad) = core_clk.load_ucode_and_verify(&img, tpl_offset);
@@ -666,8 +760,14 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     rep.ucode_mismatches = U32::new(mismatches);
     rep.ucode_first_bad_idx = U32::new(first_bad);
     rep.tpl_bytes = U32::new((img.tpl.len() * 4) as u32);
+    if mismatches != 0 || w0_read != w0_wrote {
+        rep.state = U32::new(0xE008);
+        rep.err_code = U32::new(D11Error::UcodeMismatch as u32);
+        publish_report(&mut rep);
+        return Err(D11Error::UcodeMismatch);
+    }
 
-    let running = match loaded.start_psm() {
+    let (suspended, dbgst_pre, applied) = match loaded.start_psm(&img.initvals) {
         Ok(r) => r,
         Err(e) => {
             rep.state = U32::new(0xE005);
@@ -677,22 +777,27 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         }
     };
 
-    rep.psmdebug_0 = U32::new(running.psmdebug());
-    rep.tsf_0 = U32::new(running.tsf_low());
-    delay_us(200);
-    rep.psmdebug_1 = U32::new(running.psmdebug());
-    rep.tsf_1 = U32::new(running.tsf_low());
-    rep.maccontrol = U32::new(running.maccontrol());
+    rep.initvals_applied = U32::new(applied);
+    rep.ucode_dbgst = U32::new(dbgst_pre as u32);
+    if let Ok(dbg) = ShmOffset::try_from(d11::SHM_UCODE_DBGST) {
+        rep.dbgst_after_initvals = U32::new(ObjMem::read_shm16(dbg) as u32);
+    }
+
+    rep.psmdebug_0 = U32::new(suspended.psmdebug());
+    let tsf0 = suspended.tsf_low();
+    rep.tsf_0 = U32::new(tsf0);
+    delay_us(500);
+    rep.psmdebug_1 = U32::new(suspended.psmdebug());
+    let tsf1 = suspended.tsf_low();
+    rep.tsf_1 = U32::new(tsf1);
+    rep.maccontrol = U32::new(suspended.maccontrol());
     if let Ok(maj) = ShmOffset::try_from(d11::SHM_BOM_REV_MAJOR) {
         rep.bom_rev_major = U32::new(ObjMem::read_shm16(maj) as u32);
     }
     if let Ok(min) = ShmOffset::try_from(d11::SHM_BOM_REV_MINOR) {
         rep.bom_rev_minor = U32::new(ObjMem::read_shm16(min) as u32);
     }
-    if let Ok(dbg) = ShmOffset::try_from(d11::SHM_UCODE_DBGST) {
-        rep.ucode_dbgst = U32::new(ObjMem::read_shm16(dbg) as u32);
-    }
     rep.state = U32::new(2);
     publish_report(&mut rep);
-    Ok(Some(running))
+    Ok(Some(suspended))
 }
