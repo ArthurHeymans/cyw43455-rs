@@ -41,3 +41,9 @@ cargo run -p cyw43455-tool -- image dumps/cyfmac43455-sdio-standard.bin --progra
 ```
 
 On the Pi, put it in a directory as `brcm/brcmfmac43455-sdio.bin` with the stock `.txt` and `.clm_blob`, write that directory to `/sys/module/firmware_class/parameters/path`, and reload `brcmfmac`. `modprobe brcmfmac debug=0x100000` shows the firmware's log.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. The kernel modules in `tools/dump_rom` are GPL-2.0.
+
+Register init values and PHY tables were taken from Broadcom's stock firmware; these licenses do not cover any rights Broadcom may have in them.
