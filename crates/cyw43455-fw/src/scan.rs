@@ -1,6 +1,6 @@
 //! Scan requests from the host ("escan") and the results we report.
 
-use crate::tx::MacAddr;
+use crate::dot11::{Beacon, MacAddr};
 use zerocopy::little_endian::{I16, U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -10,6 +10,7 @@ pub struct Channel(u8);
 
 impl Channel {
     pub const MAX: u8 = 13;
+    pub const FIRST: Self = Self(1);
 
     pub const fn new(number: u8) -> Option<Self> {
         match number {
@@ -131,79 +132,7 @@ impl ScanCommand {
     }
 }
 
-/// A received beacon or probe response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Beacon<'a> {
-    pub bssid: MacAddr,
-    pub interval: u16,
-    pub capability: u16,
-    /// Information elements, up to the last complete one.
-    pub elements: &'a [u8],
-}
-
-impl<'a> Beacon<'a> {
-    /// Parses an 802.11 frame without FCS. `None` if it is another kind of frame.
-    pub fn parse(frame: &'a [u8]) -> Option<Self> {
-        const BEACON: u8 = 0x80;
-        const PROBE_RESPONSE: u8 = 0x50;
-        const HEADER_LEN: usize = 24;
-        /// Timestamp, interval and capability.
-        const FIXED_LEN: usize = 12;
-
-        if !matches!(frame.first(), Some(&(BEACON | PROBE_RESPONSE))) {
-            return None;
-        }
-        let body = frame.get(HEADER_LEN..)?;
-        let (fixed, elements) = body.split_at_checked(FIXED_LEN)?;
-        let complete = Elements(elements).map(|(_, data)| 2 + data.len()).sum();
-        Some(Self {
-            bssid: *frame[16..].first_chunk()?,
-            interval: u16::from_le_bytes([fixed[8], fixed[9]]),
-            capability: u16::from_le_bytes([fixed[10], fixed[11]]),
-            elements: &elements[..complete],
-        })
-    }
-
-    fn element(&self, id: u8) -> Option<&'a [u8]> {
-        Elements(self.elements).find_map(|(found, data)| (found == id).then_some(data))
-    }
-
-    /// Whether the sender is on `channel`, as far as it says. We also hear its neighbours.
-    pub fn is_on(&self, channel: Channel) -> bool {
-        const DS_PARAMETER: u8 = 3;
-        self.element(DS_PARAMETER)
-            .and_then(|data| data.first())
-            .is_none_or(|&number| number == channel.number())
-    }
-
-    /// Whether it tells the name of the network. Beacons of hidden networks do not.
-    pub fn is_named(&self) -> bool {
-        self.ssid().iter().any(|&byte| byte != 0)
-    }
-
-    pub fn ssid(&self) -> &'a [u8] {
-        const SSID: u8 = 0;
-        self.element(SSID)
-            .filter(|ssid| ssid.len() <= 32)
-            .unwrap_or(&[])
-    }
-}
-
-/// Iterates over complete information elements as `(id, data)`.
-struct Elements<'a>(&'a [u8]);
-
-impl<'a> Iterator for Elements<'a> {
-    type Item = (u8, &'a [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (&[id, len], rest) = self.0.split_first_chunk()?;
-        let (data, rest) = rest.split_at_checked(usize::from(len))?;
-        self.0 = rest;
-        Some((id, data))
-    }
-}
-
-/// `brcmf_escan_result_le` with one `brcmf_bss_info_le`. The elements follow.
+/// `brcmf_escan_result_le`. Records follow.
 #[derive(IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 struct EscanHeader {
@@ -213,13 +142,7 @@ struct EscanHeader {
     bss_count: U16,
 }
 
-#[derive(IntoBytes, Immutable, KnownLayout)]
-#[repr(C)]
-struct EscanResult {
-    header: EscanHeader,
-    bss: BssInfo,
-}
-
+/// `brcmf_bss_info_le`. The elements follow.
 #[derive(IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 struct BssInfo {
@@ -258,6 +181,56 @@ struct BssInfo {
 /// `version` of the BSS record and the result.
 const BSS_VERSION: u32 = 109;
 
+/// Writes the record of an access point. `None` if it does not fit.
+pub fn write_network(
+    out: &mut [u8],
+    beacon: &Beacon,
+    channel: Channel,
+    rssi: i16,
+) -> Option<usize> {
+    let ssid = beacon.ssid();
+    let mut padded_ssid = [0; 32];
+    padded_ssid[..ssid.len()].copy_from_slice(ssid);
+    let len = size_of::<BssInfo>() + beacon.elements.len();
+    let (record, elements) = out.get_mut(..len)?.split_at_mut(size_of::<BssInfo>());
+    elements.copy_from_slice(beacon.elements);
+    BssInfo {
+        version: U32::new(BSS_VERSION),
+        length: U32::new(len as u32),
+        bssid: beacon.bssid,
+        beacon_period: U16::new(beacon.interval),
+        capability: U16::new(beacon.capability),
+        ssid_len: ssid.len() as u8,
+        ssid: padded_ssid,
+        pad_rates: 0,
+        rate_count: U32::ZERO,
+        rates: [0; 16],
+        chanspec: U16::new(channel.chanspec()),
+        atim_window: U16::ZERO,
+        dtim_period: 0,
+        pad_rssi: 0,
+        rssi: I16::new(rssi),
+        noise: 0,
+        ht_capable: 0,
+        pad_ht: [0; 2],
+        ht_capabilities: U32::ZERO,
+        control_channel: channel.number(),
+        pad_reserved: [0; 3],
+        reserved: U32::ZERO,
+        flags: 0,
+        reserved_2: [0; 3],
+        basic_mcs: [0; 16],
+        elements_offset: U16::new(size_of::<BssInfo>() as u16),
+        pad_elements: [0; 2],
+        elements_len: U32::new(beacon.elements.len() as u32),
+        snr: U16::ZERO,
+        pad_end: [0; 2],
+    }
+    .write_to(record)
+    .ok()?;
+    Some(len)
+}
+
 /// Writes the data of an escan event that reports `beacon`. `None` if it does not fit.
 pub fn write_result(
     out: &mut [u8],
@@ -266,69 +239,24 @@ pub fn write_result(
     channel: Channel,
     rssi: i16,
 ) -> Option<usize> {
-    let ssid = beacon.ssid();
-    let mut padded_ssid = [0; 32];
-    padded_ssid[..ssid.len()].copy_from_slice(ssid);
-    let bss_len = size_of::<BssInfo>() + beacon.elements.len();
-    let total_len = size_of::<EscanHeader>() + bss_len;
-    let (header, elements) = out
-        .get_mut(..total_len)?
-        .split_at_mut(size_of::<EscanResult>());
-    elements.copy_from_slice(beacon.elements);
-    EscanResult {
-        header: EscanHeader {
-            total_len: U32::new(total_len as u32),
-            version: U32::new(BSS_VERSION),
-            sync_id: U16::new(sync_id),
-            bss_count: U16::new(1),
-        },
-        bss: BssInfo {
-            version: U32::new(BSS_VERSION),
-            length: U32::new(bss_len as u32),
-            bssid: beacon.bssid,
-            beacon_period: U16::new(beacon.interval),
-            capability: U16::new(beacon.capability),
-            ssid_len: ssid.len() as u8,
-            ssid: padded_ssid,
-            pad_rates: 0,
-            rate_count: U32::ZERO,
-            rates: [0; 16],
-            chanspec: U16::new(channel.chanspec()),
-            atim_window: U16::ZERO,
-            dtim_period: 0,
-            pad_rssi: 0,
-            rssi: I16::new(rssi),
-            noise: 0,
-            ht_capable: 0,
-            pad_ht: [0; 2],
-            ht_capabilities: U32::ZERO,
-            control_channel: channel.number(),
-            pad_reserved: [0; 3],
-            reserved: U32::ZERO,
-            flags: 0,
-            reserved_2: [0; 3],
-            basic_mcs: [0; 16],
-            elements_offset: U16::new(size_of::<BssInfo>() as u16),
-            pad_elements: [0; 2],
-            elements_len: U32::new(beacon.elements.len() as u32),
-            snr: U16::ZERO,
-            pad_end: [0; 2],
-        },
-    }
-    .write_to(header)
-    .ok()?;
+    let (header, record) = out.split_at_mut_checked(size_of::<EscanHeader>())?;
+    let total_len = header.len() + write_network(record, beacon, channel, rssi)?;
+    escan_header(total_len, sync_id, 1).write_to(header).ok()?;
     Some(total_len)
+}
+
+fn escan_header(total_len: usize, sync_id: u16, bss_count: u16) -> EscanHeader {
+    EscanHeader {
+        total_len: U32::new(total_len as u32),
+        version: U32::new(BSS_VERSION),
+        sync_id: U16::new(sync_id),
+        bss_count: U16::new(bss_count),
+    }
 }
 
 /// Writes the data of the event that ends a scan.
 pub fn write_end(out: &mut [u8], sync_id: u16) -> Option<usize> {
-    EscanHeader {
-        total_len: U32::new(size_of::<EscanHeader>() as u32),
-        version: U32::new(BSS_VERSION),
-        sync_id: U16::new(sync_id),
-        bss_count: U16::ZERO,
-    }
-    .write_to_prefix(out)
-    .ok()?;
-    Some(size_of::<EscanHeader>())
+    let len = size_of::<EscanHeader>();
+    escan_header(len, sync_id, 0).write_to_prefix(out).ok()?;
+    Some(len)
 }

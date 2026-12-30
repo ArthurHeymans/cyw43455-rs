@@ -3,16 +3,19 @@
 #![no_std]
 #![no_main]
 
-use cyw43455_fw::control::{Action, Control, RevisionInfo};
-use cyw43455_fw_bare::host::{self, HostLink};
-use cyw43455_fw_bare::radio::Radio;
-use cyw43455_fw_bare::scanner::{Reported, Scanner};
+use cyw43455_fw::bcdc::{Command, CommandError};
+use cyw43455_fw::control::{Control, RevisionInfo};
+use cyw43455_fw::dot11::MacAddr;
+use cyw43455_fw::scan::Channel;
+use cyw43455_fw_bare::host::{self, Handler, HostLink};
+use cyw43455_fw_bare::mac::{Clock, Mac};
+use cyw43455_fw_bare::radio::{Addresses, Radio};
 use cyw43455_fw_bare::{boot, d11, halt_always, log};
 use zerocopy::little_endian::U32;
 
 /// Tells `brcmfmac` that we have no address, so that it makes up a random one unless the board
 /// has its own.
-const NO_ADDRESS: [u8; 6] = [0x00, 0x90, 0x4C, 0xC5, 0x12, 0x38];
+const NO_ADDRESS: MacAddr = [0x00, 0x90, 0x4C, 0xC5, 0x12, 0x38];
 
 /// Read from a Pi 5 through stock 7.45.265. The driver only shows these.
 fn revision() -> RevisionInfo {
@@ -37,19 +40,46 @@ fn revision() -> RevisionInfo {
     }
 }
 
-fn start_radio() -> Scanner {
+const ADDRESSES: Addresses = Addresses {
+    station: NO_ADDRESS,
+    access_point: None,
+};
+
+fn start_radio() -> Option<Radio> {
     match unsafe { d11::bring_up_and_report() } {
-        Ok(Some(core)) => match Radio::start(core) {
+        Ok(Some(core)) => match Radio::start(core, Channel::FIRST, ADDRESSES) {
             Ok(radio) => {
                 log!("radio: ready");
-                return Scanner::Idle(radio);
+                return Some(radio);
             }
             Err(error) => log!("radio: {error:?}"),
         },
         Ok(None) => log!("radio: the image has no microcode"),
         Err(error) => log!("mac: {error:?}"),
     }
-    Scanner::Broken(None)
+    None
+}
+
+struct Firmware {
+    control: Control,
+    mac: Mac,
+}
+
+impl Handler for Firmware {
+    fn command(&mut self, command: &Command, out: &mut [u8]) -> Result<(), CommandError> {
+        let result = self
+            .control
+            .handle(command, self.mac.station(), out)
+            .and_then(|request| request.map_or(Ok(()), |request| self.mac.execute(request)));
+        if let Err(error) = result {
+            log!("{:?} {}: {error:?}", command.direction, command.target);
+        }
+        result
+    }
+
+    fn transmit(&mut self, frame: &[u8]) {
+        self.mac.transmit(frame);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -60,30 +90,18 @@ pub extern "C" fn rust_main() -> ! {
     };
     log!("cyw43455-rs {}", env!("CARGO_PKG_VERSION"));
 
-    let mut scanner = start_radio();
-    let mut reported = Reported::default();
-    let mut control = Control::new(NO_ADDRESS, revision());
+    let mut firmware = Firmware {
+        control: Control::new(revision()),
+        mac: Mac::new(start_radio(), NO_ADDRESS),
+    };
+    let mut clock = Clock::start();
     loop {
         if host.has_left() {
             host::wait_for_reset();
         }
-        let mut action = None;
-        host.poll(|command, out| {
-            let result = control.handle(command, out).and_then(|action| {
-                if let Some(Action::Scan(scan)) = action {
-                    scanner.accepts(scan)?;
-                }
-                Ok(action)
-            });
-            if let Err(error) = result {
-                log!("{:?} {}: {error:?}", command.direction, command.target);
-            }
-            action = result?;
-            Ok(())
-        });
-        if let Some(Action::Scan(command)) = action {
-            scanner = scanner.command(command, &mut reported);
-        }
-        scanner = scanner.poll(&mut host, &control, &mut reported);
+        let room = firmware.mac.room();
+        host.poll(&mut firmware, room);
+        let Firmware { control, mac } = &mut firmware;
+        mac.poll(clock.now(), &mut host, control);
     }
 }

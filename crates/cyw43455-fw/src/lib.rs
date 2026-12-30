@@ -3,9 +3,13 @@
 pub mod bcdc;
 pub mod control;
 pub mod d11_report;
+pub mod dot11;
 pub mod event;
+pub mod keys;
+pub mod rate;
 pub mod scan;
 pub mod sdpcm;
+pub mod station;
 pub mod symbols;
 pub mod telemetry;
 pub mod tx;

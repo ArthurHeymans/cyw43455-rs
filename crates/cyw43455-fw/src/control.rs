@@ -4,9 +4,12 @@
 //! the feature off. Settings that only tune behavior we do not have yet are accepted.
 
 use crate::bcdc::{Command, CommandError, Direction, Target};
+use crate::dot11::{Beacon, MacAddr};
 use crate::event::EventCode;
-use crate::scan::{Channel, ScanCommand};
-use crate::tx::MacAddr;
+use crate::keys::KeyCommand;
+use crate::scan::{self, Channel, ScanCommand};
+use crate::station::{JoinRequest, Station};
+use heapless::Vec;
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -34,9 +37,15 @@ pub struct RevisionInfo {
 }
 
 /// Work a command asks the rest of the firmware to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
     Scan(ScanCommand),
+    SetAddress(MacAddr),
+    /// The security element for the association request.
+    SetSecurity(Vec<u8, 64>),
+    ChangeKey(KeyCommand),
+    Join(JoinRequest),
+    Leave,
 }
 
 /// `brcmfmac` takes the word after the last space as the version.
@@ -47,11 +56,14 @@ const VERSION: &[u8] =
 const EVENT_MASK_LEN: usize = 27;
 
 pub struct Control {
-    station: MacAddr,
     revision: RevisionInfo,
     event_mask: [u8; EVENT_MASK_LEN],
     /// How long a scan listens on each channel unless it says otherwise.
     passive_dwell_ms: u32,
+    /// How stations prove who they are (`WPA_AUTH_*`). The host reads it back.
+    key_management: [u8; 4],
+    /// The ciphers in use (`wsec`). The host reads it back.
+    ciphers: [u8; 4],
 }
 
 /// Copies `value` to the start of the answer.
@@ -63,18 +75,15 @@ fn answer(out: &mut [u8], value: &[u8]) -> Result<(), CommandError> {
 }
 
 impl Control {
-    pub fn new(station: MacAddr, revision: RevisionInfo) -> Self {
+    pub fn new(revision: RevisionInfo) -> Self {
         Self {
-            station,
             revision,
             event_mask: [0; EVENT_MASK_LEN],
             // Longer than the usual 102 ms between beacons.
             passive_dwell_ms: 110,
+            key_management: [0; 4],
+            ciphers: [0; 4],
         }
-    }
-
-    pub fn station(&self) -> MacAddr {
-        self.station
     }
 
     pub fn wants(&self, event: EventCode) -> bool {
@@ -86,19 +95,31 @@ impl Control {
     pub fn handle(
         &mut self,
         command: &Command,
+        station: &Station,
         out: &mut [u8],
-    ) -> Result<Option<Action>, CommandError> {
+    ) -> Result<Option<Request>, CommandError> {
         match (command.direction, command.target) {
-            (Direction::Get, Target::Number(number)) => self.get_number(number, out).map(|()| None),
-            (Direction::Get, Target::Variable(name)) => self.get_variable(name, out).map(|()| None),
+            (Direction::Get, Target::Number(number)) => {
+                self.get_number(number, station, out).map(|()| None)
+            }
+            (Direction::Get, Target::Variable(name)) => {
+                self.get_variable(name, station, out).map(|()| None)
+            }
             (Direction::Set, Target::Number(number)) => self.set_number(number, command.argument),
             (Direction::Set, Target::Variable(name)) => self.set_variable(name, command.argument),
         }
     }
 
-    fn get_number(&self, number: u32, out: &mut [u8]) -> Result<(), CommandError> {
+    fn get_number(
+        &self,
+        number: u32,
+        station: &Station,
+        out: &mut [u8],
+    ) -> Result<(), CommandError> {
         const GET_VERSION: u32 = 1;
+        const GET_BSSID: u32 = 23;
         const GET_REVISION_INFO: u32 = 98;
+        const GET_NETWORK: u32 = 136;
         const GET_BANDS: u32 = 140;
 
         /// Selects the 802.11ac chanspec format.
@@ -108,20 +129,54 @@ impl Control {
         match number {
             GET_VERSION => answer(out, &INTERFACE_VERSION.to_le_bytes()),
             GET_REVISION_INFO => answer(out, self.revision.as_bytes()),
+            GET_BSSID => {
+                let ap = station.link().ok_or(CommandError::NotAssociated)?;
+                answer(out, &ap.bssid)
+            }
+            GET_NETWORK => {
+                /// The record follows the buffer length, which the host fills in.
+                const RECORD: usize = 4;
+                let record = out.get_mut(RECORD..).ok_or(CommandError::BufferTooShort)?;
+                let (ap, details) = station
+                    .link()
+                    .zip(station.details())
+                    .ok_or(CommandError::NotAssociated)?;
+                let beacon = Beacon {
+                    bssid: ap.bssid,
+                    interval: details.interval,
+                    capability: details.capability,
+                    elements: &details.beacon_elements,
+                };
+                scan::write_network(record, &beacon, ap.channel, details.rssi)
+                    .map(|_| ())
+                    .ok_or(CommandError::BufferTooShort)
+            }
             GET_BANDS => answer(out, [1, BAND_2G].map(U32::new).as_bytes()),
             _ => Err(CommandError::Unsupported),
         }
     }
 
-    fn get_variable(&self, name: &[u8], out: &mut [u8]) -> Result<(), CommandError> {
+    fn get_variable(
+        &self,
+        name: &[u8],
+        station: &Station,
+        out: &mut [u8],
+    ) -> Result<(), CommandError> {
         const WIDTH_20_MHZ: u32 = 1;
         const CHANNEL_VALID: u32 = 0b11;
         /// The host may listen on the channel but not start transmitting on it.
         const CHANNEL_PASSIVE: u32 = 1 << 5;
 
+        /// Default access parameters of the four queues, as stock reports them. We do not use
+        /// them: every frame goes through one queue.
+        const ACCESS_PARAMETERS: [u8; 16] = [
+            0x03, 0xA4, 0, 0, 0x27, 0xA4, 0, 0, 0x42, 0x43, 0x5E, 0, 0x62, 0x32, 0x2F, 0,
+        ];
+
         let number = |value: u32| value.to_le_bytes();
+        let details = || station.details().ok_or(CommandError::NotAssociated);
         match name {
-            b"cur_etheraddr" => answer(out, &self.station),
+            b"cur_etheraddr" => answer(out, &station.address()),
             b"ver" => answer(out, VERSION),
             b"cap" => answer(out, b"sta\0"),
             b"event_msgs" => {
@@ -153,7 +208,27 @@ impl Control {
                 }
                 Ok(())
             }
-            b"chanspec" => answer(out, &number(0x1001)),
+            b"chanspec" => {
+                let channel = station.link().map_or(Channel::FIRST, |ap| ap.channel);
+                answer(out, &number(u32::from(channel.chanspec())))
+            }
+            b"wpa_auth" => answer(out, &self.key_management),
+            b"wsec" => answer(out, &self.ciphers),
+            b"assoc_info" => {
+                let details = details()?;
+                let lens = [
+                    &details.request_elements[..],
+                    &details.response_elements[..],
+                ];
+                answer(
+                    out,
+                    lens.map(|elements| U32::new(elements.len() as u32))
+                        .as_bytes(),
+                )
+            }
+            b"assoc_req_ies" => answer(out, &details()?.request_elements),
+            b"assoc_resp_ies" => answer(out, &details()?.response_elements),
+            b"wme_ac_sta" => answer(out, &ACCESS_PARAMETERS),
             b"per_chan_info" => answer(out, &number(CHANNEL_VALID | CHANNEL_PASSIVE)),
             _ => Err(CommandError::Unsupported),
         }
@@ -163,12 +238,39 @@ impl Control {
         &mut self,
         name: &[u8],
         argument: &[u8],
-    ) -> Result<Option<Action>, CommandError> {
+    ) -> Result<Option<Request>, CommandError> {
         match name {
             b"cur_etheraddr" => {
-                self.station = *argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
+                let address = argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
+                Ok(Some(Request::SetAddress(*address)))
+            }
+            b"wpaie" => Vec::from_slice(argument)
+                .map(|element| Some(Request::SetSecurity(element)))
+                .map_err(|_| CommandError::BadArgument),
+            b"wpa_auth" => {
+                self.key_management =
+                    *argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
                 Ok(None)
             }
+            // Open, or whatever works. The host handles the keys, so that is open as well.
+            b"auth" => match argument.first_chunk() {
+                Some([0 | 2, 0, 0, 0]) => Ok(None),
+                _ => Err(CommandError::Unsupported),
+            },
+            // Which ciphers the host will install keys for: none, or AES.
+            b"wsec" => match argument.first_chunk() {
+                Some(&ciphers @ [0 | 4, 0, 0, 0]) => {
+                    self.ciphers = ciphers;
+                    Ok(None)
+                }
+                _ => Err(CommandError::Unsupported),
+            },
+            b"wsec_key" => KeyCommand::parse(argument)
+                .map(|key| Some(Request::ChangeKey(key)))
+                .ok_or(CommandError::Unsupported),
+            b"join" => JoinRequest::parse(argument)
+                .map(|join| Some(Request::Join(join)))
+                .ok_or(CommandError::BadArgument),
             b"event_msgs" => {
                 let len = argument.len().min(EVENT_MASK_LEN);
                 self.event_mask = [0; EVENT_MASK_LEN];
@@ -176,10 +278,13 @@ impl Control {
                 Ok(None)
             }
             b"escan" => ScanCommand::parse(argument, self.passive_dwell_ms)
-                .map(|scan| Some(Action::Scan(scan)))
+                .map(|scan| Some(Request::Scan(scan)))
                 .ok_or(CommandError::BadArgument),
             // We never bundle frames, so any alignment works.
             b"bus:txglomalign" => Ok(None),
+            // Extra elements for probe requests, which we do not send, and for association
+            // requests, where access points do not need them.
+            b"vndr_ie" => Ok(None),
             // Regulatory data. We have our own channel list and only listen.
             b"clmload" => Ok(None),
             b"mpc" | b"join_pref" | b"bcn_timeout" | b"roam_off" | b"pm2_sleep_ret" => Ok(None),
@@ -189,18 +294,24 @@ impl Control {
         }
     }
 
-    fn set_number(&mut self, number: u32, argument: &[u8]) -> Result<Option<Action>, CommandError> {
+    fn set_number(
+        &mut self,
+        number: u32,
+        argument: &[u8],
+    ) -> Result<Option<Request>, CommandError> {
         const UP: u32 = 2;
         const DOWN: u32 = 3;
         const SET_PROMISCUOUS: u32 = 10;
         const SET_INFRASTRUCTURE: u32 = 20;
         /// The old scan command. `brcmfmac` only uses it to abort an `escan`.
         const SCAN: u32 = 50;
+        const LEAVE: u32 = 52;
         const SET_ROAM_TRIGGER: u32 = 55;
         const SET_ROAM_DELTA: u32 = 57;
         const SET_POWER_SAVE: u32 = 86;
         const SET_SCAN_CHANNEL_TIME: u32 = 185;
         const SET_SCAN_UNASSOCIATED_TIME: u32 = 187;
+        const SET_WEP_RESTRICT: u32 = 205;
         const SET_FAKE_FRAGMENTS: u32 = 219;
         const SET_SCAN_PASSIVE_TIME: u32 = 258;
 
@@ -214,13 +325,15 @@ impl Control {
             | SET_POWER_SAVE
             | SET_SCAN_CHANNEL_TIME
             | SET_SCAN_UNASSOCIATED_TIME
+            | SET_WEP_RESTRICT
             | SET_FAKE_FRAGMENTS => Ok(None),
             SET_SCAN_PASSIVE_TIME => {
                 let ms = argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
                 self.passive_dwell_ms = u32::from_le_bytes(*ms);
                 Ok(None)
             }
-            SCAN => Ok(Some(Action::Scan(ScanCommand::Abort))),
+            LEAVE => Ok(Some(Request::Leave)),
+            SCAN => Ok(Some(Request::Scan(ScanCommand::Abort))),
             _ => Err(CommandError::Unsupported),
         }
     }
@@ -237,16 +350,16 @@ mod tests {
 
     #[test]
     fn starts_the_recorded_scan() {
-        let mut control = Control::new([0; 6], RevisionInfo::new_zeroed());
+        let mut control = Control::new(RevisionInfo::new_zeroed());
         let mut out = [0; 256];
         let mut action = None;
         let len = bcdc::reply(ESCAN_COMMAND, &mut out, |command, answer| {
-            action = control.handle(command, answer)?;
+            action = control.handle(command, &Station::new([0; 6]), answer)?;
             Ok(())
         });
         // Stock's reply also had the 186 bytes the command declares, without its padding.
         assert_eq!(len, Ok(16 + 186));
-        let Some(Action::Scan(ScanCommand::Start(mut request))) = action else {
+        let Some(Request::Scan(ScanCommand::Start(mut request))) = action else {
             panic!("no scan: {action:?}");
         };
         assert_eq!((request.sync_id, request.dwell_ms), (0x1234, 110));

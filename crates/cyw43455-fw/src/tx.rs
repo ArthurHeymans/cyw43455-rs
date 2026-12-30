@@ -1,9 +1,12 @@
 //! `corerev 54` TX DMA header (4-byte prefix + 124-byte `D11AcTxh`), TX status decoding,
-//! and the probe request used to verify transmission.
+//! and frames to send.
 //!
-//! Header layout from stock 7.45.265 `wlc_get_txh_info` (`0x001A_598C`) and a probe request
-//! captured from stock at `wlc_txfifo` (`0x001A_D2F4`).
+//! Header layout from stock 7.45.265 `wlc_get_txh_info` (`0x001A_598C`) and frames captured
+//! from stock at `wlc_txfifo` (`0x001A_D2F4`).
 
+use crate::dot11::{Header, is_group};
+use crate::rate::Rate;
+use crate::scan::Channel;
 use core::num::NonZeroU8;
 use cyw43455_regs::tx::{
     MacTxControlHigh, MacTxControlLow, TxFrameId, TxStatusWord0, TxStatusWord2,
@@ -84,14 +87,8 @@ const _: () = {
     assert!(core::mem::size_of::<D11AcTxh>() == D11AC_TXH_LEN);
 };
 
-pub type MacAddr = [u8; 6];
-pub const BROADCAST: MacAddr = [0xFF; 6];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TxBuildError {
-    BufferTooSmall,
-    SsidTooLong,
-}
+pub struct FrameTooLong;
 
 /// The four EDCA transmit queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,13 +110,6 @@ impl FrameId {
     pub fn new(fifo: TxFifo, sequence: u16) -> Self {
         Self((TxFrameId::QUEUE.val(fifo as u16) + TxFrameId::SEQUENCE.val(sequence)).value)
     }
-}
-
-/// Whether the MAC waits for an ACK and retries, or sends once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AckPolicy {
-    None,
-    Immediate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,101 +147,114 @@ impl TxStatus {
     }
 }
 
-/// PLCP header of a 1 Mbps DSSS frame. Hardware fills in the CRC (last two bytes).
-fn dsss_1mbps_plcp(air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
-    let [lo, hi] = (air_len * 8).to_le_bytes();
-    [0x0A, 0x04, lo, hi, 0, 0]
+/// Which modulation the PHY uses for a frame (`phy_tx_control_word0` and `word1`).
+fn phy_control(rate: Rate) -> [U16; 2] {
+    match rate {
+        Rate::Dsss1 => [0x0044, 0x0008],
+        _ => [0x0045, 0x0000],
+    }
+    .map(U16::new)
 }
 
-/// TX header for an unencrypted management frame at 1 Mbps. `air_len` includes the FCS.
-fn mgmt_tx_header(
-    air_len: u16,
-    chanspec: u16,
-    frame_id: FrameId,
-    sequence: u16,
-    ack: AckPolicy,
-) -> D11AcTxh {
-    let control = MacTxControlLow::IGNORE_PMQ::SET
-        + MacTxControlLow::AUTO_SEQUENCE::SET
-        + MacTxControlLow::START_MSDU::SET
-        + match ack {
-            AckPolicy::None => MacTxControlLow::IMMEDIATE_ACK::CLEAR,
-            AckPolicy::Immediate => MacTxControlLow::IMMEDIATE_ACK::SET,
-        };
-    let mut header = D11AcTxh {
-        pkt_info: D11AcTxhPkt {
-            mac_tx_control_low: U16::new(control.value),
-            mac_tx_control_high: U16::new(MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET.value),
-            chanspec: U16::new(chanspec),
-            iv_offset: 24,
-            frame_len: U16::new(air_len),
-            tx_frame_id: U16::new(frame_id.0),
-            seq: U16::new(sequence << 4),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    header.rate_info[0] = D11AcTxhRate {
-        phy_tx_control_word0: U16::new(0x0044),
-        phy_tx_control_word1: U16::new(0x0008),
-        plcp: dsss_1mbps_plcp(air_len),
-        fbw_info: U16::new(0x0003),
-        tx_rate: U16::new(2), // 500 kbps units
-        rts_cts_control: U16::new(0x0020),
-        ..Default::default()
-    };
-    header
+/// PLCP header of a frame of `air_len` bytes. The hardware fills in parity and CRC.
+fn plcp(rate: Rate, air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
+    match rate.ofdm_signal() {
+        None => {
+            let [lo, hi] = (air_len * 8).to_le_bytes();
+            [0x0A, 0x04, lo, hi, 0, 0]
+        }
+        Some(signal) => {
+            let [a, b, c, _] = (u32::from(air_len) << 5 | u32::from(signal)).to_le_bytes();
+            [a, b, c, 0, 0, 0]
+        }
+    }
 }
 
-/// A wildcard or directed 802.11 probe request.
+/// A frame to send. The hardware fills in the sequence number and the check sequence.
 #[derive(Clone, Copy, Debug)]
-pub struct ProbeRequest<'a> {
-    pub destination: MacAddr,
-    pub source: MacAddr,
-    pub ssid: &'a [u8],
-    pub chanspec: u16,
-    pub sequence: u16,
-    pub ack: AckPolicy,
+pub struct TxFrame<'a> {
+    pub header: Header,
+    /// What follows the header, in pieces.
+    pub body: &'a [&'a [u8]],
+    pub rate: Rate,
+    /// Slower rates for when the first one keeps failing, fastest first. The same rate again
+    /// does nothing.
+    pub fallback: [Rate; 2],
+    pub channel: Channel,
 }
 
-impl ProbeRequest<'_> {
-    /// Writes prefix, TX header and frame for `fifo` into `out` and returns the DMA length.
-    pub fn write_to(&self, fifo: TxFifo, out: &mut [u8]) -> Result<usize, TxBuildError> {
-        const RATES: &[u8] = &[1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
-        const EXTENDED_RATES: &[u8] = &[50, 4, 0x30, 0x48, 0x60, 0x6C];
-        const PROBE_REQUEST: [u8; 2] = [0x40, 0x00];
+impl TxFrame<'_> {
+    /// Where the body starts in what [`Self::write_to`] writes.
+    pub const BODY_OFFSET: usize = D11AC_FULL_TXH_LEN + size_of::<Header>();
 
-        let ssid_len = u8::try_from(self.ssid.len())
-            .ok()
-            .filter(|&len| len <= 32)
-            .ok_or(TxBuildError::SsidTooLong)?;
-        let sequence = (self.sequence << 4).to_le_bytes();
-        let frame: [&[u8]; 10] = [
-            &PROBE_REQUEST,
-            &[0; 2], // duration
-            &self.destination,
-            &self.source,
-            &self.destination, // BSSID
-            &sequence,
-            &[0, ssid_len],
-            self.ssid,
-            RATES,
-            EXTENDED_RATES,
-        ];
-        let frame_len: usize = frame.iter().map(|part| part.len()).sum();
-        let header = mgmt_tx_header(
-            (frame_len + FCS_LEN) as u16,
-            self.chanspec,
-            FrameId::new(fifo, self.sequence),
-            self.sequence,
-            self.ack,
-        );
+    fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
+        // Only one station can answer.
+        let ack = match is_group(self.header.receiver) {
+            true => MacTxControlLow::IMMEDIATE_ACK::CLEAR,
+            false => MacTxControlLow::IMMEDIATE_ACK::SET,
+        };
+        let control = MacTxControlLow::IGNORE_PMQ::SET
+            + MacTxControlLow::AUTO_SEQUENCE::SET
+            + MacTxControlLow::START_MSDU::SET
+            + ack;
+        let mut header = D11AcTxh {
+            pkt_info: D11AcTxhPkt {
+                mac_tx_control_low: U16::new(control.value),
+                mac_tx_control_high: U16::new(MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET.value),
+                chanspec: U16::new(self.channel.chanspec()),
+                iv_offset: size_of::<Header>() as u8,
+                frame_len: U16::new(air_len),
+                tx_frame_id: U16::new(id.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let [second, third] = self.fallback;
+        let mut rates = heapless::Vec::<Rate, 3>::new();
+        for rate in [self.rate, second, third] {
+            if rates.last().is_none_or(|&last| rate < last) {
+                // At most three.
+                let _ = rates.push(rate);
+            }
+        }
+        for (info, &rate) in header.rate_info.iter_mut().zip(&rates) {
+            /// The hardware looks no further.
+            const LAST_RATE: u16 = 0x0020;
+            let [phy_tx_control_word0, phy_tx_control_word1] = phy_control(rate);
+            *info = D11AcTxhRate {
+                phy_tx_control_word0,
+                phy_tx_control_word1,
+                plcp: plcp(rate, air_len),
+                fbw_info: U16::new(0x0003),
+                tx_rate: U16::new(rate.units_of_500_kbps()),
+                rts_cts_control: U16::new(match Some(&rate) == rates.last() {
+                    true => LAST_RATE,
+                    false => 0,
+                }),
+                ..Default::default()
+            };
+        }
+        header
+    }
 
+    /// Writes prefix, TX header and frame into `out` and returns the DMA length.
+    pub fn write_to(&self, id: FrameId, out: &mut [u8]) -> Result<usize, FrameTooLong> {
+        let body_len: usize = self.body.iter().map(|part| part.len()).sum();
+        let frame_len = size_of::<Header>() + body_len;
+        let mut header = self.header;
+        if !is_group(header.receiver) {
+            header.duration = U16::new(self.rate.ack_duration_us());
+        }
         let total = D11AC_FULL_TXH_LEN + frame_len;
-        let mut rest = out.get_mut(..total).ok_or(TxBuildError::BufferTooSmall)?;
-        for part in [&D11AC_TX_PREFIX[..], header.as_bytes()]
-            .into_iter()
-            .chain(frame)
+        let mut rest = out.get_mut(..total).ok_or(FrameTooLong)?;
+        let tx_header = self.header(id, (frame_len + FCS_LEN) as u16);
+        for part in [
+            &D11AC_TX_PREFIX[..],
+            tx_header.as_bytes(),
+            header.as_bytes(),
+        ]
+        .iter()
+        .chain(self.body)
         {
             let (dst, tail) = rest.split_at_mut(part.len());
             dst.copy_from_slice(part);
@@ -264,29 +267,44 @@ impl ProbeRequest<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dot11::{BROADCAST, Kind, MacAddr};
 
-    /// First 0x30 bytes stock 7.45.265 handed to the TX FIFO for a probe request on
-    /// channel 1 (108 bytes on air). The rest of its header is zero.
-    const STOCK_PROBE_REQUEST: [u8; 0x30] = [
-        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4A, 0x02, 0x00, 0x01, 0x10, 0x18, 0x00, 0x6C,
-        0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00, 0x08, 0x00, 0x00, 0x00,
-        0x0A, 0x04, 0x60, 0x03, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00,
+    /// Start of what stock 7.45.265 handed to the TX FIFO for a broadcast probe request of 108
+    /// bytes at 1 Mbps and an authentication request of 45 bytes at 6 Mbps, both on channel 1.
+    /// The rest of the header is zero.
+    #[rustfmt::skip]
+    const STOCK_FRAMES: [(Kind, MacAddr, Rate, u16, u16, [u8; 44]); 2] = [
+        (Kind::ProbeRequest, BROADCAST, Rate::Dsss1, 0, 108, [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4A, 0x02, 0x00, 0x01, 0x10,
+            0x18, 0x00, 0x6C, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x44, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0A, 0x04, 0x60, 0x03, 0x00, 0x00,
+            0x03, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00, 0x00,
+        ]),
+        (Kind::Authentication, [2, 0, 0, 0, 0, 1], Rate::Ofdm6, 0x30, 45, [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x4A, 0x02, 0x00, 0x01, 0x10,
+            0x18, 0x00, 0x2D, 0x00, 0x03, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAB, 0x05, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x00, 0x0C, 0x00, 0x20, 0x00, 0x00, 0x00,
+        ]),
     ];
 
     #[test]
     fn header_matches_stock_capture() {
-        let header = mgmt_tx_header(
-            0x6C,
-            0x1001,
-            FrameId::new(TxFifo::Voice, 0),
-            0,
-            AckPolicy::None,
-        );
-        let (captured, zeros) = header.as_bytes().split_at(0x30 - D11AC_TX_PREFIX_LEN);
-        assert_eq!(D11AC_TX_PREFIX, STOCK_PROBE_REQUEST[..D11AC_TX_PREFIX_LEN]);
-        assert_eq!(captured, &STOCK_PROBE_REQUEST[D11AC_TX_PREFIX_LEN..]);
-        assert!(zeros.iter().all(|&b| b == 0));
+        for (kind, receiver, rate, sequence, air_len, stock) in STOCK_FRAMES {
+            let body = [0; 128];
+            let frame = TxFrame {
+                header: Header::management(kind, [2; 6], receiver),
+                body: &[&body[..usize::from(air_len) - size_of::<Header>() - FCS_LEN]],
+                rate,
+                fallback: [rate; 2],
+                channel: Channel::new(1).unwrap(),
+            };
+            let mut out = [0; 512];
+            let len = frame.write_to(FrameId::new(TxFifo::Voice, sequence), &mut out);
+            assert_eq!(len, Ok(D11AC_FULL_TXH_LEN + usize::from(air_len) - FCS_LEN));
+            assert_eq!(out[..stock.len()], stock);
+            assert!(out[stock.len()..D11AC_FULL_TXH_LEN].iter().all(|&b| b == 0));
+        }
     }
 
     /// Status words read on a Pi 5: a broadcast, a unicast frame the AP acknowledged, and

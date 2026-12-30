@@ -1,12 +1,14 @@
 //! The link to `brcmfmac` over SDIO function 2.
 
-use crate::dma64::{DmaError, RxOutcome, SdioDma, SendError};
+use crate::dma64::{DmaError, Response, RxOutcome, SdioDma, SendError};
 use crate::mmio::{SDIODEV, dmb};
 use crate::sdio::{CORECONTROL_F2_READY, RX_STATUS_OFFSET, SDIO_BASE};
 use crate::{console, halt_always, log};
-use cyw43455_fw::bcdc::{self, Command, CommandError};
+use cyw43455_fw::bcdc::{self, Command, CommandError, DataHeader};
+use cyw43455_fw::dot11::EthernetHeader;
 use cyw43455_fw::sdpcm::{self, Channel, SDPCM_HDR_LEN};
 use cyw43455_regs::sdiodev;
+use zerocopy::IntoBytes;
 
 /// Leaves a message in the mailbox. The host picks it up from its interrupt handler.
 pub fn tell_host(message: u32) {
@@ -45,12 +47,24 @@ pub fn wait_for_reset() -> ! {
     }
 }
 
+/// Takes what the host sends.
+pub trait Handler {
+    /// Carries out a command. A GET writes its answer to `out`.
+    fn command(&mut self, command: &Command, out: &mut [u8]) -> Result<(), CommandError>;
+    /// Sends an Ethernet frame.
+    fn transmit(&mut self, frame: &[u8]);
+}
+
 pub struct HostLink {
     dma: SdioDma,
     /// Sequence number of the next frame we send.
     sequence: u8,
+    /// Sequence number the host uses next.
+    expected: u8,
     /// First sequence number the host may not use yet.
     credit: u8,
+    /// The same, as we last told the host.
+    announced: u8,
     /// Whether the host has opened the frame channel.
     opened: bool,
 }
@@ -58,6 +72,10 @@ pub struct HostLink {
 impl HostLink {
     /// Frames the host may have on the way. Fewer than the receive ring has buffers.
     const WINDOW: u8 = 8;
+    /// The least the host may always send, so that commands get through.
+    const WINDOW_FOR_COMMANDS: u8 = 2;
+    /// Free buffers to leave for replies and events.
+    const RESERVED: usize = 4;
 
     /// Sets up the frame queues and tells the host we are ready.
     ///
@@ -83,7 +101,9 @@ impl HostLink {
         Ok(Self {
             dma,
             sequence: 0,
+            expected: 0,
             credit: Self::WINDOW,
+            announced: Self::WINDOW,
             opened: false,
         })
     }
@@ -97,8 +117,8 @@ impl HostLink {
         self.opened && !open
     }
 
-    /// Handles at most one frame from the host. Commands go to `handler`.
-    pub fn poll(&mut self, handler: impl FnOnce(&Command, &mut [u8]) -> Result<(), CommandError>) {
+    /// Handles at most one frame from the host, and lets it send as many as there is `room` for.
+    pub fn poll(&mut self, handler: &mut impl Handler, room: usize) {
         let status = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
         SDIODEV.write32(
             SDIO_BASE + sdiodev::INTSTATUS_OFFSET,
@@ -108,28 +128,56 @@ impl HostLink {
             self.recover_failed_read();
         }
 
-        let sequence = self.sequence;
-        let mut credit = self.credit;
+        self.update_credit(room);
+        let (sequence, credit) = (self.sequence, self.credit);
+        let mut expected = self.expected;
         let outcome = self.dma.process_rx_with_tx(|raw, out| {
-            let frame = sdpcm::decode_rx(raw).ok()?;
-            credit = frame.seq.wrapping_add(1 + Self::WINDOW);
-            let (header, payload) = out.split_at_mut(SDPCM_HDR_LEN);
-            let (channel, len) = match frame.channel {
-                Channel::Control => (
-                    Channel::Control,
-                    bcdc::reply(frame.payload, payload, handler).ok()?,
-                ),
-                // Nowhere to send data yet. An empty frame still returns the credit.
-                _ => (Channel::Event, 0),
+            let Ok(frame) = sdpcm::decode_rx(raw) else {
+                return Response::Malformed;
             };
-            sdpcm::write_header(header, sequence, channel, credit, len).ok()
+            expected = frame.seq.wrapping_add(1);
+            if frame.channel != Channel::Control {
+                return match DataHeader::strip(frame.payload) {
+                    Some(ethernet) if frame.channel == Channel::Data => {
+                        handler.transmit(ethernet);
+                        Response::Done
+                    }
+                    _ => Response::Malformed,
+                };
+            }
+            let (header, payload) = out.split_at_mut(SDPCM_HDR_LEN);
+            bcdc::reply(frame.payload, payload, |command, out| {
+                handler.command(command, out)
+            })
+            .ok()
+            .and_then(|len| {
+                sdpcm::write_header(header, sequence, Channel::Control, credit, len).ok()
+            })
+            .map_or(Response::Malformed, Response::Reply)
         });
-        self.credit = credit;
+        self.expected = expected;
         match outcome {
             RxOutcome::Sent => self.announce(),
-            RxOutcome::Empty => {}
+            RxOutcome::Empty | RxOutcome::Handled => {}
             RxOutcome::RxError | RxOutcome::Dropped => log!("host: dropped a bad frame"),
             RxOutcome::Stalled => halt_always!(0xD002),
+        }
+        // Every frame we send carries the credit. Without any, send an empty one.
+        let news = self.credit.wrapping_sub(self.announced);
+        let left = self.announced.wrapping_sub(self.expected);
+        if news >= Self::WINDOW / 2 || news > 0 && left <= Self::WINDOW_FOR_COMMANDS {
+            // If the queue is full, the frames in it are read first anyway.
+            let _ = self.send(Channel::Event, |_| Some(0));
+        }
+    }
+
+    /// Credit once given stays valid, so it only grows.
+    fn update_credit(&mut self, room: usize) {
+        let room = u8::try_from(room).unwrap_or(u8::MAX);
+        let window = room.clamp(Self::WINDOW_FOR_COMMANDS, Self::WINDOW);
+        let credit = self.expected.wrapping_add(window);
+        if credit.wrapping_sub(self.credit) <= Self::WINDOW {
+            self.credit = credit;
         }
     }
 
@@ -149,21 +197,44 @@ impl HostLink {
         &mut self,
         fill: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<(), SendError> {
+        self.send(Channel::Event, fill)
+    }
+
+    /// Hands a received Ethernet frame to the host. The last free buffers are not for these.
+    pub fn send_data(&mut self, header: &EthernetHeader, payload: &[u8]) -> Result<(), SendError> {
+        if self.dma.tx_room() <= Self::RESERVED {
+            return Err(SendError::Full);
+        }
+        let interface = DataHeader::for_interface(0);
+        self.send(Channel::Data, |out| {
+            let parts = [interface.as_bytes(), header.as_bytes(), payload];
+            parts.iter().try_fold(0, |at, part| {
+                let end = at + part.len();
+                out.get_mut(at..end)?.copy_from_slice(part);
+                Some(end)
+            })
+        })
+    }
+
+    fn send(
+        &mut self,
+        channel: Channel,
+        fill: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<(), SendError> {
         let (sequence, credit) = (self.sequence, self.credit);
-        let sent = self.dma.send(|out| {
+        self.dma.send(|out| {
             let (header, payload) = out.split_at_mut(SDPCM_HDR_LEN);
             let len = fill(payload)?;
-            sdpcm::write_header(header, sequence, Channel::Event, credit, len).ok()
-        });
-        if sent.is_ok() {
-            self.announce();
-        }
-        sent
+            sdpcm::write_header(header, sequence, channel, credit, len).ok()
+        })?;
+        self.announce();
+        Ok(())
     }
 
     /// Counts a queued frame and tells the host about it.
     fn announce(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
+        self.announced = self.credit;
         SDIODEV.write32(
             SDIO_BASE + sdiodev::TOHOSTMAILBOX_OFFSET,
             sdiodev::HMB_FRAME_IND,

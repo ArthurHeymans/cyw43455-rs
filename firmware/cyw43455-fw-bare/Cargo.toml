@@ -17,6 +17,7 @@ path = "src/bin/selftest.rs"
 [dependencies]
 cyw43455-fw = { path = "../../crates/cyw43455-fw" }
 cyw43455-regs = { path = "../../crates/cyw43455-regs" }
+heapless = { version = "0.9", default-features = false }
 tock-registers = "0.12"
 zerocopy = { version = "0.8", features = ["derive"] }
 

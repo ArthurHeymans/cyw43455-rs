@@ -2,7 +2,7 @@
 
 use core::fmt;
 use zerocopy::little_endian::U32;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Result codes `brcmfmac` knows (`BCME_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum CommandError {
     BadArgument = -2,
     BufferTooShort = -14,
     Busy = -16,
+    NotAssociated = -17,
     Unsupported = -23,
 }
 
@@ -121,7 +122,7 @@ pub fn reply(
 }
 
 /// Header in front of Ethernet frames and events.
-#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct DataHeader {
     flags: u8,
@@ -141,6 +142,12 @@ impl DataHeader {
             interface,
             signal_words: 0,
         }
+    }
+
+    /// Splits the payload of a data frame from the host: this header, then the Ethernet frame.
+    pub fn strip(payload: &[u8]) -> Option<&[u8]> {
+        let (header, rest) = Self::ref_from_prefix(payload).ok()?;
+        rest.get(4 * usize::from(header.signal_words)..)
     }
 }
 

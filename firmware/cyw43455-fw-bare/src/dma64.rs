@@ -77,8 +77,18 @@ enum RxState {
     Discard { remaining: NonZeroUsize },
 }
 
+/// What became of a received frame.
+pub enum Response {
+    /// The send buffer holds an answer of this length.
+    Reply(usize),
+    /// Handled, no answer.
+    Done,
+    Malformed,
+}
+
 pub enum RxOutcome {
     Empty,
+    Handled,
     Sent,
     RxError,
     Dropped,
@@ -452,11 +462,15 @@ impl SdioDma {
         self.rx.has_error() || self.tx.has_error()
     }
 
-    /// Whether a frame can be queued. Besides the gap, the frame the host took last stays in
+    /// How many frames can be queued. Besides the gap, the frame the host took last stays in
     /// the ring, in case it could not read it.
-    pub fn tx_has_space(&self) -> bool {
+    pub fn tx_room(&self) -> usize {
         self.tx_unread()
-            .is_some_and(|(_, unread)| unread + 2 < RING_LEN)
+            .map_or(0, |(_, unread)| (RING_LEN - 2).saturating_sub(unread))
+    }
+
+    fn tx_has_space(&self) -> bool {
+        self.tx_room() > 0
     }
 
     /// First frame the host has not taken, and how many there are. The hardware stays on a
@@ -539,7 +553,7 @@ impl SdioDma {
     /// length before rejecting `flags != 0`, and never skips an unknown `hw_len == 0`.
     pub fn process_rx_with_tx(
         &mut self,
-        f: impl FnOnce(&[u8], &mut [u8]) -> Option<usize>,
+        f: impl FnOnce(&[u8], &mut [u8]) -> Response,
     ) -> RxOutcome {
         if !self.tx_has_space() {
             return RxOutcome::Empty;
@@ -608,13 +622,12 @@ impl SdioDma {
         let tx_slice = unsafe {
             core::slice::from_raw_parts_mut(self.tx_ring.buf_addr(tx_idx) as *mut u8, BUF_SIZE)
         };
-        let maybe_len = f(rx_slice, tx_slice);
+        let response = f(rx_slice, tx_slice);
         self.repost_rx(rx_idx);
-
-        if maybe_len.is_some_and(|len| self.commit_tx(len).is_ok()) {
-            RxOutcome::Sent
-        } else {
-            RxOutcome::RxError
+        match response {
+            Response::Reply(len) if self.commit_tx(len).is_ok() => RxOutcome::Sent,
+            Response::Done => RxOutcome::Handled,
+            Response::Reply(_) | Response::Malformed => RxOutcome::RxError,
         }
     }
 }

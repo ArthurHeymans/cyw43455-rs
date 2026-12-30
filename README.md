@@ -9,7 +9,7 @@ Reverse-engineering tools and `no_std` Rust firmware groundwork for the CYW43455
 - `crates/cyw43455-tool` — host CLI (`inspect`, `extract`, `image`) for pulling `ucode.bin`, `templateram.bin`, `rom_patched.bin`, and merged `complete.bin`.
 - `firmware/cyw43455-fw-stub` — `thumbv7r-none-eabi` `#![no_std]` stub linked at `0x22D000` (`LENGTH = 0x4000`, past the firmware tail `0x22CC1D` and reclaim section `[0x21F060, 0x22CAD4)`).
 - `firmware/cyw43455-fw-bare` — standalone `#![no_std]` Cortex-R4 firmware at `0x198000`. It starts from a powered-off chip. The only Broadcom code it runs is the D11 microcode. It also uses register init values and PHY tables taken from the stock firmware.
-  - `cyw43455-fw-bare`: the firmware the unmodified `brcmfmac` loads. It provides `wlan0` and scans the 2.4 GHz band by listening. It cannot join a network yet.
+  - `cyw43455-fw-bare`: the firmware the unmodified `brcmfmac` loads. It provides `wlan0`, scans the 2.4 GHz band by listening, and joins networks (802.11g rates, one queue, no power saving). WPA2 frames are encrypted in software, at about 2 Mbit/s. A complete WPA2 login has not been tested yet.
   - `selftest`: bring-up checks for `cyw_load.ko`: SDIO F2 DMA64 echo, D11 MAC and AC-PHY, beacon reception and on-air transmission on channel 1.
 - `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `selftest` as `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`). With `load_ucode=1` it also checks beacon reception and that an access point acknowledges and answers our frames.
 - `tools/ghidra` — headless Ghidra setup script (`SetupCyw43455.java`) for `ARM:LE:32:v7` analysis.

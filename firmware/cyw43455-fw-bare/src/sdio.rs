@@ -1,6 +1,6 @@
 //! SDIO Device Core (`0x18004000`, `rev 21`) F2 echo service.
 
-use crate::dma64::{DmaError, RxOutcome, SdioDma};
+use crate::dma64::{DmaError, Response, RxOutcome, SdioDma};
 use crate::mmio::SDIODEV;
 use core::arch::asm;
 use cyw43455_fw::sdpcm::{self, Channel};
@@ -82,11 +82,13 @@ impl F2Echo {
 
         let outcome = self.dma.process_rx_with_tx(|raw, tx_buf| {
             last_len = raw.len() as u32;
-            let frame = sdpcm::decode_rx(raw).ok()?;
+            let Ok(frame) = sdpcm::decode_rx(raw) else {
+                return Response::Malformed;
+            };
             last_seq = frame.seq as u32;
             if frame.channel == Channel::Test && frame.payload == b"FAULT" {
                 trigger_fault = true;
-                return None;
+                return Response::Done;
             }
             sdpcm::encode(
                 tx_buf,
@@ -95,7 +97,7 @@ impl F2Echo {
                 frame.seq.wrapping_add(8),
                 frame.payload,
             )
-            .ok()
+            .map_or(Response::Malformed, Response::Reply)
         });
 
         self.last_len = last_len;
@@ -107,7 +109,7 @@ impl F2Echo {
         }
 
         match outcome {
-            RxOutcome::Empty => {}
+            RxOutcome::Empty | RxOutcome::Handled => {}
             RxOutcome::Sent => {
                 self.rx_frames = self.rx_frames.wrapping_add(1);
                 self.tx_seq = self.tx_seq.wrapping_add(1);

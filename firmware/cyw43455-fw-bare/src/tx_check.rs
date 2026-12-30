@@ -4,12 +4,14 @@
 //! ACK count comes from the MAC's own TX status.
 
 use crate::d11::{D11Core, RxEnabled, Suspended, delay_us};
-use crate::d11_queue::{MAC_HDR_OFFSET, RxQueue, TxQueue};
+use crate::d11_queue::{Received, RxQueue, TxQueue};
 use crate::dma64::RING_LEN;
 use crate::phy::{self, HeardAp, PhyError};
 use crate::report;
 use cyw43455_fw::d11_report::{TX_REPORT_ADDR, TX_REPORT_MAGIC, TxReport};
-use cyw43455_fw::tx::{AckPolicy, BROADCAST, MacAddr, ProbeRequest, TxOutcome};
+use cyw43455_fw::dot11::{self, BROADCAST, Header, Kind, MacAddr};
+use cyw43455_fw::rate::Rate;
+use cyw43455_fw::tx::{TxFrame, TxOutcome};
 use zerocopy::little_endian::U32;
 
 /// Locally administered address used for the check.
@@ -17,17 +19,14 @@ const STATION: MacAddr = [0x02, 0x43, 0x45, 0x55, 0x00, 0x01];
 const LISTEN_MS: u32 = 500;
 
 /// Whether `buf` is an intact probe response from `ap` to us.
-fn is_probe_response(buf: &[u8], ap: MacAddr) -> bool {
-    const PROBE_RESPONSE: u8 = 0x50;
-    const RX_STATUS_1: usize = 16;
-    const FCS_ERROR: u8 = 1;
-    let Some(header) = buf.get(MAC_HDR_OFFSET..MAC_HDR_OFFSET + 24) else {
-        return false;
-    };
-    buf[RX_STATUS_1] & FCS_ERROR == 0
-        && header[0] == PROBE_RESPONSE
-        && header[4..10] == STATION
-        && header[16..22] == ap
+fn is_probe_response(buf: &mut [u8], ap: MacAddr) -> bool {
+    Received::from_buffer(buf)
+        .and_then(|received| dot11::split(received.frame))
+        .is_some_and(|(header, _)| {
+            header.kind == Kind::ProbeResponse as u8
+                && header.receiver == STATION
+                && header.transmitter == ap
+        })
 }
 
 pub fn run_and_report(core: D11Core<Suspended>, rx: RxQueue, ap: Option<HeardAp>) {
@@ -72,22 +71,29 @@ fn exchange(
     ap: HeardAp,
     report: &mut TxReport,
 ) -> Result<(), PhyError> {
-    let send = |tx: &mut TxQueue, sequence, destination, ack| {
-        tx.send(&ProbeRequest {
-            destination,
-            source: STATION,
-            ssid: &[],
-            chanspec: ap.channel.chanspec(),
-            sequence,
-            ack,
-        })
+    /// Any network, then the 802.11b rates and the 802.11g rates.
+    const ELEMENTS: &[u8] = &[
+        0, 0, 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6C,
+    ];
+    let send = |tx: &mut TxQueue, destination, rate, is_counted| {
+        tx.send(
+            &TxFrame {
+                header: Header::management(Kind::ProbeRequest, STATION, destination),
+                body: &[ELEMENTS],
+                rate,
+                fallback: [rate; 2],
+                channel: ap.channel,
+            },
+            is_counted,
+            |_| Ok(()),
+        )
         .map_err(|_| PhyError::TxQueue)
     };
-    send(tx, 1, BROADCAST, AckPolicy::None)?;
+    send(tx, BROADCAST, Rate::Dsss1, false)?;
     report.queued += 1;
-    let mut unacked = [None; 4];
-    for (sequence, slot) in (2..).zip(&mut unacked) {
-        *slot = Some(send(tx, sequence, ap.bssid, AckPolicy::Immediate)?);
+    let mut unacked = [Rate::Dsss1, Rate::Ofdm6, Rate::Ofdm24, Rate::Ofdm54].map(Some);
+    for rate in unacked.into_iter().flatten() {
+        send(tx, ap.bssid, rate, true)?;
         report.queued += 1;
         report.ack_requested += 1;
     }
@@ -101,7 +107,10 @@ fn exchange(
             };
             report.completed += 1;
             report.attempts += u32::from(status.attempts);
-            let slot = unacked.iter_mut().find(|id| **id == Some(status.frame_id));
+            let rate = tx.complete(status.frame_id);
+            let slot = unacked
+                .iter_mut()
+                .find(|slot| slot.is_some() && **slot == rate);
             if let (TxOutcome::Acked, Some(slot)) = (status.outcome, slot) {
                 *slot = None;
                 report.acked += 1;

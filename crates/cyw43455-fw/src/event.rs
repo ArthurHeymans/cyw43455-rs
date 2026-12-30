@@ -1,13 +1,17 @@
 //! Firmware events: Ethernet frames with Broadcom's own EtherType, sent to `brcmfmac`.
 
 use crate::bcdc::DataHeader;
-use crate::tx::MacAddr;
+use crate::dot11::MacAddr;
 use zerocopy::big_endian::{U16, U32};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum EventCode {
+    SetSsid = 0,
+    DeauthenticatedByPeer = 6,
+    DisassociatedByPeer = 12,
+    Link = 16,
     EscanResult = 69,
 }
 
@@ -16,6 +20,7 @@ pub enum EventCode {
 pub enum EventStatus {
     Success = 0,
     Failed = 1,
+    NoNetworks = 3,
     Aborted = 4,
     Partial = 8,
 }
@@ -47,14 +52,26 @@ struct EventHeader {
 
 pub const EVENT_HEADER_LEN: usize = size_of::<EventHeader>();
 
-/// Writes an event into `out`. `fill` writes its data and returns the length.
+/// What an event says besides its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub code: EventCode,
+    pub status: EventStatus,
+    pub reason: u32,
+    /// Only for [`EventCode::Link`]: whether the link is up.
+    pub link_up: bool,
+    /// The station it is about.
+    pub address: MacAddr,
+}
+
+/// Writes an event for the host interface `station` into `out`. `fill` writes its data and
+/// returns the length.
 ///
 /// Returns the length of the frame, or `None` if it does not fit.
 pub fn write_event(
     out: &mut [u8],
     station: MacAddr,
-    event: EventCode,
-    status: EventStatus,
+    event: Event,
     fill: impl FnOnce(&mut [u8]) -> Option<usize>,
 ) -> Option<usize> {
     const ETHERTYPE_LINK_CONTROL: u16 = 0x886C;
@@ -77,13 +94,13 @@ pub fn write_event(
         oui: BROADCOM_OUI,
         user_subtype: U16::new(USER_SUBTYPE_EVENT),
         version: U16::new(2),
-        flags: U16::ZERO,
-        event: U32::new(event as u32),
-        status: U32::new(status as u32),
-        reason: U32::ZERO,
+        flags: U16::new(u16::from(event.link_up)),
+        event: U32::new(event.code as u32),
+        status: U32::new(event.status as u32),
+        reason: U32::new(event.reason),
         auth_type: U32::ZERO,
         data_len: U32::new(data_len as u32),
-        address: station,
+        address: event.address,
         interface_name,
         interface: 0,
         bss_config: 0,

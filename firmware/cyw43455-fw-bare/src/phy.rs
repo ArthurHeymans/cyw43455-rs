@@ -2,7 +2,7 @@
 //! identity probe, 2.4 GHz init/RC-cal/PLL tune, and D11 RX FIFO 0 beacon capture.
 
 use crate::d11::{D11Core, Phy, PhyReg, RadioId, RadioReg, Suspended, TxFilterCodes, delay_us};
-use crate::d11_queue::{MAC_HDR_OFFSET, RX_STATUS_LEN, RxQueue};
+use crate::d11_queue::{RX_STATUS_LEN, Received, RxQueue};
 use crate::phy_setup::{self, Op};
 use crate::phy_tables;
 use crate::report;
@@ -10,6 +10,7 @@ use cyw43455_fw::d11_report::{
     PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport, RX_REPORT_ADDR, RX_REPORT_MAGIC, RX_SAMPLE_LEN,
     RxReport,
 };
+use cyw43455_fw::dot11::{self, Beacon, Management};
 use cyw43455_fw::scan::Channel;
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
@@ -31,20 +32,11 @@ pub struct HeardAp {
 
 impl HeardAp {
     /// `None` if the beacon comes from another channel: the receiver also hears neighbours.
-    fn from_beacon(tuned: u8, buf: &[u8]) -> Option<Self> {
-        const BSSID: usize = MAC_HDR_OFFSET + 16;
-        const ELEMENTS: usize = MAC_HDR_OFFSET + 24 + 12;
-        const DS_PARAMETER: u8 = 3;
-
-        let elements = core::iter::successors(buf.get(ELEMENTS..), |rest| {
-            rest.get(2 + usize::from(*rest.get(1)?)..)
-        });
-        let channel = elements
-            .filter(|element| element.first() == Some(&DS_PARAMETER))
-            .find_map(|element| element.get(2).copied())?;
-        (channel == tuned).then_some(Self {
-            channel: Channel::new(channel)?,
-            bssid: *buf.get(BSSID..)?.first_chunk()?,
+    fn from_beacon(tuned: u8, beacon: &Beacon) -> Option<Self> {
+        let channel = Channel::new(tuned)?;
+        beacon.is_on(channel).then_some(Self {
+            channel,
+            bssid: beacon.bssid,
         })
     }
 }
@@ -894,30 +886,6 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     Ok((entry.freq_mhz, status))
 }
 
-/// Parses `RxStatus1` (`d11rxhdr_le` offset 16 bit 0 = `RXS_FCSERR`) and the 802.11
-/// Frame Control at `MAC_HDR_OFFSET` (with fallback check at `RX_STATUS_LEN`).
-fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
-    let fcs_err = buf.len() >= 18 && (u16::from_le_bytes([buf[16], buf[17]]) & 1) != 0;
-    for &off in &[MAC_HDR_OFFSET, RX_STATUS_LEN, 40usize, 42] {
-        if off + 24 <= buf.len() {
-            let fc = u16::from_le_bytes([buf[off], buf[off + 1]]);
-            let ver = fc & 0x3;
-            let ftype = ((fc >> 2) & 0x3) as u8;
-            let subtype = ((fc >> 4) & 0xF) as u8;
-            if ver == 0 && ftype == 0 && subtype == 8 && buf[off + 4..off + 10] == [0xFF; 6] {
-                return (true, ftype, subtype, !fcs_err);
-            }
-        }
-    }
-    if MAC_HDR_OFFSET + 2 <= buf.len() {
-        let fc = u16::from_le_bytes([buf[MAC_HDR_OFFSET], buf[MAC_HDR_OFFSET + 1]]);
-        let ftype = ((fc >> 2) & 0x3) as u8;
-        let subtype = ((fc >> 4) & 0xF) as u8;
-        return (false, ftype, subtype, !fcs_err);
-    }
-    (false, 3, 0, !fcs_err)
-}
-
 /// Brings up the PHY and radio for 2.4 GHz. Returns the raw RC calibration results.
 pub fn init(core: &mut D11Core<Suspended>) -> Result<[u32; 3], PhyError> {
     let (rc_cal, tx_filter) = init_acphy_2g(&mut core.phy())?;
@@ -1030,23 +998,30 @@ pub fn capture_rx_and_report(
                     rep.sample_len = U32::new(copy_n as u32);
                 }
 
-                let (is_bcn, ftype, _subtype, fcs_ok) = classify_d11_frame(raw);
-                if fcs_ok {
-                    fcs_ok_frames = fcs_ok_frames.wrapping_add(1);
-                }
-                match ftype {
-                    0 => mgmt_frames = mgmt_frames.wrapping_add(1),
-                    1 => ctrl_frames = ctrl_frames.wrapping_add(1),
-                    2 => data_frames = data_frames.wrapping_add(1),
+                let sample = raw.len().min(RX_SAMPLE_LEN);
+                let mut copy = [0; RX_SAMPLE_LEN];
+                copy[..sample].copy_from_slice(&raw[..sample]);
+                let Some(received) = Received::from_buffer(raw) else {
+                    return;
+                };
+                fcs_ok_frames = fcs_ok_frames.wrapping_add(1);
+                /// Management, control, data.
+                const TYPE: u8 = 0x0C;
+                match received.frame.first().map(|kind| kind & TYPE) {
+                    Some(0x00) => mgmt_frames = mgmt_frames.wrapping_add(1),
+                    Some(0x04) => ctrl_frames = ctrl_frames.wrapping_add(1),
+                    Some(0x08) => data_frames = data_frames.wrapping_add(1),
                     _ => {}
                 }
-                if is_bcn {
-                    heard = heard.or_else(|| HeardAp::from_beacon(ch, raw));
+                let Some((header, body)) = dot11::split(received.frame) else {
+                    return;
+                };
+                if let Some(Management::Beacon(beacon)) = Management::parse(&header, body) {
+                    heard = heard.or_else(|| HeardAp::from_beacon(ch, &beacon));
                     beacon_frames = beacon_frames.wrapping_add(1);
                     if rep.sample_bcn_len.get() == 0 {
-                        let copy_n = raw.len().min(RX_SAMPLE_LEN);
-                        rep.sample_bcn[..copy_n].copy_from_slice(&raw[..copy_n]);
-                        rep.sample_bcn_len = U32::new(copy_n as u32);
+                        rep.sample_bcn = copy;
+                        rep.sample_bcn_len = U32::new(sample as u32);
                     }
                 }
             });

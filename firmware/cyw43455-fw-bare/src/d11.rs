@@ -17,6 +17,7 @@ use cyw43455_fw::d11_report::{
     D11_REPORT_ADDR, D11_REPORT_MAGIC, D11Report, InitVal, UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC,
     UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
 };
+use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::tx::{TxFifo, TxStatus};
 use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
@@ -107,8 +108,8 @@ pub struct AmtSlot(u32);
 impl AmtSlot {
     /// Slot stock 7.45.265 keeps its own MAC address in.
     const STATION: Self = Self(63);
-    /// Attributes of that slot: valid, plus bit 3 (match as receiver address).
-    const STATION_ATTR: u32 = 0x8008;
+    /// Slot stock keeps the address of its access point in (`0x001A_B458`).
+    const ACCESS_POINT: Self = Self(62);
 }
 
 impl TryFrom<u32> for AmtSlot {
@@ -145,6 +146,14 @@ impl ObjMem {
         let off = slot.0 << 3;
         Self::write32(ObjSel::Amt, off, mac_lo);
         Self::write32(ObjSel::Amt, off + 4, mac_hi_attr);
+    }
+
+    fn write_address(slot: AmtSlot, [a, b, c, d, e, f]: MacAddr, attributes: u16) {
+        Self::write_amt(
+            slot,
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from(u16::from_le_bytes([e, f])) | u32::from(attributes) << 16,
+        );
     }
 
     fn read_amt(slot: AmtSlot) -> (u32, u32) {
@@ -887,13 +896,10 @@ impl D11Core<Suspended> {
     }
 
     /// Makes the MAC accept frames for `mac`, acknowledge them, and match ACKs to our frames.
-    pub fn set_station_address(&mut self, mac: [u8; 6]) {
-        let [a, b, c, d, e, f] = mac;
-        ObjMem::write_amt(
-            AmtSlot::STATION,
-            u32::from_le_bytes([a, b, c, d]),
-            u32::from(u16::from_le_bytes([e, f])) | AmtSlot::STATION_ATTR << 16,
-        );
+    pub fn set_station_address(&mut self, mac: MacAddr) {
+        /// Valid, and matches as receiver address.
+        const ATTRIBUTES: u16 = 0x8008;
+        ObjMem::write_address(AmtSlot::STATION, mac, ATTRIBUTES);
     }
 
     /// Hands the microcode the baseband filter codes it loads into radio register `0x4A`
@@ -959,6 +965,13 @@ impl D11Core<Suspended> {
         }
         if let Ok(o) = ShmOffset::try_from(0x64) {
             ObjMem::write_shm16(o, 0x0480);
+        }
+        // After how many attempts to go on to the next rate of a frame, for short and long
+        // frames (`0x001C_15F4`).
+        const ATTEMPTS_PER_RATE: [(ShmOffset, u16); 2] =
+            [(ShmOffset(0x44), 3), (ShmOffset(0x46), 2)];
+        for (offset, attempts) in ATTEMPTS_PER_RATE {
+            ObjMem::write_shm16(offset, attempts);
         }
     }
 
@@ -1117,6 +1130,27 @@ impl D11Core<RxEnabled> {
             delay_us(10);
         }
         Err(D11Error::PsmStartTimeout)
+    }
+}
+
+/// These work in any state once the microcode runs.
+impl<S> D11Core<S> {
+    /// Tells the MAC which access point we belong to (`0x001A_B458`).
+    pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
+        /// Valid, and we are associated.
+        const ATTRIBUTES: u16 = 0x800E;
+        /// The microcode's own flags for the slot. Stock sets this one for an access point.
+        const SLOT_FLAGS: ShmOffset = ShmOffset(2 * (0x334 + AmtSlot::ACCESS_POINT.0));
+        const IS_ACCESS_POINT: u16 = 1 << 2;
+        let (address, attributes) = match bssid {
+            Some(bssid) => (bssid, ATTRIBUTES),
+            None => ([0; 6], 0),
+        };
+        if bssid.is_some() {
+            let flags = ObjMem::read_shm16(SLOT_FLAGS);
+            ObjMem::write_shm16(SLOT_FLAGS, flags | IS_ACCESS_POINT);
+        }
+        ObjMem::write_address(AmtSlot::ACCESS_POINT, address, attributes);
     }
 }
 

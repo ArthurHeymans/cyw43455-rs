@@ -1,74 +1,105 @@
-//! The radio with its receive queue, either off or listening on a channel.
+//! The radio with its frame queues, tuned to a channel.
 
-use crate::d11::{D11Core, RxEnabled, Suspended};
-use crate::d11_queue::{MAC_HDR_OFFSET, RxQueue};
+use crate::d11::{D11Core, D11Error, RxEnabled, Suspended};
+use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::phy::{self, PhyError};
+use cyw43455_fw::dot11::MacAddr;
+use cyw43455_fw::rate::Rate;
 use cyw43455_fw::scan::Channel;
+use cyw43455_fw::tx::{TxFrame, TxStatus};
 
-pub struct Radio<State> {
-    core: D11Core<State>,
+/// Whose frames to receive.
+#[derive(Clone, Copy)]
+pub struct Addresses {
+    /// Ours. Frames for it get acknowledged.
+    pub station: MacAddr,
+    /// The access point whose frames to everyone we want.
+    pub access_point: Option<MacAddr>,
+}
+
+pub struct Radio {
+    core: D11Core<RxEnabled>,
     rx: RxQueue,
+    tx: TxQueue,
+    channel: Channel,
 }
 
-/// An intact 802.11 frame, without its check sequence.
-pub struct Received<'a> {
-    pub frame: &'a [u8],
-    pub rssi: i16,
-}
-
-impl<'a> Received<'a> {
-    /// `None` if the check sequence was wrong or the frame is too short.
-    fn from_buffer(buf: &'a [u8]) -> Option<Self> {
-        const RSSI: usize = 9;
-        const RX_STATUS_1: usize = 16;
-        const FCS_ERROR: u8 = 1;
-        const FCS_LEN: usize = 4;
-
-        let frame = buf.get(MAC_HDR_OFFSET..buf.len().checked_sub(FCS_LEN)?)?;
-        (buf[RX_STATUS_1] & FCS_ERROR == 0).then_some(Self {
-            frame,
-            rssi: i16::from(buf[RSSI] as i8),
-        })
-    }
-}
-
-impl Radio<Suspended> {
-    pub fn start(mut core: D11Core<Suspended>) -> Result<Self, PhyError> {
+impl Radio {
+    /// Sets up the radio and listens on `channel`.
+    pub fn start(
+        mut core: D11Core<Suspended>,
+        channel: Channel,
+        addresses: Addresses,
+    ) -> Result<Self, PhyError> {
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
-        Ok(Self { core, rx })
-    }
-
-    /// Tunes to `channel` and starts receiving.
-    pub fn listen(mut self, channel: Channel) -> Result<Radio<RxEnabled>, PhyError> {
-        phy::tune(&mut self.core.phy(), channel)?;
-        self.core
-            .write_shm16_checked(phy::SHM_CURRENT_CHANNEL, channel.chanspec());
-        // What is left in the queue is from the last channel.
-        self.rx.drain(|_| {});
-        Ok(Radio {
-            core: self.core.enable_rx(),
-            rx: self.rx,
+        let tx = unsafe { TxQueue::start() }.map_err(|_| PhyError::DmaError)?;
+        let core = Self::listen(core, channel, addresses)?;
+        Ok(Self {
+            core,
+            rx,
+            tx,
+            channel,
         })
     }
-}
 
-impl Radio<RxEnabled> {
-    pub fn receive(&mut self, mut f: impl FnMut(Received<'_>)) {
-        self.rx.drain(|buf| {
+    fn listen(
+        mut core: D11Core<Suspended>,
+        channel: Channel,
+        addresses: Addresses,
+    ) -> Result<D11Core<RxEnabled>, PhyError> {
+        phy::tune(&mut core.phy(), channel)?;
+        core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, channel.chanspec());
+        core.set_station_address(addresses.station);
+        core.set_access_point(addresses.access_point);
+        Ok(core.enable_rx())
+    }
+
+    /// Moves to another channel. What was received before is dropped.
+    pub fn tune(mut self, channel: Channel, addresses: Addresses) -> Result<Self, PhyError> {
+        let core = self
+            .core
+            .disable_rx()
+            .map_err(|_| PhyError::MacSuspendTimeout)?;
+        self.rx.drain(|_| {});
+        Ok(Self {
+            core: Self::listen(core, channel, addresses)?,
+            channel,
+            ..self
+        })
+    }
+
+    /// Changes whose frames to receive, on the channel we are on.
+    pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
+        self.core.set_access_point(bssid);
+    }
+
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    /// Passes the next received frame to `f` if it is intact. Returns whether there was one.
+    pub fn receive(&mut self, f: impl FnOnce(Received<'_>)) -> bool {
+        self.rx.take(|buf| {
             if let Some(received) = Received::from_buffer(buf) {
                 f(received);
             }
-        });
+        })
     }
 
-    pub fn stop(self) -> Result<Radio<Suspended>, PhyError> {
-        Ok(Radio {
-            core: self
-                .core
-                .disable_rx()
-                .map_err(|_| PhyError::MacSuspendTimeout)?,
-            rx: self.rx,
-        })
+    /// The frames to send.
+    pub fn queue(&mut self) -> &mut TxQueue {
+        &mut self.tx
+    }
+
+    /// Queues a frame as it is.
+    pub fn send(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
+        self.tx.send(frame, false, |_| Ok(()))
+    }
+
+    /// The next frame that is done, and its rate if it carried data.
+    pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<Rate>)>, D11Error> {
+        let status = self.core.take_tx_status()?;
+        Ok(status.map(|status| (status, self.tx.complete(status.frame_id))))
     }
 }
