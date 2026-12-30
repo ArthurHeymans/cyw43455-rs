@@ -63,11 +63,13 @@ impl RxQueue {
         &self.channel
     }
 
-    /// Calls `f` with each received buffer (status, PLCP, frame) and recycles it.
+    /// Calls `f` with each received buffer (status, PLCP, frame) and recycles it. Handles at
+    /// most one ring of buffers, so that a busy channel cannot hold up everything else.
     pub fn drain(&mut self, mut f: impl FnMut(&[u8])) {
-        while let Some(filled) = self.ring.idx_from_curr(self.channel.curr_desc_offset()) {
-            if filled == self.next {
-                break;
+        for _ in 0..RING_LEN {
+            match self.ring.idx_from_curr(self.channel.curr_desc_offset()) {
+                Some(filled) if filled != self.next => {}
+                _ => break,
             }
             dmb();
             let buf = self.ring.buf_addr(self.next);

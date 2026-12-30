@@ -195,6 +195,34 @@ pub fn decode_rx(raw: &[u8]) -> Result<Frame<'_>, Error> {
     Ok(frame)
 }
 
+/// Writes the header of a frame whose `payload_len` bytes already follow it. Returns the length
+/// of the whole frame.
+pub fn write_header(
+    header: &mut [u8],
+    seq: u8,
+    channel: Channel,
+    max_seq: u8,
+    payload_len: usize,
+) -> Result<usize, Error> {
+    let needed = SDPCM_HDR_LEN + payload_len;
+    let too_small = Error::BufferTooSmall {
+        needed,
+        actual: header.len(),
+    };
+    let total = u16::try_from(needed).map_err(|_| too_small)?;
+    SdpcmHeader::new(total, seq, channel, SDPCM_HDR_LEN as u8, max_seq)
+        .write_to_prefix(header)
+        .map_err(|_| too_small)?;
+    Ok(needed)
+}
+
+/// Changes the sequence number of a finished frame.
+pub fn set_sequence(frame: &mut [u8], seq: u8) {
+    if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(frame) {
+        header.seq = seq;
+    }
+}
+
 /// Writes an SDPCM frame with a standard 12-byte header into `dst`.
 pub fn encode(
     dst: &mut [u8],
@@ -203,25 +231,17 @@ pub fn encode(
     max_seq: u8,
     payload: &[u8],
 ) -> Result<usize, Error> {
-    let total = SDPCM_HDR_LEN
-        .checked_add(payload.len())
+    let actual = dst.len();
+    let (header, body) = dst
+        .split_at_mut_checked(SDPCM_HDR_LEN)
+        .ok_or(Error::TooShort { actual })?;
+    let total = write_header(header, seq, channel, max_seq, payload.len())?;
+    body.get_mut(..payload.len())
         .ok_or(Error::BufferTooSmall {
-            needed: usize::MAX,
-            actual: dst.len(),
-        })?;
-    let total_u16 = u16::try_from(total).map_err(|_| Error::BufferTooSmall {
-        needed: total,
-        actual: dst.len(),
-    })?;
-    if dst.len() < total {
-        return Err(Error::BufferTooSmall {
             needed: total,
-            actual: dst.len(),
-        });
-    }
-    let hdr = SdpcmHeader::new(total_u16, seq, channel, SDPCM_HDR_LEN as u8, max_seq);
-    dst[..SDPCM_HDR_LEN].copy_from_slice(hdr.as_bytes());
-    dst[SDPCM_HDR_LEN..total].copy_from_slice(payload);
+            actual,
+        })?
+        .copy_from_slice(payload);
     Ok(total)
 }
 

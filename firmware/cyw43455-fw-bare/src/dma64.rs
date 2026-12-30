@@ -342,6 +342,12 @@ impl<const N: usize> Ring<N> {
         }
     }
 
+    /// Length of the frame last posted at `idx`, 0 if there was none.
+    pub fn posted_len(&self, idx: usize) -> usize {
+        let ctrl2 = unsafe { ptr::read_volatile(&raw const (*self.desc_ptr(idx)).ctrl2) };
+        (ctrl2 & D64DescCtrl2::BC.mask) as usize
+    }
+
     /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
     /// matching stock `dma_txfast` (`0x0019_D9C0`: `0xE000_0000`).
     pub fn post_tx_desc(&mut self, idx: usize, len: usize) {
@@ -357,6 +363,15 @@ impl<const N: usize> Ring<N> {
             self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
         }
     }
+}
+
+/// Why a frame was not queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// All buffers wait for the host. Try again later.
+    Full,
+    /// The frame is empty or does not fit a buffer.
+    BadLength,
 }
 
 pub struct SdioDma {
@@ -411,6 +426,16 @@ impl SdioDma {
         })
     }
 
+    /// Resets both queues.
+    ///
+    /// # Safety
+    /// Nothing may use the queues afterwards.
+    pub unsafe fn stop() {
+        // Best effort: nobody is left to report a timeout to.
+        let _ = unsafe { Channel::<Rx, Disabled>::reset_rx() };
+        let _ = unsafe { Channel::<Tx, Disabled>::reset_tx() };
+    }
+
     pub fn statuses(&self) -> (u32, u32, u32, u32) {
         (
             self.rx.status0(),
@@ -444,6 +469,48 @@ impl SdioDma {
         unsafe {
             self.rx.write_ptr(ptr_off);
         }
+    }
+
+    /// Sends a frame that `fill` writes into a free buffer, returning its length.
+    pub fn send(&mut self, fill: impl FnOnce(&mut [u8]) -> Option<usize>) -> Result<(), SendError> {
+        if !self.tx_has_space() {
+            return Err(SendError::Full);
+        }
+        // Order buffer writes after observing that the hardware is done with the buffer.
+        dmb();
+        let buf = self.tx_ring.buf_addr(self.tx_out) as *mut u8;
+        let len = fill(unsafe { core::slice::from_raw_parts_mut(buf, BUF_SIZE) });
+        self.commit_tx(len.ok_or(SendError::BadLength)?)
+    }
+
+    /// Queues the frame the host took last once more, after `patch` has changed it.
+    pub fn resend_last(&mut self, patch: impl FnOnce(&mut [u8])) -> Result<(), SendError> {
+        let next = self
+            .tx_ring
+            .idx_from_curr(self.tx.curr_desc_offset())
+            .ok_or(SendError::Full)?;
+        let last = (next + RING_LEN - 1) % RING_LEN;
+        let len = self.tx_ring.posted_len(last);
+        let from = self.tx_ring.buf_addr(last) as *const u8;
+        self.send(|out| {
+            // `send` never picks this buffer: the one before `next` counts as the free gap.
+            let sent = unsafe { core::slice::from_raw_parts(from, len.min(BUF_SIZE)) };
+            let copy = &mut out[..sent.len()];
+            copy.copy_from_slice(sent);
+            patch(copy);
+            Some(copy.len())
+        })
+    }
+
+    /// Sends `len` bytes of the buffer that was just filled.
+    fn commit_tx(&mut self, len: usize) -> Result<(), SendError> {
+        if !(1..=BUF_SIZE).contains(&len) {
+            return Err(SendError::BadLength);
+        }
+        self.tx_ring.post_tx_desc(self.tx_out, len);
+        self.tx_out = (self.tx_out + 1) % RING_LEN;
+        unsafe { self.tx.write_ptr(self.tx_ring.ptr_offset(self.tx_out)) };
+        Ok(())
     }
 
     /// Splits a pending RX frame and a free TX slot simultaneously without aliasing
@@ -523,16 +590,7 @@ impl SdioDma {
         let maybe_len = f(rx_slice, tx_slice);
         self.repost_rx(rx_idx);
 
-        if let Some(len) = maybe_len {
-            if len == 0 || len > BUF_SIZE {
-                return RxOutcome::RxError;
-            }
-            self.tx_ring.post_tx_desc(tx_idx, len);
-            self.tx_out = (tx_idx + 1) % RING_LEN;
-            let ptr_off = self.tx_ring.ptr_offset(self.tx_out);
-            unsafe {
-                self.tx.write_ptr(ptr_off);
-            }
+        if maybe_len.is_some_and(|len| self.commit_tx(len).is_ok()) {
             RxOutcome::Sent
         } else {
             RxOutcome::RxError

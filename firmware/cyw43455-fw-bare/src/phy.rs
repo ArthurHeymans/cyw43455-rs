@@ -10,6 +10,7 @@ use cyw43455_fw::d11_report::{
     PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport, RX_REPORT_ADDR, RX_REPORT_MAGIC, RX_SAMPLE_LEN,
     RxReport,
 };
+use cyw43455_fw::scan::Channel;
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
 
@@ -20,11 +21,6 @@ const EXPECTED_PHY_REV: u16 = 20;
 
 /// SHM word holding the current chanspec (`M_CURCHANNEL`).
 pub const SHM_CURRENT_CHANNEL: u32 = 0x00A0;
-
-/// Chanspec of a 20 MHz channel in the 2.4 GHz band.
-pub const fn chanspec_2g(channel: u8) -> u16 {
-    0x1000 | channel as u16
-}
 
 /// An access point heard during the RX capture.
 #[derive(Clone, Copy, Debug)]
@@ -922,6 +918,35 @@ fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
     (false, 3, 0, !fcs_err)
 }
 
+/// Brings up the PHY and radio for 2.4 GHz. Returns the raw RC calibration results.
+pub fn init(core: &mut D11Core<Suspended>) -> Result<[u32; 3], PhyError> {
+    let (rc_cal, tx_filter) = init_acphy_2g(&mut core.phy())?;
+    core.apply_bs_initvals(&phy_tables::D11_BS_INITVALS_2G);
+    core.set_tx_filter(tx_filter);
+    Ok(rc_cal)
+}
+
+/// Completes the channel setup with what stock was seen to write.
+fn apply_recorded_setup(phy: &mut Phy<'_>) {
+    for op in phy_setup::CHANNEL_1_HT20 {
+        match *op {
+            Op::Phy(reg, value) => phy.write_phy(reg, value),
+            Op::Radio(reg, value) => phy.write_radio(reg, value),
+        }
+    }
+}
+
+/// Tunes to a 20 MHz channel to receive.
+///
+/// Uses the setup recorded on channel 1 everywhere. The parts that depend on the channel only
+/// matter for transmitting.
+pub fn tune(phy: &mut Phy<'_>, channel: Channel) -> Result<(), PhyError> {
+    tune_2g_channel(phy, channel.number(), true)?;
+    apply_recorded_setup(phy);
+    calibrate_rx_dc_offset(phy);
+    Ok(())
+}
+
 /// Milestone 4c: initializes AC-PHY rev 20 + Radio 20691, applies 2.4 GHz band initvals
 /// (including `MacControl::DISCARD_PMQ`), sets up RX FIFO 0
 /// DMA64 (`0x1800_1220`), scans 2.4 GHz channels `[1, 6, 11]`, captures real 802.11
@@ -933,16 +958,12 @@ pub fn capture_rx_and_report(
     let mut rep = RxReport::default();
 
     // Bring up AC-PHY rev 20 + Radio 20691 + RC cal while MAC is suspended.
-    let (rc_cal, tx_filter) =
-        init_acphy_2g(&mut core.phy()).map_err(|e| fail_rx(&mut rep, 0xE201, e))?;
+    let rc_cal = init(&mut core).map_err(|e| fail_rx(&mut rep, 0xE201, e))?;
     rep.rc_cal = [
         U32::new(rc_cal[0]),
         U32::new(rc_cal[1]),
         U32::new(rc_cal[2]),
     ];
-
-    // Apply 2.4 GHz band initvals (sets DISCARD_PMQ | INFRA).
-    core.apply_bs_initvals(&phy_tables::D11_BS_INITVALS_2G);
 
     let mut rx =
         unsafe { RxQueue::start() }.map_err(|_| fail_rx(&mut rep, 0xE200, PhyError::DmaError))?;
@@ -965,7 +986,7 @@ pub fn capture_rx_and_report(
         rep.radio_pll_status = U32::new(pll_st as u32);
 
         // Set M_CURCHANNEL (0x00A0) = 2.4 GHz, 20 MHz, channel `ch`.
-        core.write_shm16_checked(SHM_CURRENT_CHANNEL, chanspec_2g(ch));
+        core.write_shm16_checked(SHM_CURRENT_CHANNEL, 0x1000 | u16::from(ch));
         let rx_core = core.enable_rx();
         rep.tsf_0 = U32::new(rx_core.tsf_low());
 
@@ -1050,19 +1071,13 @@ pub fn capture_rx_and_report(
     rep.state = U32::new(1);
     rep.err_code = U32::new(0);
     publish_rx_report(&rep);
-    core.set_tx_filter(tx_filter);
     Ok((core, rx, heard))
 }
 
 /// Tunes to channel 1 (20 MHz) and completes stock's channel setup so the PHY can transmit.
 pub fn set_channel_1(phy: &mut Phy<'_>) -> Result<(), PhyError> {
     tune_2g_channel(phy, 1, false)?;
-    for op in phy_setup::CHANNEL_1_HT20 {
-        match *op {
-            Op::Phy(reg, value) => phy.write_phy(reg, value),
-            Op::Radio(reg, value) => phy.write_radio(reg, value),
-        }
-    }
+    apply_recorded_setup(phy);
     calibrate_rx_dc_offset(phy);
     Ok(())
 }

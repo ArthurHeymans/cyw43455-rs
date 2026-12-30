@@ -6,10 +6,12 @@ Reverse-engineering tools and `no_std` Rust firmware groundwork for the CYW43455
 
 - `crates/cyw43455-fw` — `no_std` parser for firmware images, 12-byte flash-patch tables, mask ROM overlays, and raw 64-bit D11 microcode (`zerocopy`).
 - `crates/cyw43455-regs` — `no_std` SDIO backplane, ARMCR4, and D11 MAC register/bitfield definitions (`tock-registers`).
-- `crates/cyw43455-tool` — host CLI (`inspect`, `extract`) for pulling `ucode.bin`, `templateram.bin`, `rom_patched.bin`, and merged `complete.bin`.
+- `crates/cyw43455-tool` — host CLI (`inspect`, `extract`, `image`) for pulling `ucode.bin`, `templateram.bin`, `rom_patched.bin`, and merged `complete.bin`.
 - `firmware/cyw43455-fw-stub` — `thumbv7r-none-eabi` `#![no_std]` stub linked at `0x22D000` (`LENGTH = 0x4000`, past the firmware tail `0x22CC1D` and reclaim section `[0x21F060, 0x22CAD4)`).
-- `firmware/cyw43455-fw-bare` — standalone `#![no_std]` bare-metal Cortex-R4 Rust firmware at `0x198000` with stock MPU setup, its own exception vectors and trampolines at `0x199C00`, SDIO F2 DMA64 SDPCM echo, D11 MAC and AC-PHY bring-up, and 802.11 receive and transmit on 2.4 GHz channel 1 (`cyw43455-rs-bare.bin`). It starts from a powered-off chip. The only Broadcom code it runs is the D11 microcode. It also uses register init values and PHY tables taken from the stock firmware.
-- `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`). With `load_ucode=1` it also checks beacon reception and that an access point acknowledges and answers our frames.
+- `firmware/cyw43455-fw-bare` — standalone `#![no_std]` Cortex-R4 firmware at `0x198000`. It starts from a powered-off chip. The only Broadcom code it runs is the D11 microcode. It also uses register init values and PHY tables taken from the stock firmware.
+  - `cyw43455-fw-bare`: the firmware the unmodified `brcmfmac` loads. It provides `wlan0` and scans the 2.4 GHz band by listening. It cannot join a network yet.
+  - `selftest`: bring-up checks for `cyw_load.ko`: SDIO F2 DMA64 echo, D11 MAC and AC-PHY, beacon reception and on-air transmission on channel 1.
+- `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `selftest` as `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`). With `load_ucode=1` it also checks beacon reception and that an access point acknowledges and answers our frames.
 - `tools/ghidra` — headless Ghidra setup script (`SetupCyw43455.java`) for `ARM:LE:32:v7` analysis.
 - `dumps/` — local gitignored firmware/ROM dumps (never committed).
 
@@ -27,3 +29,15 @@ cargo run -p cyw43455-tool -- inspect dumps/cyfmac43455-sdio-standard.bin --rom 
 cargo run -p cyw43455-tool -- extract dumps/cyfmac43455-sdio-standard.bin --rom dumps/rom.bin --out out
 cargo build --release --manifest-path firmware/cyw43455-fw-stub/Cargo.toml --target thumbv7r-none-eabi
 ```
+
+## Running it under `brcmfmac`
+
+The image combines our program with the microcode from your own copy of the stock firmware.
+
+```sh
+(cd firmware/cyw43455-fw-bare && cargo build --release --target thumbv7r-none-eabi)
+llvm-objcopy -O binary firmware/cyw43455-fw-bare/target/thumbv7r-none-eabi/release/cyw43455-fw-bare ours.bin
+cargo run -p cyw43455-tool -- image dumps/cyfmac43455-sdio-standard.bin --program ours.bin --out brcmfmac43455-sdio.bin
+```
+
+On the Pi, put it in a directory as `brcm/brcmfmac43455-sdio.bin` with the stock `.txt` and `.clm_blob`, write that directory to `/sys/module/firmware_class/parameters/path`, and reload `brcmfmac`. `modprobe brcmfmac debug=0x100000` shows the firmware's log.

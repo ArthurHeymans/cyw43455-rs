@@ -91,9 +91,22 @@ pub mod sdiodev {
 
     /// `tohostmailbox` bit notifying host of queued F2 frames (`I_HMB_FRAME_IND`).
     pub const HMB_FRAME_IND: u32 = 1 << 2;
+    /// `tohostmailbox` bit telling the host to read `tohostmailboxdata`.
+    pub const HMB_HOST_INT: u32 = 1 << 3;
+    /// `tohostmailboxdata` contents.
+    pub const HMB_DATA_NAK_HANDLED: u32 = 1 << 0;
+    pub const HMB_DATA_DEVICE_READY: u32 = 1 << 1;
+    pub const HMB_DATA_FIRMWARE_READY: u32 = 1 << 3;
+    pub const HMB_DATA_FIRMWARE_HALTED: u32 = 1 << 4;
+    pub const HMB_DATA_VERSION_SHIFT: u32 = 16;
+    /// Protocol version both sides must use.
+    pub const SDPCM_VERSION: u32 = 4;
     /// `corestatus` bit indicating Function 2 is enabled by the host.
     pub const CORESTATUS_F2_ENABLED: u32 = 1 << 2;
 
+    /// The host could not read a frame (`SMB_NAK`), in `intstatus`. It then ignores every frame
+    /// until it gets [`HMB_DATA_NAK_HANDLED`].
+    pub const I_SMB_NAK: u32 = 1 << 0;
     /// Host-owned mailbox status bits in `intstatus` (`I_HMB_SW0..3`).
     /// Firmware must NEVER write-1-to-clear these bits.
     pub const I_HMB_SW_MASK: u32 = 0x0000_00F0;

@@ -1,6 +1,10 @@
 #![no_std]
 
+pub mod bcdc;
+pub mod control;
 pub mod d11_report;
+pub mod event;
+pub mod scan;
 pub mod sdpcm;
 pub mod symbols;
 pub mod telemetry;
@@ -44,6 +48,9 @@ pub struct MemoryMap {
     pub ucode_size: u32,
     pub template_ram_start: RamAddr,
     pub template_ram_size: u32,
+    /// D11 register init table (`InitVal` records, without the end marker).
+    pub initvals_start: RamAddr,
+    pub initvals_size: u32,
     pub hndrte_reclaim_0_start: RamAddr,
     pub hndrte_reclaim_0_end: RamAddr,
     /// Conflict-free region placed past the stock firmware tail (requires
@@ -97,6 +104,8 @@ pub const BCM43455C0_7_45_265: MemoryMap = MemoryMap {
     ucode_size: 0x00CFA8,
     template_ram_start: RamAddr(0x22C1F4),
     template_ram_size: 0x0008E0,
+    initvals_start: RamAddr(0x1F3D8C),
+    initvals_size: 0x0014F8,
     hndrte_reclaim_0_start: RamAddr(0x21F060),
     hndrte_reclaim_0_end: RamAddr(0x22CAD4),
     patch_base: RamAddr(0x22D000),
@@ -227,6 +236,10 @@ impl<'a> FirmwareImage<'a> {
             self.map.template_ram_start,
             self.map.template_ram_size as usize,
         )
+    }
+
+    pub fn initvals(&self) -> Result<&'a [u8], Error> {
+        self.range(self.map.initvals_start, self.map.initvals_size as usize)
     }
 
     /// Extracts the trailing firmware identification string if present.

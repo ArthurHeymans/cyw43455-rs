@@ -9,13 +9,14 @@ use crate::dma64::RING_LEN;
 use crate::phy::{self, HeardAp, PhyError};
 use crate::report;
 use cyw43455_fw::d11_report::{TX_REPORT_ADDR, TX_REPORT_MAGIC, TxReport};
+use cyw43455_fw::scan::Channel;
 use cyw43455_fw::tx::{AckPolicy, BROADCAST, MacAddr, ProbeRequest, TxOutcome};
 use zerocopy::little_endian::U32;
 
 /// Locally administered address used for the check.
 const STATION: MacAddr = [0x02, 0x43, 0x45, 0x55, 0x00, 0x01];
 const CHANNEL: u8 = 1;
-const CHANSPEC: u16 = phy::chanspec_2g(CHANNEL);
+const CHANSPEC: u16 = Channel::new(CHANNEL).unwrap().chanspec();
 const LISTEN_MS: u32 = 500;
 
 /// Whether `buf` is an intact probe response from `ap` to us.

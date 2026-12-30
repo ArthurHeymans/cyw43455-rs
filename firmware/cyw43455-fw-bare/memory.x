@@ -5,13 +5,14 @@
  * - The vectors branch to 0x00199C00..0x00199CC0, so EXC_TRAMP reserves that region.
  * - Initial main stack grows down from 0x0025E000 (well clear of telemetry at 0x0025F000).
  * - Dedicated exception stack grows down from 0x0025EF00.
+ * - The first DMA ring (`dma64::TX_RING_ADDR`) starts at 0x00230000, where SRAM ends.
  */
 MEMORY
 {
     VECTORS   (rx)  : ORIGIN = 0x00198000, LENGTH = 0x00000080
     SRAM_LOW  (rwx) : ORIGIN = 0x00198080, LENGTH = 0x00001B80
     EXC_TRAMP (rx)  : ORIGIN = 0x00199C00, LENGTH = 0x00000100
-    SRAM      (rwx) : ORIGIN = 0x00199D00, LENGTH = 0x00064300
+    SRAM      (rwx) : ORIGIN = 0x00199D00, LENGTH = 0x00096300
 }
 
 ENTRY(_start)

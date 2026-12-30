@@ -9,10 +9,15 @@
 //! - IRQ:      `0x00199C9E` (offset `0x9E`)
 //! - FIQ:      `0x00199CC0` (offset `0xC0`)
 
+use crate::console::{self, Trap};
+use crate::host;
 use core::arch::{asm, global_asm};
+use core::fmt;
 use core::panic::PanicInfo;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::telemetry::{TELEMETRY_ADDR, Telemetry};
+use cyw43455_regs::sdiodev;
 use zerocopy::little_endian::U32;
 
 pub const STATE_RUNNING: u32 = 1;
@@ -117,6 +122,24 @@ pub fn read_cpsr() -> u32 {
     v
 }
 
+/// Tells the host that we crashed and why. `brcmfmac` then saves our memory and reloads us.
+fn crash(reason: fmt::Arguments<'_>, trap: Option<Trap>) -> ! {
+    static CRASHED: AtomicBool = AtomicBool::new(false);
+    // Reporting may crash as well. Do that only once.
+    if !CRASHED.load(Ordering::Relaxed) {
+        CRASHED.store(true, Ordering::Relaxed);
+        crate::log!("{reason}");
+        if let Some(trap) = trap {
+            console::publish_trap(trap);
+        }
+        host::tell_host(sdiodev::HMB_DATA_FIRMWARE_HALTED);
+        host::wait_for_reset();
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
     let tel = telemetry_ptr();
@@ -140,9 +163,16 @@ pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
         crate::mmio::dmb();
         ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_FAULT));
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    let trap = Trap {
+        kind,
+        pc,
+        cpsr: read_cpsr(),
+        spsr,
+        r0_to_r13: [0; 14],
+        lr,
+        current_pc: pc,
+    };
+    crash(format_args!("exception {kind} at {pc:#010x}"), Some(trap))
 }
 
 pub fn halt_code(code: u32, line: u32) -> ! {
@@ -153,9 +183,7 @@ pub fn halt_code(code: u32, line: u32) -> ! {
         crate::mmio::dmb();
         ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_HALT));
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    crash(format_args!("halt {code:#x} at line {line}"), None)
 }
 
 #[macro_export]
@@ -166,12 +194,10 @@ macro_rules! halt_always {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
     let tel = telemetry_ptr();
     unsafe {
         ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_PANIC));
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    crash(format_args!("{info}"), None)
 }

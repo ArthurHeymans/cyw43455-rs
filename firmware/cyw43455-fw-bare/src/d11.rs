@@ -63,7 +63,7 @@ impl dma64::Direction for D11Tx {
 impl dma64::TxDirection for D11Tx {}
 
 /// ARM Cortex-R4 clock inferred from 1 MHz D11 TSF measurement (~160 MHz).
-const CYCLES_PER_US: u32 = 160;
+pub const CYCLES_PER_US: u32 = 160;
 /// Maximum SHM byte offset (corerev 54 has 0xD00+ 16-bit words -> < 0x2000 B).
 const MAX_SHM_BYTE_OFF: u32 = 0x2000;
 /// Hardware address-match table size (`0x0004_8334`).
@@ -565,8 +565,8 @@ impl Phy<'_> {
 
 pub(crate) fn delay_us(us: u32) {
     let target = us.saturating_mul(CYCLES_PER_US);
-    let start = crate::read_pmccntr();
-    while crate::read_pmccntr().wrapping_sub(start) < target {
+    let start = crate::boot::read_pmccntr();
+    while crate::boot::read_pmccntr().wrapping_sub(start) < target {
         core::hint::spin_loop();
     }
 }

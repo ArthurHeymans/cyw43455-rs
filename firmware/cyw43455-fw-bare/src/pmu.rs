@@ -18,7 +18,9 @@ const CHIP_CONTROL: &[(u32, u32)] = &[
     (0, 0x1018_421F),
     (1, 0x0481_1510),
     (2, 0x1511_5488),
-    (3, 0x0F01_2C37),
+    // Stock also sets bit 2 here, which tells `brcmfmac` that the chip can save its state and
+    // power down. This firmware cannot.
+    (3, 0x0F01_2C33),
     (4, 0xC048_0000),
     (5, 0x0000_3000),
     (6, 0x0000_0040),
