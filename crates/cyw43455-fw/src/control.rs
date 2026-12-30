@@ -208,10 +208,10 @@ impl Control {
                 }
                 Ok(())
             }
-            b"chanspec" => {
-                let channel = station.link().map_or(Channel::FIRST, |ap| ap.channel);
-                answer(out, &number(u32::from(channel.chanspec())))
-            }
+            // `brcmfmac` would report a 20 MHz channel as one with 802.11n, which we do not
+            // have. Linux then takes it for a forbidden channel and leaves the network 60 s
+            // later. Without an answer it assumes a channel without 802.11n.
+            b"chanspec" => Err(CommandError::Unsupported),
             b"wpa_auth" => answer(out, &self.key_management),
             b"wsec" => answer(out, &self.ciphers),
             b"assoc_info" => {
@@ -311,6 +311,10 @@ impl Control {
         const SET_POWER_SAVE: u32 = 86;
         const SET_SCAN_CHANNEL_TIME: u32 = 185;
         const SET_SCAN_UNASSOCIATED_TIME: u32 = 187;
+        /// Whether the access point may exchange data with us. [`Port`](crate::keys::Port)
+        /// decides that by the keys.
+        const AUTHORIZE: u32 = 121;
+        const DEAUTHORIZE: u32 = 122;
         const SET_WEP_RESTRICT: u32 = 205;
         const SET_FAKE_FRAGMENTS: u32 = 219;
         const SET_SCAN_PASSIVE_TIME: u32 = 258;
@@ -325,6 +329,8 @@ impl Control {
             | SET_POWER_SAVE
             | SET_SCAN_CHANNEL_TIME
             | SET_SCAN_UNASSOCIATED_TIME
+            | AUTHORIZE
+            | DEAUTHORIZE
             | SET_WEP_RESTRICT
             | SET_FAKE_FRAGMENTS => Ok(None),
             SET_SCAN_PASSIVE_TIME => {

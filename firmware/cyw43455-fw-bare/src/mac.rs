@@ -463,8 +463,10 @@ impl Mac {
         let (Some(radio), Some(link)) = (&mut self.radio, &mut self.link) else {
             return;
         };
-        if let Some(Err(error)) = link.send(ethernet, self.station.address(), radio) {
-            log!("mac: dropped a frame: {error:?}");
+        match link.send(ethernet, self.station.address(), radio) {
+            // The host may always send a little more than there is room for: see `HostLink`.
+            None | Some(Ok(()) | Err(TxQueueError::Full)) => {}
+            Some(Err(error)) => log!("mac: dropped a frame: {error:?}"),
         }
     }
 
