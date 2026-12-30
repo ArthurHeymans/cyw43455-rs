@@ -3,21 +3,23 @@
 use crate::boot::read_pmccntr;
 use crate::d11::{CYCLES_PER_US, delay_us};
 use crate::d11_queue::{Received, TxQueueError};
-use crate::dma64::{RING_LEN, SendError};
+use crate::dma64::SendError;
 use crate::host::{HostLink, NoRoom};
 use crate::log;
 use crate::radio::{Addresses, Radio};
+use crate::reorder::{Pool, Session};
+use cyw43455_fw::aggregation::{SEQUENCES, WINDOW};
 use cyw43455_fw::bcdc::CommandError;
 use cyw43455_fw::control::{Control, Request};
 use cyw43455_fw::dot11::{
-    self, Beacon, EthernetHeader, Header, Kind, MacAddr, Management, Outgoing, flags,
+    self, Beacon, BlockAck, BlockAckRequest, Header, Kind, MacAddr, Management, Outgoing, flags,
 };
 use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
 use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
 use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
-use cyw43455_fw::tx::{TxFrame, TxOutcome};
+use cyw43455_fw::tx::{Qos, TxFrame, TxOutcome};
 use heapless::{Deque, Vec};
 
 /// Counts milliseconds. Must be read at least every 26 s.
@@ -107,11 +109,25 @@ impl Scan {
     }
 }
 
+/// Most frames to handle before the host gets its turn.
+const FRAMES_PER_POLL: usize = 16;
+
 /// Something to tell the host once there is room.
 #[derive(Clone, Copy)]
 enum Notice {
     ScanEnd(u16, EventStatus),
     Station(Report),
+}
+
+/// Whether we may send aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sending {
+    /// Not asked yet, or no use.
+    Single,
+    /// Asked the access point this often, last at this time.
+    Asked(u8, Millis),
+    Agreed,
+    Refused,
 }
 
 /// The link to an access point.
@@ -121,6 +137,33 @@ struct Link {
     rate: RateControl,
     /// Last frame received in each QoS stream and without QoS, to drop repetitions.
     seen: [Option<u16>; 17],
+    /// Aggregates from the access point.
+    receiving: Option<Session>,
+    /// Aggregates to the access point.
+    sending: Sending,
+    /// Number of the next QoS data frame.
+    sequence: u16,
+}
+
+/// The QoS stream for everything we send: best effort.
+const STREAM: u8 = 0;
+
+/// What it takes to hand received data to the host.
+struct Delivery<'a> {
+    host: &'a mut HostLink,
+    pool: &'a mut Pool,
+    now: Millis,
+}
+
+/// Hands a data frame to the host, if it may pass.
+fn deliver(port: &mut Port, frame: &mut [u8], seal: Seal, host: &mut HostLink) {
+    let Some((header, body)) = dot11::split(frame) else {
+        return;
+    };
+    if let Some((ethernet, payload)) = port.open(&header, body, seal) {
+        // Dropped if the host is too slow, like any network card does.
+        let _ = host.send_data(&ethernet, payload);
+    }
 }
 
 impl Link {
@@ -130,33 +173,144 @@ impl Link {
             port: Port::new(secured),
             rate: RateControl::new(ap.rates),
             seen: [None; 17],
+            receiving: None,
+            sending: Sending::Single,
+            sequence: 0,
         }
     }
 
-    /// Turns a received data frame into an Ethernet frame. `None` if it is not for the host.
-    fn receive<'a>(
+    /// Handles a received data frame. Returns whether it came from the access point.
+    fn receive(
         &mut self,
         header: &Header,
-        body: &'a mut [u8],
+        frame: &mut [u8],
         seal: Seal,
         station: MacAddr,
-    ) -> Option<(EthernetHeader, &'a [u8])> {
-        let is_for_us = header.receiver == station || dot11::is_group(header.receiver);
+        to: Delivery,
+    ) -> bool {
+        let is_group = dot11::is_group(header.receiver);
+        if header.transmitter != self.ap.bssid || (header.receiver != station && !is_group) {
+            return false;
+        }
         // The access point sends our own broadcasts back.
-        if !is_for_us || header.transmitter != self.ap.bssid || header.third == station {
-            return None;
+        if header.third == station {
+            return true;
         }
         let stream = match header.kind == Kind::QosData as u8 {
-            true => usize::from(body.first()? & 0xF),
-            false => 16,
+            true => frame.get(size_of::<Header>()).map(|control| control & 0xF),
+            false => None,
         };
-        let sequence = Some(header.sequence.get());
-        if header.flags & flags::RETRY != 0 && self.seen[stream] == sequence {
+        let sequence = header.sequence.get();
+        let port = &mut self.port;
+        if let Some(session) = &mut self.receiving
+            && !is_group
+            && stream == Some(session.stream)
+        {
+            session.receive(
+                sequence >> 4,
+                frame,
+                seal,
+                to.pool,
+                to.now,
+                |frame, seal| {
+                    deliver(port, frame, seal, to.host);
+                },
+            );
+            return true;
+        }
+        let seen = &mut self.seen[stream.map_or(16, usize::from)];
+        if header.flags & flags::RETRY == 0 || *seen != Some(sequence) {
+            *seen = Some(sequence);
+            deliver(port, frame, seal, to.host);
+        }
+        true
+    }
+
+    /// Handles the access point's wish to forget about frames it gave up.
+    fn skip(&mut self, request: &BlockAckRequest, to: Delivery) {
+        let port = &mut self.port;
+        if let Some(session) = &mut self.receiving
+            && session.stream == request.stream
+        {
+            session.give_up_before(request.start, to.pool, to.now, |frame, seal| {
+                deliver(port, frame, seal, to.host);
+            });
+        }
+    }
+
+    /// Handles a frame about aggregates. Returns the answer to send.
+    fn negotiate(&mut self, frame: BlockAck) -> Option<BlockAck> {
+        match frame {
+            BlockAck::Request {
+                token,
+                stream,
+                window,
+                start,
+            } => {
+                const REFUSED: u16 = 37;
+                /// What stock agrees to.
+                const RECEIVE_WINDOW: u16 = 32;
+                let is_ours = self.ap.rates.ht && stream == STREAM;
+                if is_ours {
+                    self.receiving = Some(Session::new(stream, start));
+                }
+                Some(BlockAck::Response {
+                    token,
+                    status: if is_ours { 0 } else { REFUSED },
+                    stream,
+                    window: match window {
+                        0 => RECEIVE_WINDOW,
+                        window => window.min(RECEIVE_WINDOW),
+                    },
+                })
+            }
+            BlockAck::Response {
+                status,
+                stream: STREAM,
+                window,
+                ..
+            } => {
+                self.sending = match status == 0 && window >= WINDOW {
+                    true => Sending::Agreed,
+                    false => Sending::Refused,
+                };
+                log!("station: aggregates {:?}, window {window}", self.sending);
+                None
+            }
+            BlockAck::End {
+                stream: STREAM,
+                from_sender,
+            } => {
+                match from_sender {
+                    true => self.receiving = None,
+                    false => self.sending = Sending::Refused,
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks to send aggregates, if it is time to.
+    fn ask_to_aggregate(&mut self, now: Millis) -> Option<BlockAck> {
+        const PATIENCE_MS: Millis = 1000;
+        const TRIES: u8 = 3;
+        let tries = match self.sending {
+            Sending::Single if self.ap.rates.ht && self.port.is_open() => 0,
+            Sending::Asked(tries, since) if now.wrapping_sub(since) >= PATIENCE_MS => tries,
+            _ => return None,
+        };
+        if tries == TRIES {
+            self.sending = Sending::Refused;
             return None;
         }
-        let frame = self.port.open(header, body, seal)?;
-        self.seen[stream] = sequence;
-        Some(frame)
+        self.sending = Sending::Asked(tries + 1, now);
+        Some(BlockAck::Request {
+            token: tries + 1,
+            stream: STREAM,
+            window: WINDOW,
+            start: self.sequence,
+        })
     }
 
     /// Sends an Ethernet frame to the access point.
@@ -173,11 +327,7 @@ impl Link {
         } = Outgoing::from_ethernet(ethernet, station, self.ap.bssid)?;
         let [.., high, low] = encapsulation;
         let kind = [high, low];
-        // The start of a link is worth the slowest rate.
-        let rates = match kind == dot11::EAPOL {
-            true => [self.ap.rates.basic; 3],
-            false => self.rate.series(),
-        };
+        let is_urgent = kind == dot11::EAPOL;
         let envelope = self.port.envelope(kind)?;
         let sealed = matches!(envelope, Envelope::Sealed(_));
         let ccmp = match &envelope {
@@ -187,14 +337,31 @@ impl Link {
         if sealed {
             header.flags |= flags::PROTECTED;
         }
+        let qos = (self.ap.qos && !is_urgent).then(|| {
+            let sequence = self.sequence;
+            self.sequence = (sequence + 1) % SEQUENCES;
+            Qos {
+                stream: STREAM,
+                sequence,
+                aggregate: self.sending == Sending::Agreed,
+            }
+        });
         let frame = TxFrame {
             header,
             body: &[ccmp, &encapsulation, payload],
-            rates,
+            // The start of a link is worth the slowest rate.
+            rates: match is_urgent {
+                true => [self.ap.rates.basic; 3],
+                false => self.rate.series(),
+            },
             channel: self.ap.channel,
             sealed,
+            qos,
         };
-        Some(radio.queue().send(&frame, true))
+        Some(match is_urgent {
+            true => radio.send_urgent(&frame),
+            false => radio.send_data(&frame),
+        })
     }
 }
 
@@ -203,6 +370,8 @@ pub struct Mac {
     radio: Option<Radio>,
     station: Station,
     link: Option<Link>,
+    /// For frames that arrive out of order.
+    pool: Pool,
     scan: Option<Scan>,
     notices: Deque<Notice, 8>,
     /// When a frame was last done, or there was none to send.
@@ -211,12 +380,13 @@ pub struct Mac {
 }
 
 impl Mac {
-    pub fn new(radio: Option<Radio>, station: MacAddr) -> Self {
+    pub fn new(radio: Option<Radio>, station: MacAddr, pool: Pool) -> Self {
         Self {
             radio,
             station: Station::new(station),
             scan: None,
             link: None,
+            pool,
             notices: Deque::new(),
             progress: 0,
             now: 0,
@@ -302,7 +472,7 @@ impl Mac {
         const STEP_US: u32 = 100;
         for _ in 0..LIMIT_US / STEP_US {
             self.take_tx_statuses();
-            let busy = |radio: &mut Radio| !radio.queue().is_idle();
+            let busy = |radio: &mut Radio| !radio.is_idle();
             if !self.radio.as_mut().is_some_and(busy) {
                 return;
             }
@@ -313,15 +483,11 @@ impl Mac {
     /// Leaves the access point's channel. New frames wait in the queue until we are back.
     fn go_away(&mut self, channel: Channel) {
         // From the second channel on, the queue only has frames that wait.
-        if !self
-            .radio
-            .as_mut()
-            .is_some_and(|radio| radio.queue().is_held())
-        {
+        if !self.radio.as_mut().is_some_and(|radio| radio.is_held()) {
             self.finish_sending();
         }
         if let Some(radio) = &mut self.radio {
-            radio.queue().hold();
+            radio.hold();
         }
         self.tune(channel);
     }
@@ -329,7 +495,7 @@ impl Mac {
     fn go_home(&mut self) {
         self.tune(self.station.channel());
         if let Some(radio) = &mut self.radio {
-            radio.queue().release();
+            radio.release();
         }
         self.station.heard(self.now);
         self.progress = self.now;
@@ -353,12 +519,13 @@ impl Mac {
                     let Some(radio) = &mut self.radio else {
                         continue;
                     };
-                    let sent = radio.send(&TxFrame {
+                    let sent = radio.send_urgent(&TxFrame {
                         header: frame.header,
                         body: &[&frame.body],
                         rates: [frame.rate; 3],
                         channel: frame.channel,
                         sealed: false,
+                        qos: None,
                     });
                     log!("station: send {:#04x}: {sent:?}", frame.header.kind);
                 }
@@ -462,7 +629,7 @@ impl Mac {
     /// How many frames [`Self::transmit`] can take. Without a link it drops them.
     pub fn room(&mut self) -> usize {
         match (&self.link, &mut self.radio) {
-            (Some(_), Some(radio)) => radio.queue().room(),
+            (Some(_), Some(radio)) => radio.room(),
             _ => usize::MAX,
         }
     }
@@ -472,7 +639,7 @@ impl Mac {
         let (Some(radio), Some(link)) = (&mut self.radio, &mut self.link) else {
             return Ok(());
         };
-        if radio.queue().room() == 0 {
+        if radio.room() == 0 {
             return Err(NoRoom);
         }
         if let Some(Err(error)) = link.send(ethernet, self.station.address(), radio) {
@@ -490,6 +657,7 @@ impl Mac {
         if !self.is_away() {
             let actions = self.station.poll(now);
             self.perform(actions);
+            self.poll_link(host);
         }
         self.poll_scan();
         self.check_sending();
@@ -500,12 +668,41 @@ impl Mac {
         }
     }
 
-    /// Handles received frames, but only a few with data: decrypting them takes long, and the
-    /// host must get its turn.
+    /// Sends a frame about aggregates to the access point.
+    fn send_block_ack(&mut self, frame: BlockAck) {
+        let (Some(link), Some(radio)) = (&self.link, &mut self.radio) else {
+            return;
+        };
+        let station = self.station.address();
+        let sent = radio.send_urgent(&TxFrame {
+            header: Header::management(Kind::Action, station, link.ap.bssid),
+            body: &[&frame.body()],
+            rates: [link.ap.rates.basic; 3],
+            channel: link.ap.channel,
+            sealed: false,
+            qos: None,
+        });
+        log!("station: send {frame:?}: {sent:?}");
+    }
+
+    /// Asks to send aggregates, and gives up on frames that do not come.
+    fn poll_link(&mut self, host: &mut HostLink) {
+        let Some(link) = &mut self.link else { return };
+        if let Some(session) = &mut link.receiving {
+            session.poll(&mut self.pool, self.now, |frame, seal| {
+                deliver(&mut link.port, frame, seal, host);
+            });
+        }
+        if let Some(request) = link.ask_to_aggregate(self.now) {
+            self.send_block_ack(request);
+        }
+    }
+
+    /// Handles received frames, but only a few with data: the host must get its turn.
     fn receive(&mut self, host: &mut HostLink, control: &Control) {
-        const DATA_FRAMES: u32 = 2;
+        const DATA_FRAMES: u32 = 4;
         let mut data_frames = 0;
-        for _ in 0..RING_LEN {
+        for _ in 0..FRAMES_PER_POLL {
             // The host must learn about a link before it gets frames from there.
             self.send_notices(host, control);
             if !self.notices.is_empty() {
@@ -515,32 +712,52 @@ impl Mac {
             let channel = radio.channel();
             let (station, link, scan) = (&mut self.station, &mut self.link, &mut self.scan);
             let now = self.now;
+            let pool = &mut self.pool;
             let mut actions = Actions::new();
+            let mut answer = None;
             let had_frame = radio.receive(|Received { frame, rssi, seal }| {
+                let address = station.address();
+                if let Some(request) = BlockAckRequest::parse(frame) {
+                    if let Some(link) = link.as_mut()
+                        && request.transmitter == link.ap.bssid
+                        && request.receiver == address
+                    {
+                        link.skip(&request, Delivery { host, pool, now });
+                    }
+                    return;
+                }
                 let Some((header, body)) = dot11::split(frame) else {
                     return;
                 };
                 if matches!(Kind::try_from(header.kind), Ok(Kind::Data | Kind::QosData)) {
-                    let frame = link
-                        .as_mut()
-                        .and_then(|link| link.receive(&header, body, seal, station.address()));
-                    if let Some((ethernet, payload)) = frame {
+                    if let Some(link) = link.as_mut()
+                        && link.receive(&header, frame, seal, address, Delivery { host, pool, now })
+                    {
                         data_frames += 1;
                         station.heard(now);
-                        // Dropped if the host is too slow, like any network card does.
-                        let _ = host.send_data(&ethernet, payload);
                     }
                     return;
                 }
                 let Some(management) = Management::parse(&header, body) else {
                     return;
                 };
+                if let Management::BlockAck(frame) = management {
+                    answer = link
+                        .as_mut()
+                        .filter(|link| header.transmitter == link.ap.bssid)
+                        .filter(|_| header.receiver == address)
+                        .and_then(|link| link.negotiate(frame));
+                    return;
+                }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {
                     scan.report(&beacon, channel, rssi, host, station.address());
                 }
                 actions = station.receive(&header, management, rssi, now);
             });
             self.perform(actions);
+            if let Some(answer) = answer {
+                self.send_block_ack(answer);
+            }
             if !had_frame || data_frames == DATA_FRAMES {
                 return;
             }
@@ -548,7 +765,7 @@ impl Mac {
     }
 
     fn take_tx_statuses(&mut self) {
-        for _ in 0..RING_LEN {
+        for _ in 0..FRAMES_PER_POLL {
             let Some(radio) = &mut self.radio else { return };
             match radio.take_tx_status() {
                 Ok(Some((status, series))) => {
@@ -572,11 +789,7 @@ impl Mac {
     /// Gives the radio up if it does not send what is queued.
     fn check_sending(&mut self) {
         const PATIENCE_MS: Millis = 1000;
-        let waiting = !self.is_away()
-            && self
-                .radio
-                .as_mut()
-                .is_some_and(|radio| !radio.queue().is_idle());
+        let waiting = !self.is_away() && self.radio.as_mut().is_some_and(|radio| !radio.is_idle());
         if !waiting {
             self.progress = self.now;
         } else if self.now.wrapping_sub(self.progress) > PATIENCE_MS {

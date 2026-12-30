@@ -19,6 +19,7 @@ pub mod phy_setup;
 pub mod phy_tables;
 pub mod pmu;
 pub mod radio;
+pub mod reorder;
 pub mod report;
 pub mod sdio;
 pub mod tx_check;

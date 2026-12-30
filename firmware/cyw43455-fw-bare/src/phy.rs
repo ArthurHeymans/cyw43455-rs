@@ -2,7 +2,8 @@
 //! identity probe, 2.4 GHz init/RC-cal/PLL tune, and D11 RX FIFO 0 beacon capture.
 
 use crate::d11::{D11Core, Phy, PhyReg, RadioId, RadioReg, Suspended, TxFilterCodes, delay_us};
-use crate::d11_queue::{RX_STATUS_LEN, Received, RxQueue};
+use crate::d11_queue::RxQueue;
+use crate::dma64::STATUS_LEN;
 use crate::phy_setup::{self, Op};
 use crate::phy_tables;
 use crate::report;
@@ -990,18 +991,19 @@ pub fn capture_rx_and_report(
             delay_us(1000);
             rx.drain(|raw| {
                 rx_frames = rx_frames.wrapping_add(1);
-                rep.last_hw_len = U32::new((raw.len() - RX_STATUS_LEN) as u32);
+                rep.last_hw_len = U32::new(raw.data.len() as u32);
 
-                if rep.sample_len.get() == 0 {
-                    let copy_n = raw.len().min(RX_SAMPLE_LEN);
-                    rep.sample[..copy_n].copy_from_slice(&raw[..copy_n]);
-                    rep.sample_len = U32::new(copy_n as u32);
-                }
-
-                let sample = raw.len().min(RX_SAMPLE_LEN);
+                let sample = (STATUS_LEN + raw.data.len()).min(RX_SAMPLE_LEN);
                 let mut copy = [0; RX_SAMPLE_LEN];
-                copy[..sample].copy_from_slice(&raw[..sample]);
-                let Some(received) = Received::from_buffer(raw) else {
+                let bytes = raw.status.iter().chain(&*raw.data);
+                copy.iter_mut()
+                    .zip(bytes)
+                    .for_each(|(to, &from)| *to = from);
+                if rep.sample_len.get() == 0 {
+                    rep.sample = copy;
+                    rep.sample_len = U32::new(sample as u32);
+                }
+                let Some(received) = raw.intact() else {
                     return;
                 };
                 fcs_ok_frames = fcs_ok_frames.wrapping_add(1);

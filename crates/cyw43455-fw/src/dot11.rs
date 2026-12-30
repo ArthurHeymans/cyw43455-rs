@@ -1,6 +1,7 @@
 //! 802.11 frames.
 
 use crate::scan::Channel;
+use heapless::Vec;
 use zerocopy::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -23,6 +24,7 @@ pub enum Kind {
     Disassociation = 0xA0,
     Authentication = 0xB0,
     Deauthentication = 0xC0,
+    Action = 0xD0,
     Data = 0x08,
     QosData = 0x88,
 }
@@ -40,6 +42,7 @@ impl TryFrom<u8> for Kind {
             0xA0 => Self::Disassociation,
             0xB0 => Self::Authentication,
             0xC0 => Self::Deauthentication,
+            0xD0 => Self::Action,
             0x08 => Self::Data,
             0x88 => Self::QosData,
             _ => return Err(()),
@@ -112,6 +115,107 @@ pub enum Management<'a> {
     },
     /// Deauthentication or disassociation, as the kind says.
     Dismissal(Kind, Reason),
+    BlockAck(BlockAck),
+}
+
+/// Frames that set up block acknowledgement, without which frames cannot be aggregated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockAck {
+    /// The sender of data asks. `start` is the first sequence number.
+    Request {
+        token: u8,
+        stream: u8,
+        window: u16,
+        start: u16,
+    },
+    Response {
+        token: u8,
+        status: u16,
+        stream: u8,
+        window: u16,
+    },
+    /// Either side ends it. `from_sender` tells whether the sender of data does.
+    End { stream: u8, from_sender: bool },
+}
+
+impl BlockAck {
+    const CATEGORY: u8 = 3;
+    /// Acknowledge each aggregate right away.
+    const IMMEDIATE: u16 = 1 << 1;
+
+    fn parameters(stream: u8, window: u16) -> [u8; 2] {
+        (Self::IMMEDIATE | u16::from(stream & 0xF) << 2 | window << 6).to_le_bytes()
+    }
+
+    fn parse(body: &[u8]) -> Option<Self> {
+        let word = |at: usize| Some(u16::from_le_bytes(*body.get(at..)?.first_chunk()?));
+        let stream = |parameters: u16| (parameters >> 2 & 0xF) as u8;
+        let (&[category, action, token], _) = body.split_first_chunk()?;
+        match (category, action) {
+            (Self::CATEGORY, 0) => Some(Self::Request {
+                token,
+                stream: stream(word(3)?),
+                window: word(3)? >> 6,
+                start: word(7)? >> 4,
+            }),
+            (Self::CATEGORY, 1) => Some(Self::Response {
+                token,
+                status: word(3)?,
+                stream: stream(word(5)?),
+                window: word(5)? >> 6,
+            }),
+            (Self::CATEGORY, 2) => Some(Self::End {
+                stream: (word(2)? >> 12) as u8,
+                from_sender: word(2)? & 1 << 11 != 0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The body of the action frame.
+    pub fn body(self) -> Vec<u8, 9> {
+        const NO_TIMEOUT: [u8; 2] = [0; 2];
+        let mut out = Vec::new();
+        // The longest one has nine bytes.
+        let mut add = |bytes: &[u8]| {
+            let _ = out.extend_from_slice(bytes);
+        };
+        match self {
+            Self::Request {
+                token,
+                stream,
+                window,
+                start,
+            } => {
+                add(&[Self::CATEGORY, 0, token]);
+                add(&Self::parameters(stream, window));
+                add(&NO_TIMEOUT);
+                add(&(start << 4).to_le_bytes());
+            }
+            Self::Response {
+                token,
+                status,
+                stream,
+                window,
+            } => {
+                add(&[Self::CATEGORY, 1, token]);
+                add(&status.to_le_bytes());
+                add(&Self::parameters(stream, window));
+                add(&NO_TIMEOUT);
+            }
+            Self::End {
+                stream,
+                from_sender,
+            } => {
+                const UNSPECIFIED: [u8; 2] = [1, 0];
+                let parameters = u16::from(stream) << 12 | u16::from(from_sender) << 11;
+                add(&[Self::CATEGORY, 2]);
+                add(&parameters.to_le_bytes());
+                add(&UNSPECIFIED);
+            }
+        }
+        out
+    }
 }
 
 /// Ethernet type of the frames that set up keys.
@@ -142,6 +246,7 @@ impl<'a> Management<'a> {
             kind @ (Kind::Deauthentication | Kind::Disassociation) => {
                 Self::Dismissal(kind, Reason(word(0)?))
             }
+            Kind::Action => Self::BlockAck(BlockAck::parse(body)?),
             _ => return None,
         })
     }
@@ -161,7 +266,9 @@ pub mod element {
     pub const SSID: u8 = 0;
     pub const RATES: u8 = 1;
     pub const DS_PARAMETER: u8 = 3;
+    pub const HT_CAPABILITIES: u8 = 45;
     pub const EXTENDED_RATES: u8 = 50;
+    pub const VENDOR: u8 = 221;
     /// RSN: WPA2 and newer.
     pub const SECURITY: u8 = 48;
 }
@@ -189,6 +296,14 @@ impl<'a> Beacon<'a> {
         find_element(self.elements, element::DS_PARAMETER)
             .and_then(|data| data.first())
             .is_none_or(|&number| number == channel.number())
+    }
+
+    /// Whether the access point knows QoS.
+    pub fn has_qos(&self) -> bool {
+        /// Microsoft's element, version 1.
+        const PARAMETERS: [u8; 6] = [0x00, 0x50, 0xF2, 2, 1, 1];
+        Elements(self.elements)
+            .any(|(id, data)| id == element::VENDOR && data.starts_with(&PARAMETERS))
     }
 
     pub fn ssid(&self) -> &'a [u8] {
@@ -281,6 +396,29 @@ impl<'a> Outgoing<'a> {
     }
 }
 
+/// A sender's request to forget about its frames before a sequence number, which it gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockAckRequest {
+    pub receiver: MacAddr,
+    pub transmitter: MacAddr,
+    pub stream: u8,
+    pub start: u16,
+}
+
+impl BlockAckRequest {
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        const KIND: u8 = 0x84;
+        let (&[kind, _, _, _, addresses @ .., c0, c1, s0, s1], _) =
+            frame.split_first_chunk::<20>()?;
+        (kind == KIND).then_some(Self {
+            receiver: *addresses.first_chunk()?,
+            transmitter: *addresses.last_chunk()?,
+            stream: (u16::from_le_bytes([c0, c1]) >> 12) as u8,
+            start: u16::from_le_bytes([s0, s1]) >> 4,
+        })
+    }
+}
+
 /// The body of a data frame from an access point: its QoS stream, if it has one, and what
 /// follows. `None` if it is something else, a fragment, or in a format we never agree to.
 pub fn data_body<'a>(header: &Header, body: &'a mut [u8]) -> Option<(Option<u8>, &'a mut [u8])> {
@@ -323,6 +461,30 @@ mod tests {
     extern crate std;
     use super::*;
     use std::prelude::rust_2024::*;
+
+    #[test]
+    fn block_ack_frames_survive() {
+        for frame in [
+            BlockAck::Request {
+                token: 7,
+                stream: 5,
+                window: 64,
+                start: 0xABC,
+            },
+            BlockAck::Response {
+                token: 7,
+                status: 37,
+                stream: 5,
+                window: 64,
+            },
+            BlockAck::End {
+                stream: 5,
+                from_sender: true,
+            },
+        ] {
+            assert_eq!(BlockAck::parse(&frame.body()), Some(frame));
+        }
+    }
 
     const AP: MacAddr = [2, 0, 0, 0, 0, 1];
     const STATION: MacAddr = [2, 0, 0, 0, 0, 2];

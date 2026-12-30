@@ -8,7 +8,7 @@
 //! - `PSM` start & suspend wait: `0x0004_A7AC` (`maccontrol = 0x0402_0402`, poll `MACSSPNDD`)
 //! - `objmem`/`SHM`/`AMT`: `0x0004_82F8`, `0x0004_831C`, `0x0004_845C`, `0x0004_847C`, `0x0004_9B8C`
 
-use crate::dma64;
+use crate::dma64::{self, Burst};
 use crate::mmio::{CHIPCOMMON, RegisterWindow, dmb};
 use crate::report;
 use core::marker::PhantomData;
@@ -41,28 +41,44 @@ pub struct D11Rx;
 
 impl dma64::Direction for D11Rx {
     const BASE: usize = D11_BASE + d11::RCV0_OFFSET;
+    // Like stock.
+    const BURST: Burst = Burst::Bytes32;
     fn window() -> &'static RegisterWindow {
         &D11
     }
 }
 
-impl dma64::RxDirection for D11Rx {}
-
-/// D11 TX DMA64 channel of the voice queue, which stock also uses for management frames.
-pub struct D11Tx;
-
-impl D11Tx {
-    pub const FIFO: TxFifo = TxFifo::Voice;
+impl dma64::RxDirection for D11Rx {
+    const MARKED_STARTS: bool = true;
 }
 
-impl dma64::Direction for D11Tx {
-    const BASE: usize = D11_BASE + d11::XMT0_OFFSET + Self::FIFO as usize * d11::XMT_STRIDE;
-    fn window() -> &'static RegisterWindow {
-        &D11
-    }
+/// A D11 TX DMA64 channel. Each one feeds its own queue of the MAC.
+pub trait D11Tx: dma64::TxDirection {
+    const FIFO: TxFifo;
 }
 
-impl dma64::TxDirection for D11Tx {}
+/// For management frames, like stock, and to set up a link.
+pub struct Voice;
+/// For data.
+pub struct BestEffort;
+
+macro_rules! tx_channel {
+    ($name:ident) => {
+        impl dma64::Direction for $name {
+            const BASE: usize = D11_BASE + d11::XMT0_OFFSET + Self::FIFO as usize * d11::XMT_STRIDE;
+            const BURST: Burst = Burst::Bytes32;
+            fn window() -> &'static RegisterWindow {
+                &D11
+            }
+        }
+        impl dma64::TxDirection for $name {}
+        impl D11Tx for $name {
+            const FIFO: TxFifo = TxFifo::$name;
+        }
+    };
+}
+tx_channel!(Voice);
+tx_channel!(BestEffort);
 
 /// ARM Cortex-R4 clock inferred from 1 MHz D11 TSF measurement (~160 MHz).
 pub const CYCLES_PER_US: u32 = 160;
@@ -869,6 +885,29 @@ impl D11Core<Loaded> {
     }
 }
 
+/// Settings of the microcode where stock differs from the defaults, from a snapshot with a link
+/// on channel 1. What is known about them:
+/// - `0x44`, `0x46`: after how many attempts to go on to the next rate of a frame, for short
+///   and long frames.
+/// - `0x5E` to `0x62`: host flags, which turn features on. Without them the receiver stops
+///   during aggregates.
+const MICROCODE_SETTINGS: [(ShmOffset, u16); 14] = [
+    (ShmOffset(0x20), 0x0780),
+    (ShmOffset(0x22), 0x0040),
+    (ShmOffset(0x24), 0xFFFF),
+    (ShmOffset(0x3C), 0x000A),
+    (ShmOffset(0x44), 3),
+    (ShmOffset(0x46), 2),
+    (ShmOffset(0x4C), 0x0524),
+    (ShmOffset(0x5E), 0x0110),
+    (ShmOffset(0x60), 0x0020),
+    (ShmOffset(0x62), 0x1288),
+    (ShmOffset(0x78), 0x4060),
+    (ShmOffset(0x7C), 0x0320),
+    (ShmOffset(0x94), 0x0118),
+    (ShmOffset(0xD4), 0x8090),
+];
+
 impl D11Core<Suspended> {
     pub fn phy(&mut self) -> Phy<'_> {
         Phy { _core: self }
@@ -962,12 +1001,8 @@ impl D11Core<Suspended> {
         if let Ok(o) = ShmOffset::try_from(0x64) {
             ObjMem::write_shm16(o, 0x0480);
         }
-        // After how many attempts to go on to the next rate of a frame, for short and long
-        // frames (`0x001C_15F4`).
-        const ATTEMPTS_PER_RATE: [(ShmOffset, u16); 2] =
-            [(ShmOffset(0x44), 3), (ShmOffset(0x46), 2)];
-        for (offset, attempts) in ATTEMPTS_PER_RATE {
-            ObjMem::write_shm16(offset, attempts);
+        for (offset, value) in MICROCODE_SETTINGS {
+            ObjMem::write_shm16(offset, value);
         }
     }
 

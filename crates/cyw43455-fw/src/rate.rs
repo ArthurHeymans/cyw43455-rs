@@ -17,10 +17,29 @@ pub enum Rate {
     Ofdm36,
     Ofdm48,
     Ofdm54,
+    /// 802.11n in a 20 MHz channel with one stream and short guard intervals: 7.2 to
+    /// 72.2 Mbps.
+    Ht(Mcs),
+}
+
+/// Modulation and coding scheme of 802.11n, 0 to 7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mcs(u8);
+
+impl Mcs {
+    const COUNT: usize = 8;
+
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        (0..Self::COUNT as u8).map(Self)
+    }
+
+    pub const fn number(self) -> u8 {
+        self.0
+    }
 }
 
 impl Rate {
-    const ALL: [Self; 9] = [
+    const LEGACY: [Self; 9] = [
         Self::Dsss1,
         Self::Ofdm6,
         Self::Ofdm9,
@@ -44,13 +63,15 @@ impl Rate {
             Self::Ofdm36 => 72,
             Self::Ofdm48 => 96,
             Self::Ofdm54 => 108,
+            // Rounded like stock does.
+            Self::Ht(Mcs(mcs)) => [14, 28, 43, 57, 86, 115, 130, 144][mcs as usize],
         }
     }
 
     /// RATE field of the OFDM SIGNAL symbol.
     pub(crate) const fn ofdm_signal(self) -> Option<u8> {
         Some(match self {
-            Self::Dsss1 => return None,
+            Self::Dsss1 | Self::Ht(_) => return None,
             Self::Ofdm6 => 0xB,
             Self::Ofdm9 => 0xF,
             Self::Ofdm12 => 0xA,
@@ -67,7 +88,7 @@ impl Rate {
         match self {
             Self::Dsss1 => 314,
             Self::Ofdm6 | Self::Ofdm9 => 60,
-            Self::Ofdm12 | Self::Ofdm18 => 48,
+            Self::Ofdm12 | Self::Ofdm18 | Self::Ht(_) => 48,
             _ => 44,
         }
     }
@@ -77,6 +98,8 @@ impl Rate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rates {
     common: u16,
+    /// 802.11n, if the access point has it with short guard intervals.
+    pub ht: bool,
     /// Every station of the network can receive this one.
     pub basic: Rate,
 }
@@ -95,22 +118,44 @@ impl Rates {
         let has = |rate: Rate, mask: u8| {
             listed().any(|value| u16::from(value & mask) == rate.units_of_500_kbps())
         };
-        let known = || Rate::ALL.into_iter().filter(|&rate| has(rate, !BASIC));
+        let known = || Rate::LEGACY.into_iter().filter(|&rate| has(rate, !BASIC));
         let is_basic = |rate: Rate| {
             listed().any(|value| {
                 value & BASIC != 0 && u16::from(value & !BASIC) == rate.units_of_500_kbps()
             })
         };
+        /// Short guard interval at 20 MHz, in the capability field.
+        const SHORT_GUARD: u8 = 1 << 5;
+        let ht = find_element(elements, element::HT_CAPABILITIES)
+            .is_some_and(|data| data.first().is_some_and(|flags| flags & SHORT_GUARD != 0));
         Some(Self {
-            common: known().fold(0, |set, rate| set | 1 << rate as u16),
+            ht,
+            common: known().fold(0, |set, rate| set | 1 << Self::bit(rate)),
             basic: known().find(|&rate| is_basic(rate)).or(known().next())?,
         })
     }
 
-    fn iter(self) -> impl Iterator<Item = Rate> {
-        Rate::ALL
+    /// Leaves out 802.11n.
+    pub fn without_ht(self) -> Self {
+        Self { ht: false, ..self }
+    }
+
+    /// What to send data at, slowest first: 802.11n rates if there are any, else the others.
+    fn for_data(self) -> Vec<Rate, MAX_RATES> {
+        if self.ht {
+            return Mcs::all().map(Rate::Ht).collect();
+        }
+        Rate::LEGACY
             .into_iter()
-            .filter(move |&rate| self.common & 1 << rate as u16 != 0)
+            .filter(|&rate| self.common & 1 << Self::bit(rate) != 0)
+            .collect()
+    }
+
+    fn bit(rate: Rate) -> usize {
+        Rate::LEGACY
+            .iter()
+            .position(|&other| other == rate)
+            .unwrap_or(0)
     }
 }
 
@@ -123,6 +168,10 @@ pub struct Attempts {
     pub made: u8,
     pub succeeded: u8,
 }
+
+/// Most rates to choose from on one link.
+const MAX_RATES: usize = Rate::LEGACY.len();
+const _: () = assert!(Mcs::COUNT <= MAX_RATES);
 
 /// Share of attempts that succeed, in 1/4096.
 type Share = u32;
@@ -172,7 +221,7 @@ impl Record {
 #[derive(Clone, Debug)]
 pub struct RateControl {
     /// Slowest first.
-    records: Vec<Record, { Rate::ALL.len() }>,
+    records: Vec<Record, { MAX_RATES }>,
     best: usize,
     /// Slower than `best` and reliable.
     fallback: usize,
@@ -187,7 +236,8 @@ impl RateControl {
 
     pub fn new(rates: Rates) -> Self {
         let records: Vec<Record, _> = rates
-            .iter()
+            .for_data()
+            .into_iter()
             .map(|rate| Record {
                 rate,
                 success: None,
@@ -195,10 +245,11 @@ impl RateControl {
                 succeeded: 0,
             })
             .collect();
-        // A cautious start: the first frames set up the link.
+        /// 14 Mbps.
+        const CAUTIOUS: u16 = 28;
         let best = records
             .iter()
-            .rposition(|record| record.rate <= Rate::Ofdm12)
+            .rposition(|record| record.rate.units_of_500_kbps() <= CAUTIOUS)
             .unwrap_or(0);
         Self {
             records,

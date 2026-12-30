@@ -1,31 +1,29 @@
-//! D11 frame queues: RX FIFO 0 and the voice TX FIFO, each a DMA64 ring in TCM SRAM.
-//!
-//! Both live in the microcode staging area, which is free once `d11::bring_up_and_report`
-//! has loaded the microcode.
+//! D11 frame queues: RX FIFO 0 and TX FIFOs, each a DMA64 ring in TCM SRAM.
 
 use crate::d11::{D11Rx, D11Tx};
-use crate::dma64::{BUF_SIZE, Channel, Disabled, DmaError, Enabled, RING_LEN, Ring};
+use crate::dma64::{
+    BUF_SIZE, Channel, Disabled, DmaError, Enabled, FrameRing, FrameRingMemory, Ring, RingMemory,
+    STATUS_LEN,
+};
 use crate::mmio::dmb;
-use core::{ptr, slice};
+use core::slice;
 use cyw43455_fw::keys::Seal;
 use cyw43455_fw::rate::Series;
-use cyw43455_fw::tx::{FrameId, TxFrame};
+use cyw43455_fw::tx::{FrameId, TxFrame, TxStatus};
 use heapless::Deque;
 
-const RX_RING_ADDR: usize = 0x0024_4000;
-const TX_RING_ADDR: usize = 0x0024_5000;
-const RX_BUF_BASE: usize = 0x0024_6000;
-const TX_BUF_BASE: usize = 0x0024_E000;
+/// Receive buffers. More than an aggregate has frames.
+const RX_LEN: usize = 48;
 
-/// Bytes of receive status the hardware puts in front of each frame.
-pub const RX_STATUS_LEN: usize = 36;
-/// Receive offset stock sets in the DMA channel. Not the same as the length above.
-const RX_DMA_OFFSET: usize = 38;
+#[unsafe(link_section = ".buffers")]
+static RX_MEMORY: FrameRingMemory<RX_LEN> = FrameRingMemory::new();
 
-const _: () = {
-    assert!(RX_BUF_BASE + RING_LEN * BUF_SIZE <= TX_BUF_BASE);
-    assert!(TX_BUF_BASE + RING_LEN * BUF_SIZE <= 0x0025_C000); // 8 KiB left for the stack
-};
+/// A received frame as the hardware leaves it.
+pub struct RawFrame<'a> {
+    pub status: &'a [u8; STATUS_LEN],
+    /// Padding, PLCP header, 802.11 frame and check sequence.
+    pub data: &'a mut [u8],
+}
 
 /// An intact 802.11 frame, without its check sequence.
 pub struct Received<'a> {
@@ -35,10 +33,9 @@ pub struct Received<'a> {
     pub seal: Seal,
 }
 
-impl<'a> Received<'a> {
-    /// Decodes a buffer of [`RxQueue`]. `None` if the check sequence was wrong or the frame is
-    /// cut short.
-    pub fn from_buffer(buf: &'a mut [u8]) -> Option<Self> {
+impl<'a> RawFrame<'a> {
+    /// `None` if the check sequence was wrong or the frame is cut short.
+    pub fn intact(self) -> Option<Received<'a>> {
         const RSSI: usize = 9;
         const RX_STATUS_1: usize = 16;
         const FCS_ERROR: u8 = 1 << 0;
@@ -51,15 +48,13 @@ impl<'a> Received<'a> {
         const DECRYPT_ERROR: u8 = 1 << 4;
         const FCS_LEN: usize = 4;
 
-        let status = *buf.get(RX_STATUS_1)?;
+        let status = self.status[RX_STATUS_1];
         let padding = if status & PADDED != 0 { PADDING_LEN } else { 0 };
-        let start = RX_STATUS_LEN + padding + PLCP_LEN;
-        let rssi = i16::from(buf[RSSI] as i8);
-        let end = buf.len().checked_sub(FCS_LEN)?;
-        let frame = buf.get_mut(start..end)?;
-        (status & FCS_ERROR == 0).then_some(Self {
+        let end = self.data.len().checked_sub(FCS_LEN)?;
+        let frame = self.data.get_mut(padding + PLCP_LEN..end)?;
+        (status & FCS_ERROR == 0).then_some(Received {
             frame,
-            rssi,
+            rssi: i16::from(self.status[RSSI] as i8),
             seal: match status & (DECRYPTED | DECRYPT_ERROR) {
                 DECRYPTED => Seal::Opened,
                 _ => Seal::Broken,
@@ -69,37 +64,26 @@ impl<'a> Received<'a> {
 }
 
 pub struct RxQueue {
-    ring: Ring<RING_LEN>,
+    ring: FrameRing<RX_LEN>,
     channel: Channel<D11Rx, Enabled>,
     next: usize,
-    /// Bytes still to come of a frame that did not fit one buffer, which we drop.
-    oversized: usize,
-    /// The next buffer is marked filled, but its length still read 0 last time.
-    length_missing: bool,
 }
 
 impl RxQueue {
     /// Resets the FIFO and posts every buffer.
     ///
     /// # Safety
-    /// The D11 core must be clocked, nothing may use the microcode staging area any more, and
-    /// no other `RxQueue` may be alive.
+    /// The D11 core must be clocked, and no other `RxQueue` may be alive.
     pub unsafe fn start() -> Result<Self, DmaError> {
-        let mut ring = unsafe { Ring::new(RX_RING_ADDR, RX_BUF_BASE) };
         let disabled = unsafe { Channel::<D11Rx, Disabled>::reset_rx() }?;
-        ring.zero_descs();
-        for idx in 0..RING_LEN {
-            unsafe { ptr::write_bytes(ring.buf_addr(idx) as *mut u8, 0, BUF_SIZE) };
-            ring.post_rx_desc(idx);
-        }
-        let channel = unsafe { disabled.enable_rx(RX_RING_ADDR as u32, RX_DMA_OFFSET) }?;
-        unsafe { channel.write_ptr(ring.ptr_offset(RING_LEN - 1)) };
+        let ring = unsafe { FrameRing::new(&RX_MEMORY) };
+        let channel = unsafe { disabled.enable_rx(ring.address(), STATUS_LEN) }?;
+        // One frame stays unposted: CURR == PTR means an empty ring.
+        unsafe { channel.write_ptr(ring.ptr_offset(RX_LEN - 1)) };
         Ok(Self {
             ring,
             channel,
             next: 0,
-            oversized: 0,
-            length_missing: false,
         })
     }
 
@@ -107,61 +91,50 @@ impl RxQueue {
         &self.channel
     }
 
-    /// Calls `f` with each received buffer (status, PLCP, frame) and recycles it. Handles at
-    /// most one ring of buffers, so that a busy channel cannot hold up everything else.
-    pub fn drain(&mut self, mut f: impl FnMut(&mut [u8])) {
-        for _ in 0..RING_LEN {
+    /// Calls `f` with each received frame and recycles its buffer. Handles at most one ring of
+    /// buffers, so that a busy channel cannot hold up everything else.
+    pub fn drain(&mut self, mut f: impl FnMut(RawFrame)) {
+        for _ in 0..RX_LEN {
             if !self.take(&mut f) {
                 break;
             }
         }
     }
 
-    /// Recycles the next filled buffer, after passing it to `f` if it holds a whole frame.
-    /// Returns whether there was one.
-    pub fn take(&mut self, f: impl FnOnce(&mut [u8])) -> bool {
-        match self.ring.idx_from_curr(self.channel.curr_desc_offset()) {
-            Some(filled) if filled != self.next => {}
-            _ => return false,
+    /// Passes the next received frame to `f` and recycles its buffer. Returns whether there was
+    /// one.
+    pub fn take(&mut self, f: impl FnOnce(RawFrame)) -> bool {
+        let Some(len) = self.ring.received_len(self.next) else {
+            return false;
+        };
+        let (status, data) = unsafe { self.ring.frame(self.next) };
+        if let Some(data) = data.get_mut(..len) {
+            f(RawFrame { status, data });
         }
-        dmb();
-        let buf = self.ring.buf_addr(self.next);
-        if self.oversized > 0 {
-            self.oversized = self.oversized.saturating_sub(BUF_SIZE);
-        } else {
-            let frame_len = unsafe { ptr::read_volatile(buf as *const u32) } as u16;
-            // The descriptor can advance before the length is written. Look once more on
-            // the next call, then give the buffer up.
-            if frame_len == 0 && !self.length_missing {
-                self.length_missing = true;
-                return false;
-            }
-            self.length_missing = false;
-            // The length counts everything after the status, padding included.
-            let len = RX_STATUS_LEN + usize::from(frame_len);
-            self.oversized = len.saturating_sub(BUF_SIZE);
-            if frame_len > 0 && self.oversized == 0 {
-                f(unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) });
-            }
-        }
-        // Clear the header so a stale length is never read, then hand the buffer back.
-        // One descriptor stays unposted: CURR == PTR means an empty ring.
-        unsafe { ptr::write_bytes(buf as *mut u8, 0, 64) };
-        self.ring.post_rx_desc(self.next);
+        self.ring.post(self.next);
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
-        self.next = (self.next + 1) % RING_LEN;
+        self.next = (self.next + 1) % RX_LEN;
         true
     }
 }
 
-pub struct TxQueue {
-    ring: Ring<RING_LEN>,
-    channel: Channel<D11Tx, Enabled>,
+/// A frame that has no TX status yet.
+#[derive(Clone, Copy)]
+struct InFlight {
+    id: FrameId,
+    /// The rates of a frame that carries data.
+    series: Option<Series>,
+}
+
+/// One of the MAC's transmit queues, with `N` buffers.
+pub struct TxQueue<D: D11Tx, const N: usize> {
+    ring: Ring<N>,
+    channel: Channel<D, Enabled>,
     next: usize,
     /// Tells frames apart in their TX status.
     sequence: u16,
-    /// Frames without a TX status yet, oldest first, and the rates of those that carry data.
-    in_flight: Deque<(FrameId, Option<Series>), { Self::CAPACITY }>,
+    /// Oldest first.
+    in_flight: Deque<InFlight, N>,
     /// Whether new frames wait in the ring until [`Self::release`].
     held: bool,
 }
@@ -172,18 +145,17 @@ pub enum TxQueueError {
     TooLong,
 }
 
-impl TxQueue {
+impl<D: D11Tx, const N: usize> TxQueue<D, N> {
     /// Fewer than the ring has descriptors, so the ring never fills up.
-    pub const CAPACITY: usize = RING_LEN - 2;
+    pub const CAPACITY: usize = N - 2;
 
     /// # Safety
-    /// Call at most once after the D11 core comes out of reset. The core must be clocked, and
-    /// nothing may use the microcode staging area any more.
-    pub unsafe fn start() -> Result<Self, DmaError> {
-        let mut ring = unsafe { Ring::new(TX_RING_ADDR, TX_BUF_BASE) };
-        let disabled = unsafe { Channel::<D11Tx, Disabled>::idle_after_core_reset() };
-        ring.zero_descs();
-        let channel = unsafe { disabled.enable_tx(TX_RING_ADDR as u32) }?;
+    /// Call at most once per queue after the D11 core comes out of reset. The core must be
+    /// clocked, and nothing else may use `memory`.
+    pub unsafe fn start(memory: &'static RingMemory<N>) -> Result<Self, DmaError> {
+        let ring = unsafe { Ring::new(memory) };
+        let disabled = unsafe { Channel::<D, Disabled>::idle_after_core_reset() };
+        let channel = unsafe { disabled.enable_tx(ring.address()) }?;
         Ok(Self {
             ring,
             channel,
@@ -219,42 +191,42 @@ impl TxQueue {
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
     }
 
-    /// Queues a frame. Data frames, for which `is_data` is set, report their rates when they are
-    /// done.
+    /// Queues a frame. Data frames, for which `is_data` is set, report their rates when they
+    /// are done.
     pub fn send(&mut self, frame: &TxFrame, is_data: bool) -> Result<(), TxQueueError> {
         if self.room() == 0 {
             return Err(TxQueueError::Full);
         }
         // Order buffer writes after observing that the hardware is done with the buffer.
         dmb();
-        let id = FrameId::new(D11Tx::FIFO, self.sequence);
+        let id = FrameId::new(D::FIFO, self.sequence);
         let buf = self.ring.buf_addr(self.next) as *mut u8;
-        let buf = unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) };
-        let len = frame.write_to(id, buf).map_err(|_| TxQueueError::TooLong)?;
+        let len = frame
+            .write_to(id, unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) })
+            .map_err(|_| TxQueueError::TooLong)?;
         self.sequence = self.sequence.wrapping_add(1);
         // There is room, as checked above.
-        let _ = self
-            .in_flight
-            .push_back((id, is_data.then_some(frame.rates)));
+        let _ = self.in_flight.push_back(InFlight {
+            id,
+            series: is_data.then_some(frame.rates),
+        });
         self.ring.post_tx_desc(self.next, len);
-        self.next = (self.next + 1) % RING_LEN;
+        self.next = (self.next + 1) % N;
         if !self.held {
             unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
         }
         Ok(())
     }
 
-    /// Notes that a frame is done, together with older ones whose status got lost. Returns its
-    /// rates if it carried data.
-    pub fn complete(&mut self, id: FrameId) -> Option<Series> {
-        if !self.in_flight.iter().any(|&(other, _)| other == id) {
-            return None;
+    /// Notes that frames are done, together with older ones whose status got lost. Returns their
+    /// rates if they carried data.
+    pub fn complete(&mut self, status: &TxStatus) -> Option<Series> {
+        let is_first = |frame: &InFlight| frame.id == status.frame_id;
+        let first = self.in_flight.iter().position(is_first)?;
+        let series = self.in_flight.iter().nth(first)?.series;
+        for _ in 0..first + status.frames {
+            self.in_flight.pop_front();
         }
-        while let Some((done, rate)) = self.in_flight.pop_front() {
-            if done == id {
-                return rate;
-            }
-        }
-        None
+        series
     }
 }

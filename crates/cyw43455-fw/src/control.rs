@@ -189,8 +189,10 @@ impl Control {
                 country[8..10].copy_from_slice(b"US");
                 answer(out, &country)
             }
-            // No 802.11n or 802.11ac yet.
-            b"nmode" | b"vhtmode" => answer(out, &number(0)),
+            // `brcmfmac` reports our channel as one with 802.11n. If we said that we do not have
+            // that, Linux would take it for a forbidden channel and leave the network.
+            b"nmode" => answer(out, &number(1)),
+            b"vhtmode" => answer(out, &number(0)),
             b"bw_cap" => answer(out, &number(WIDTH_20_MHZ)),
             b"rxchain" => answer(out, &number(1)),
             b"chanspecs" => {
@@ -208,10 +210,10 @@ impl Control {
                 }
                 Ok(())
             }
-            // `brcmfmac` would report a 20 MHz channel as one with 802.11n, which we do not
-            // have. Linux then takes it for a forbidden channel and leaves the network 60 s
-            // later. Without an answer it assumes a channel without 802.11n.
-            b"chanspec" => Err(CommandError::Unsupported),
+            b"chanspec" => {
+                let channel = station.channel();
+                answer(out, &number(u32::from(channel.chanspec())))
+            }
             b"wpa_auth" => answer(out, &self.key_management),
             b"wsec" => answer(out, &self.ciphers),
             b"assoc_info" => {

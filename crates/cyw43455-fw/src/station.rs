@@ -72,6 +72,8 @@ pub struct AccessPoint {
     pub bssid: MacAddr,
     pub channel: Channel,
     pub rates: Rates,
+    /// Whether to send QoS data. 802.11n needs it.
+    pub qos: bool,
     capability: u16,
 }
 
@@ -83,6 +85,25 @@ pub struct ManagementFrame {
     pub rate: Rate,
     pub channel: Channel,
 }
+
+/// What we can do with 802.11n: receive aggregates of up to 64 KB with frames 4 us apart, one
+/// stream, 20 MHz, short guard intervals.
+const HT_CAPABILITIES: [u8; 28] = {
+    const SHORT_GUARD_20_MHZ: u8 = 1 << 5;
+    const AGGREGATE_LEN_64_KB: u8 = 3;
+    const SPACING_4_US: u8 = 5 << 2;
+    let mut element = [0; 28];
+    element[0] = element::HT_CAPABILITIES;
+    element[1] = 26;
+    element[2] = SHORT_GUARD_20_MHZ;
+    element[4] = AGGREGATE_LEN_64_KB | SPACING_4_US;
+    // The eight schemes of one stream.
+    element[5] = 0xFF;
+    element
+};
+
+/// Says that we know QoS, without power saving.
+const QOS_INFORMATION: [u8; 9] = [element::VENDOR, 7, 0x00, 0x50, 0xF2, 2, 0, 1, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinError {
@@ -355,6 +376,12 @@ impl Station {
             }
         }
         let _ = elements.extend_from_slice(&self.security);
+        if ap.rates.ht {
+            let _ = elements.extend_from_slice(&HT_CAPABILITIES);
+        }
+        if ap.qos {
+            let _ = elements.extend_from_slice(&QOS_INFORMATION);
+        }
         self.details = Details {
             ssid,
             interval: beacon.interval,
@@ -390,10 +417,12 @@ impl Station {
             let Some(rates) = Rates::from_elements(beacon.elements).filter(|_| is_wanted) else {
                 return Actions::new();
             };
+            let qos = beacon.has_qos();
             let ap = AccessPoint {
                 bssid: beacon.bssid,
                 channel: *channel,
-                rates,
+                rates: if qos { rates } else { rates.without_ht() },
+                qos,
                 capability: beacon.capability,
             };
             return self.begin(&beacon, ap, rssi, now);
@@ -506,6 +535,7 @@ impl Station {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::dot11::split;
 
@@ -581,7 +611,12 @@ mod tests {
         assert_eq!(request.body[..4], [0x11, 0x04, 10, 0]);
         assert_eq!(request.body[4..18], *b"\x00\x0Ctest network");
         assert_eq!(request.body[18..20], [element::RATES, 8]);
-        assert_eq!(request.body[28..], *SECURITY);
+        assert_eq!(request.body[28..50], *SECURITY);
+        // The access point has 802.11n and QoS.
+        assert_eq!(
+            request.body[50..],
+            [&HT_CAPABILITIES[..], &QOS_INFORMATION].concat()
+        );
 
         let actions = hear(&mut station, ASSOCIATION, 30);
         assert_eq!(

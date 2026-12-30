@@ -1,7 +1,9 @@
 //! Broadcom DMA64 descriptor ring and typestate channel driver for SDIO core rev 21.
 
 use crate::mmio::{RegisterWindow, SDIODEV, dmb};
+use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ptr;
 use cyw43455_fw::sdpcm::{RX_HW_HDR_LEN, RXF_ERR_MASK};
@@ -19,13 +21,7 @@ pub struct Dma64Desc {
     pub addrhigh: u32,
 }
 
-/// Fixed TCM SRAM layout for SDIO F2 DMA64 rings and packet buffers.
-/// Rings are 8 KiB aligned and live well above firmware code/rodata and below
-/// the main stack (`0x0025_E000`) and telemetry (`0x0025_F000`).
-pub const TX_RING_ADDR: usize = 0x0023_0000;
-pub const RX_RING_ADDR: usize = 0x0023_2000;
-pub const TX_BUF_BASE: usize = 0x0023_4000;
-pub const RX_BUF_BASE: usize = 0x0023_C000;
+/// Receive buffers for frames from the host.
 pub const RING_LEN: usize = 16;
 pub const BUF_SIZE: usize = 2048;
 
@@ -36,22 +32,36 @@ pub enum DmaError {
     Timeout,
 }
 
+/// How much a channel moves at once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Burst {
+    Bytes32,
+    Bytes64,
+}
+
 pub trait Direction {
     const BASE: usize;
+    const BURST: Burst;
     fn window() -> &'static RegisterWindow;
 }
 
 pub trait TxDirection: Direction {}
-pub trait RxDirection: Direction {}
+pub trait RxDirection: Direction {
+    /// Whether each frame starts at a descriptor marked for that, as in a [`FrameRing`].
+    const MARKED_STARTS: bool;
+}
 
 pub struct Tx;
 pub struct Rx;
 
 impl TxDirection for Tx {}
-impl RxDirection for Rx {}
+impl RxDirection for Rx {
+    const MARKED_STARTS: bool = false;
+}
 
 impl Direction for Tx {
     const BASE: usize = 0x1800_4200;
+    const BURST: Burst = Burst::Bytes64;
     fn window() -> &'static RegisterWindow {
         &SDIODEV
     }
@@ -59,6 +69,7 @@ impl Direction for Tx {
 
 impl Direction for Rx {
     const BASE: usize = 0x1800_4220;
+    const BURST: Burst = Burst::Bytes64;
     fn window() -> &'static RegisterWindow {
         &SDIODEV
     }
@@ -165,7 +176,7 @@ impl<D: TxDirection> Channel<D, Disabled> {
         }
     }
 
-    /// Programs `ADDRLOW`/`ADDRHIGH` while disabled, enables `XE | PD | BL=Burst64`,
+    /// Programs `ADDRLOW`/`ADDRHIGH` while disabled, enables `XE | PD`,
     /// and waits for `STATE == Idle`.
     ///
     /// # Safety
@@ -176,7 +187,11 @@ impl<D: TxDirection> Channel<D, Disabled> {
         unsafe {
             win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
             win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
-            let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + D64TxCtrl::BL::Burst64).value;
+            let burst = match D::BURST {
+                Burst::Bytes32 => D64TxCtrl::BL::Burst32,
+                Burst::Bytes64 => D64TxCtrl::BL::Burst64,
+            };
+            let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + burst).value;
             win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
         wait_state::<D>(D64Status0::STATE::Value::Idle)?;
@@ -204,7 +219,7 @@ impl<D: RxDirection> Channel<D, Disabled> {
         })
     }
 
-    /// Programs `ADDRLOW`/`ADDRHIGH` while disabled, enables `RE | PD | RO | BL=Burst64`,
+    /// Programs `ADDRLOW`/`ADDRHIGH` while disabled, enables `RE | PD | RO`,
     /// and waits for `STATE == Idle`. Caller must populate RX descriptors before calling.
     ///
     /// # Safety
@@ -219,10 +234,19 @@ impl<D: RxDirection> Channel<D, Disabled> {
         unsafe {
             win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
             win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
+            let burst = match D::BURST {
+                Burst::Bytes32 => D64RxCtrl::BL::Burst32,
+                Burst::Bytes64 => D64RxCtrl::BL::Burst64,
+            };
+            let starts = match D::MARKED_STARTS {
+                true => D64RxCtrl::SH::SET,
+                false => D64RxCtrl::SH::CLEAR,
+            };
             let ctrl = (D64RxCtrl::RE::SET
+                + starts
                 + D64RxCtrl::PD::SET
                 + D64RxCtrl::RO.val(rx_offset as u32)
-                + D64RxCtrl::BL::Burst64)
+                + burst)
                 .value;
             win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
@@ -275,6 +299,31 @@ impl<D: Direction> Channel<D, Enabled> {
     }
 }
 
+/// Descriptors and buffers of a ring. The hardware wants the descriptors aligned.
+#[repr(C, align(4096))]
+struct RingLayout<const N: usize> {
+    descriptors: [Dma64Desc; N],
+    buffers: [[u8; BUF_SIZE]; N],
+}
+
+/// Memory for one [`Ring`]. Put it into the section `.buffers`, which is not cleared.
+pub struct RingMemory<const N: usize>(UnsafeCell<MaybeUninit<RingLayout<N>>>);
+
+// Only `Ring::new` hands out the memory, once.
+unsafe impl<const N: usize> Sync for RingMemory<N> {}
+
+impl<const N: usize> RingMemory<N> {
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+}
+
+impl<const N: usize> Default for RingMemory<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Fixed-size DMA64 descriptor ring owning descriptors and buffers in TCM SRAM.
 /// Enforces at most `N - 1` posted descriptors so `CURR == PTR` unambiguously means empty.
 pub struct Ring<const N: usize> {
@@ -285,14 +334,24 @@ pub struct Ring<const N: usize> {
 }
 
 impl<const N: usize> Ring<N> {
+    /// Takes `memory` and clears its descriptors.
+    ///
     /// # Safety
-    /// `desc_base` and `buf_base` must be exclusive, non-overlapping SRAM ranges sized for `N`.
-    pub const unsafe fn new(desc_base: usize, buf_base: usize) -> Self {
-        Self {
-            desc_base,
-            buf_base,
+    /// No other ring may use `memory`, neither may the hardware.
+    pub unsafe fn new(memory: &'static RingMemory<N>) -> Self {
+        let layout = memory.0.get().cast::<RingLayout<N>>();
+        let ring = Self {
+            desc_base: unsafe { &raw const (*layout).descriptors } as usize,
+            buf_base: unsafe { &raw const (*layout).buffers } as usize,
             first_buf: 0,
-        }
+        };
+        ring.zero_descs();
+        ring
+    }
+
+    /// Where the hardware finds the descriptors.
+    pub fn address(&self) -> u32 {
+        self.desc_base as u32
     }
 
     #[inline]
@@ -311,13 +370,6 @@ impl<const N: usize> Ring<N> {
         (idx < N).then_some(idx)
     }
 
-    /// Whether descriptor `next` can be filled, given the channel's current descriptor. One
-    /// stays free, because a full ring would look empty. `None` if `curr_off` is not in the ring.
-    pub fn has_space(&self, next: usize, curr_off: usize) -> Option<bool> {
-        self.idx_from_curr(curr_off)
-            .map(|busy| (next + 1) % N != busy)
-    }
-
     #[inline]
     pub fn buf_addr(&self, idx: usize) -> usize {
         self.buf_base + ((idx + self.first_buf) % N) * BUF_SIZE
@@ -328,7 +380,7 @@ impl<const N: usize> Ring<N> {
         (self.desc_base + (idx % N) * dma64::DESC_SIZE) as *mut Dma64Desc
     }
 
-    pub fn zero_descs(&mut self) {
+    fn zero_descs(&self) {
         unsafe {
             ptr::write_bytes(self.desc_base as *mut u8, 0, N * dma64::DESC_SIZE);
         }
@@ -380,6 +432,130 @@ impl<const N: usize> Ring<N> {
     }
 }
 
+/// Bytes of status in front of each frame from the MAC.
+pub const STATUS_LEN: usize = 40;
+
+/// How stock cuts up the buffer of a frame. With one descriptor for all of it, the hardware stops
+/// in the middle of a frame after some 10,000 frames at full speed.
+const PIECES: [usize; 4] = [492, 492, 492, 240];
+
+const FRAME_LEN: usize = 492 * 3 + 240;
+
+/// The room for a frame after its status.
+pub const FRAME_DATA_LEN: usize = FRAME_LEN - STATUS_LEN;
+
+/// What the hardware writes for each frame.
+#[repr(C, align(4))]
+struct FrameBuffer {
+    status: [u8; STATUS_LEN],
+    data: [u8; FRAME_DATA_LEN],
+}
+
+const _: () = assert!(size_of::<FrameBuffer>() == FRAME_LEN);
+
+#[repr(C, align(4096))]
+struct FrameRingLayout<const N: usize> {
+    descriptors: [[Dma64Desc; PIECES.len()]; N],
+    frames: [FrameBuffer; N],
+}
+
+/// Memory for one [`FrameRing`]. Put it into the section `.buffers`, which is not cleared.
+pub struct FrameRingMemory<const N: usize>(UnsafeCell<MaybeUninit<FrameRingLayout<N>>>);
+
+// Only `FrameRing::new` hands out the memory, once.
+unsafe impl<const N: usize> Sync for FrameRingMemory<N> {}
+
+impl<const N: usize> FrameRingMemory<N> {
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+}
+
+impl<const N: usize> Default for FrameRingMemory<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A receive ring for frames from the MAC, with several descriptors per frame. A short frame
+/// leaves the last ones unused, and the next frame starts with the next group.
+pub struct FrameRing<const N: usize>(*mut FrameRingLayout<N>);
+
+impl<const N: usize> FrameRing<N> {
+    /// Takes `memory` and posts all of it.
+    ///
+    /// # Safety
+    /// No other ring may use `memory`, neither may the hardware.
+    pub unsafe fn new(memory: &'static FrameRingMemory<N>) -> Self {
+        let mut ring = Self(memory.0.get().cast());
+        (0..N).for_each(|index| ring.post(index));
+        ring
+    }
+
+    /// Where the hardware finds the descriptors.
+    pub fn address(&self) -> u32 {
+        self.0 as u32
+    }
+
+    fn descriptors(&self, index: usize) -> *mut Dma64Desc {
+        unsafe { (&raw mut (*self.0).descriptors[index % N]).cast() }
+    }
+
+    fn buffer(&self, index: usize) -> *mut FrameBuffer {
+        unsafe { &raw mut (*self.0).frames[index % N] }
+    }
+
+    /// The low half of the address of a frame's first descriptor, which the channel registers use.
+    pub fn ptr_offset(&self, index: usize) -> u16 {
+        self.descriptors(index) as usize as u16
+    }
+
+    /// The length of a frame, once the hardware is done with it.
+    pub fn received_len(&self, index: usize) -> Option<usize> {
+        // The hardware writes the status, which starts with the length, after the data.
+        let len = unsafe { ptr::read_volatile(self.buffer(index).cast::<u16>()) };
+        dmb();
+        (len != 0).then_some(usize::from(len))
+    }
+
+    /// The status and the data of a frame.
+    ///
+    /// # Safety
+    /// The hardware must be done with the frame, and it must not be posted again while the
+    /// references are in use.
+    pub unsafe fn frame(
+        &mut self,
+        index: usize,
+    ) -> (&mut [u8; STATUS_LEN], &mut [u8; FRAME_DATA_LEN]) {
+        let buffer = unsafe { &mut *self.buffer(index) };
+        (&mut buffer.status, &mut buffer.data)
+    }
+
+    /// Hands the buffer of a frame to the hardware.
+    pub fn post(&mut self, index: usize) {
+        let buffer = self.buffer(index).cast::<u8>();
+        // A stale length must never be read.
+        unsafe { ptr::write_bytes(buffer, 0, STATUS_LEN) };
+        let mut address = buffer as u32;
+        for (piece, len) in PIECES.into_iter().enumerate() {
+            let is_last = index % N == N - 1 && piece == PIECES.len() - 1;
+            let ctrl1 = match (piece, is_last) {
+                (0, _) => D64DescCtrl1::SOF::SET.value,
+                (_, true) => D64DescCtrl1::EOT::SET.value,
+                _ => 0,
+            };
+            let descriptor = Dma64Desc {
+                ctrl1,
+                ctrl2: len as u32 & D64DescCtrl2::BC.mask,
+                addrlow: address,
+                addrhigh: 0,
+            };
+            unsafe { ptr::write_volatile(self.descriptors(index).add(piece), descriptor) };
+            address += len as u32;
+        }
+    }
+}
+
 /// Why a frame was not queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
@@ -389,10 +565,11 @@ pub enum SendError {
     BadLength,
 }
 
-pub struct SdioDma {
+/// The two queues to and from the host. `N` is the number of send buffers.
+pub struct SdioDma<const N: usize> {
     tx: Channel<Tx, Enabled>,
     rx: Channel<Rx, Enabled>,
-    tx_ring: Ring<RING_LEN>,
+    tx_ring: Ring<N>,
     rx_ring: Ring<RING_LEN>,
     tx_out: usize,
     rx_in: usize,
@@ -401,32 +578,44 @@ pub struct SdioDma {
     zero_len_retries: u32,
 }
 
-impl SdioDma {
+/// Stops both queues.
+///
+/// # Safety
+/// Nothing may use the queues afterwards.
+pub unsafe fn stop_sdio_queues() {
+    // Best effort: nobody is left to report a timeout to.
+    let _ = unsafe { Channel::<Rx, Disabled>::reset_rx() };
+    let _ = unsafe { Channel::<Tx, Disabled>::reset_tx() };
+}
+
+impl<const N: usize> SdioDma<N> {
     /// Initializes SDIO F2 TX and RX DMA64 rings.
     ///
     /// # Safety
-    /// Must only be called once (exclusive ownership of `XMT0`, `RCV0`, and the fixed TCM rings).
-    pub unsafe fn init(rx_offset: usize) -> Result<Self, DmaError> {
+    /// Must only be called once (exclusive ownership of `XMT0`, `RCV0` and the memory).
+    pub unsafe fn init(
+        rx_offset: usize,
+        tx_memory: &'static RingMemory<N>,
+        rx_memory: &'static RingMemory<RING_LEN>,
+    ) -> Result<Self, DmaError> {
         let tx_dis = unsafe { Channel::<Tx, Disabled>::reset_tx()? };
         let rx_dis = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
 
-        let mut tx_ring = unsafe { Ring::<RING_LEN>::new(TX_RING_ADDR, TX_BUF_BASE) };
-        let mut rx_ring = unsafe { Ring::<RING_LEN>::new(RX_RING_ADDR, RX_BUF_BASE) };
-        tx_ring.zero_descs();
-        rx_ring.zero_descs();
+        let tx_ring = unsafe { Ring::new(tx_memory) };
+        let mut rx_ring = unsafe { Ring::new(rx_memory) };
 
         // Populate RX descriptors BEFORE enabling RE.
         for i in 0..RING_LEN {
             rx_ring.post_rx_desc(i);
         }
 
-        let rx = unsafe { rx_dis.enable_rx(RX_RING_ADDR as u32, rx_offset)? };
+        let rx = unsafe { rx_dis.enable_rx(rx_ring.address(), rx_offset)? };
         // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
         unsafe {
             rx.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
         }
 
-        let tx = unsafe { tx_dis.enable_tx(TX_RING_ADDR as u32)? };
+        let tx = unsafe { tx_dis.enable_tx(tx_ring.address())? };
 
         Ok(Self {
             tx,
@@ -439,16 +628,6 @@ impl SdioDma {
             rx_state: RxState::Header,
             zero_len_retries: 0,
         })
-    }
-
-    /// Resets both queues.
-    ///
-    /// # Safety
-    /// Nothing may use the queues afterwards.
-    pub unsafe fn stop() {
-        // Best effort: nobody is left to report a timeout to.
-        let _ = unsafe { Channel::<Rx, Disabled>::reset_rx() };
-        let _ = unsafe { Channel::<Tx, Disabled>::reset_tx() };
     }
 
     pub fn statuses(&self) -> (u32, u32, u32, u32) {
@@ -468,7 +647,7 @@ impl SdioDma {
     /// the ring, in case it could not read it.
     pub fn tx_room(&self) -> usize {
         self.tx_unread()
-            .map_or(0, |(_, unread)| (RING_LEN - 2).saturating_sub(unread))
+            .map_or(0, |(_, unread)| (N - 2).saturating_sub(unread))
     }
 
     fn tx_has_space(&self) -> bool {
@@ -479,7 +658,7 @@ impl SdioDma {
     /// frame until the host has read or discarded it.
     fn tx_unread(&self) -> Option<(usize, usize)> {
         let first = self.tx_ring.idx_from_curr(self.tx.curr_desc_offset())?;
-        Some((first, (self.tx_out + RING_LEN - first) % RING_LEN))
+        Some((first, (self.tx_out + N - first) % N))
     }
 
     fn repost_rx(&mut self, idx: usize) {
@@ -513,13 +692,13 @@ impl SdioDma {
     /// taken yet. `patch` can change each one first. Returns how many there are.
     pub fn replay(&mut self, mut patch: impl FnMut(&mut [u8])) -> Result<usize, DmaError> {
         let (unread, unread_count) = self.tx_unread().ok_or(DmaError::Timeout)?;
-        let taken = (unread + RING_LEN - 1) % RING_LEN;
+        let taken = (unread + N - 1) % N;
         // Before the first frame there is none to go back to.
         let (first, count) = match self.tx_ring.posted_len(taken) {
             0 => (unread, unread_count),
             _ => (taken, unread_count + 1),
         };
-        let mut lens = [0; RING_LEN];
+        let mut lens = [0; N];
         for (n, len) in lens[..count].iter_mut().enumerate() {
             *len = self.tx_ring.posted_len(first + n);
         }
@@ -527,8 +706,8 @@ impl SdioDma {
         let stopped = unsafe { Channel::<Tx, Disabled>::reset_tx() }?;
         self.tx_ring.zero_descs();
         // The hardware starts at descriptor 0 again, so that one gets the oldest frame's buffer.
-        self.tx_ring.first_buf = (self.tx_ring.first_buf + first) % RING_LEN;
-        self.tx = unsafe { stopped.enable_tx(TX_RING_ADDR as u32) }?;
+        self.tx_ring.first_buf = (self.tx_ring.first_buf + first) % N;
+        self.tx = unsafe { stopped.enable_tx(self.tx_ring.address()) }?;
         for (n, &len) in lens[..count].iter().enumerate() {
             let buf = self.tx_ring.buf_addr(n) as *mut u8;
             patch(unsafe { core::slice::from_raw_parts_mut(buf, len) });
@@ -545,7 +724,7 @@ impl SdioDma {
             return Err(SendError::BadLength);
         }
         self.tx_ring.post_tx_desc(self.tx_out, len);
-        self.tx_out = (self.tx_out + 1) % RING_LEN;
+        self.tx_out = (self.tx_out + 1) % N;
         unsafe { self.tx.write_ptr(self.tx_ring.ptr_offset(self.tx_out)) };
         Ok(())
     }

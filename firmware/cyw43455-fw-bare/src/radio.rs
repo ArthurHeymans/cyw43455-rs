@@ -1,13 +1,23 @@
 //! The radio with its frame queues, tuned to a channel.
 
-use crate::d11::{D11Core, D11Error, RxEnabled, Suspended};
+use crate::d11::{BestEffort, D11Core, D11Error, D11Tx, RxEnabled, Suspended, Voice};
 use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
+use crate::dma64::RingMemory;
 use crate::phy::{self, PhyError};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Series;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::tx::{TxFrame, TxStatus};
+
+const URGENT_LEN: usize = 8;
+/// Two full aggregates.
+const DATA_LEN: usize = 66;
+
+#[unsafe(link_section = ".buffers")]
+static URGENT_MEMORY: RingMemory<URGENT_LEN> = RingMemory::new();
+#[unsafe(link_section = ".buffers")]
+static DATA_MEMORY: RingMemory<DATA_LEN> = RingMemory::new();
 
 /// Whose frames to receive.
 #[derive(Clone, Copy)]
@@ -21,7 +31,9 @@ pub struct Addresses {
 pub struct Radio {
     core: D11Core<RxEnabled>,
     rx: RxQueue,
-    tx: TxQueue,
+    /// For management frames and the key exchange.
+    urgent: TxQueue<Voice, URGENT_LEN>,
+    data: TxQueue<BestEffort, DATA_LEN>,
     channel: Channel,
 }
 
@@ -34,12 +46,14 @@ impl Radio {
     ) -> Result<Self, PhyError> {
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
-        let tx = unsafe { TxQueue::start() }.map_err(|_| PhyError::DmaError)?;
+        let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
+        let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let core = Self::listen(core, channel, addresses)?;
         Ok(Self {
             core,
             rx,
-            tx,
+            urgent,
+            data,
             channel,
         })
     }
@@ -87,26 +101,55 @@ impl Radio {
 
     /// Passes the next received frame to `f` if it is intact. Returns whether there was one.
     pub fn receive(&mut self, f: impl FnOnce(Received<'_>)) -> bool {
-        self.rx.take(|buf| {
-            if let Some(received) = Received::from_buffer(buf) {
+        self.rx.take(|raw| {
+            if let Some(received) = raw.intact() {
                 f(received);
             }
         })
     }
 
-    /// The frames to send.
-    pub fn queue(&mut self) -> &mut TxQueue {
-        &mut self.tx
+    /// How many more data frames can be queued.
+    pub fn room(&self) -> usize {
+        self.data.room()
     }
 
-    /// Queues a frame as it is.
-    pub fn send(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
-        self.tx.send(frame, false)
+    /// Whether every queued frame is done.
+    pub fn is_idle(&self) -> bool {
+        self.urgent.is_idle() && self.data.is_idle()
+    }
+
+    /// Keeps data frames queued from now on until [`Self::release`].
+    pub fn hold(&mut self) {
+        self.data.hold();
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.data.is_held()
+    }
+
+    /// Sends the frames held back.
+    pub fn release(&mut self) {
+        self.data.release();
+    }
+
+    /// Queues a frame ahead of data.
+    pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
+        self.urgent.send(frame, false)
+    }
+
+    pub fn send_data(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
+        self.data.send(frame, true)
     }
 
     /// The next frame that is done, and its rates if it carried data.
     pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<Series>)>, D11Error> {
         let status = self.core.take_tx_status()?;
-        Ok(status.map(|status| (status, self.tx.complete(status.frame_id))))
+        Ok(status.map(|status| {
+            let series = match status.frame_id.is_on(BestEffort::FIFO) {
+                true => self.data.complete(&status),
+                false => self.urgent.complete(&status),
+            };
+            (status, series)
+        }))
     }
 }

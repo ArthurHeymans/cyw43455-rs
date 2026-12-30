@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod aggregation;
 pub mod bcdc;
 pub mod control;
 pub mod d11_report;

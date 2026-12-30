@@ -229,6 +229,11 @@ impl Port {
         }
     }
 
+    /// Whether data may pass.
+    pub fn is_open(&self) -> bool {
+        !self.secured || self.pairwise.as_ref().is_some_and(|key| key.in_use)
+    }
+
     /// How to send a frame with this Ethernet type. `None` if it must not be sent now.
     pub fn envelope(&mut self, kind: [u8; 2]) -> Option<Envelope> {
         let is_plain = kind == dot11::EAPOL && !self.exchange_sealed;

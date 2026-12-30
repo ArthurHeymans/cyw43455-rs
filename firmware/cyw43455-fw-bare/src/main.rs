@@ -10,6 +10,7 @@ use cyw43455_fw::scan::Channel;
 use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
 use cyw43455_fw_bare::radio::{Addresses, Radio};
+use cyw43455_fw_bare::reorder::Pool;
 use cyw43455_fw_bare::{boot, d11, halt_always, log};
 use zerocopy::little_endian::U32;
 
@@ -90,9 +91,12 @@ pub extern "C" fn rust_main() -> ! {
     };
     log!("cyw43455-rs {}", env!("CARGO_PKG_VERSION"));
 
+    let Some(pool) = Pool::take() else {
+        halt_always!(0xD004)
+    };
     let mut firmware = Firmware {
         control: Control::new(revision()),
-        mac: Mac::new(start_radio(), NO_ADDRESS),
+        mac: Mac::new(start_radio(), NO_ADDRESS, pool),
     };
     let mut clock = Clock::start();
     loop {

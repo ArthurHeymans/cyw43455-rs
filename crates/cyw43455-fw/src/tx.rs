@@ -4,7 +4,8 @@
 //! Header layout from stock 7.45.265 `wlc_get_txh_info` (`0x001A_598C`) and frames captured
 //! from stock at `wlc_txfifo` (`0x001A_D2F4`).
 
-use crate::dot11::{Header, is_group};
+use crate::aggregation::WINDOW;
+use crate::dot11::{Header, Kind, is_group};
 use crate::keys::MIC_LEN;
 use crate::rate::{Attempts, Rate, Series};
 use crate::scan::Channel;
@@ -110,6 +111,11 @@ impl FrameId {
     pub fn new(fifo: TxFifo, sequence: u16) -> Self {
         Self((TxFrameId::QUEUE.val(fifo as u16) + TxFrameId::SEQUENCE.val(sequence)).value)
     }
+
+    pub fn is_on(self, fifo: TxFifo) -> bool {
+        LocalRegisterCopy::<u16, TxFrameId::Register>::new(self.0).read(TxFrameId::QUEUE)
+            == fifo as u16
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,10 +127,13 @@ pub enum TxOutcome {
     Suppressed(NonZeroU8),
 }
 
-/// Completion of one frame.
+/// Completion of one frame, or of an aggregate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxStatus {
+    /// The first frame.
     pub frame_id: FrameId,
+    /// How many frames are done, in the order they were queued.
+    pub frames: usize,
     pub outcome: TxOutcome,
     /// Attempts and successes, or only attempts for a frame with a single rate.
     counts: [u8; 8],
@@ -139,6 +148,7 @@ impl TxStatus {
         let reason = NonZeroU8::new(w0.read(TxStatusWord0::SUPPRESS_REASON) as u8);
         Self {
             frame_id: FrameId(w0.read(TxStatusWord0::FRAME_ID) as u16),
+            frames: (w0.read(TxStatusWord0::FRAMES) as usize).max(1),
             outcome: match reason {
                 Some(reason) => TxOutcome::Suppressed(reason),
                 None if w0.is_set(TxStatusWord0::ACK_RECEIVED) => TxOutcome::Acked,
@@ -162,24 +172,35 @@ impl TxStatus {
             };
             used += 1;
         }
+        // The hardware only counts the successes of aggregates and of frames with several rates.
         if used == 1 {
-            out[0].succeeded = u8::from(self.outcome == TxOutcome::Acked);
+            let acked = u8::from(self.outcome == TxOutcome::Acked);
+            out[0].succeeded = out[0].succeeded.max(acked);
         }
         out
     }
 }
 
-/// Which modulation the PHY uses for a frame (`phy_tx_control_word0` and `word1`).
-fn phy_control(rate: Rate) -> [U16; 2] {
+/// Which modulation the PHY uses for a frame (`phy_tx_control_word0` to `word2`).
+fn phy_control(rate: Rate) -> [U16; 3] {
     match rate {
-        Rate::Dsss1 => [0x0044, 0x0008],
-        _ => [0x0045, 0x0000],
+        Rate::Dsss1 => [0x0044, 0x0008, 0],
+        Rate::Ht(mcs) => [0x0046, 0, u16::from(mcs.number())],
+        _ => [0x0045, 0, 0],
     }
     .map(U16::new)
 }
 
-/// PLCP header of a frame of `air_len` bytes. The hardware fills in parity and CRC.
+/// PLCP header of a frame of `air_len` bytes. The hardware fills in parity and CRC, and the
+/// length of an aggregate.
 fn plcp(rate: Rate, air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
+    let [lo, hi] = air_len.to_le_bytes();
+    if let Rate::Ht(mcs) = rate {
+        /// Smoothing recommended, not a sounding frame, a reserved bit that is one, and short
+        /// guard intervals.
+        const HT_FLAGS: u8 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 7;
+        return [mcs.number(), lo, hi, HT_FLAGS, 0, 0];
+    }
     match rate.ofdm_signal() {
         None => {
             let [lo, hi] = (air_len * 8).to_le_bytes();
@@ -208,6 +229,25 @@ pub struct TxFrame<'a> {
     pub channel: Channel,
     /// Whether the hardware encrypts the body after its CCMP header and adds the check value.
     pub sealed: bool,
+    /// For QoS data. Without it, the hardware numbers the frame.
+    pub qos: Option<Qos>,
+}
+
+/// What QoS data frames have in addition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qos {
+    pub stream: u8,
+    pub sequence: u16,
+    /// Whether the hardware may send it together with others. Needs an agreement with the
+    /// receiver.
+    pub aggregate: bool,
+}
+
+impl Qos {
+    /// The field behind the header. The rest of it is about power saving and rare policies.
+    const fn control(self) -> [u8; 2] {
+        [self.stream, 0]
+    }
 }
 
 impl TxFrame<'_> {
@@ -223,6 +263,10 @@ impl TxFrame<'_> {
         rates
     }
 
+    fn header_len(&self) -> usize {
+        size_of::<Header>() + if self.qos.is_some() { 2 } else { 0 }
+    }
+
     fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
         // Only one station can answer.
         let ack = match is_group(self.header.receiver) {
@@ -233,45 +277,79 @@ impl TxFrame<'_> {
             1 => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET,
             _ => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::CLEAR,
         };
+        let kind = match self.qos {
+            None => MacTxControlLow::AUTO_SEQUENCE::SET,
+            Some(_) => MacTxControlLow::QOS_DATA::SET,
+        };
+        let aggregate = self.qos.is_some_and(|qos| qos.aggregate);
+        let aggregation = match aggregate {
+            true => MacTxControlLow::AGGREGATE::SET + MacTxControlLow::AGGREGATE_FALLBACK::SET,
+            false => MacTxControlLow::AGGREGATE::CLEAR,
+        };
         let control = MacTxControlLow::IGNORE_PMQ::SET
-            + MacTxControlLow::AUTO_SEQUENCE::SET
             + MacTxControlLow::START_MSDU::SET
+            + kind
+            + aggregation
             + ack;
+        let mut cache_info = D11AcTxhCache::default();
+        if self.sealed {
+            cache_info.bss_id_enc_alg = CIPHER_AES << 4;
+            cache_info.key_idx = PAIRWISE_KEY_SLOT;
+        }
+        if aggregate {
+            /// Frames in one aggregate, at the first rate and after that.
+            const FRAMES_MAX: u8 = 32;
+            /// The longest time on the air, in microseconds.
+            const DURATION_MAX_US: u16 = 5413;
+            cache_info.prime_mpdu_max = FRAMES_MAX;
+            cache_info.fallback_mpdu_max = FRAMES_MAX;
+            cache_info.ampdu_dur = U16::new(DURATION_MAX_US);
+            cache_info.ba_win = WINDOW as u8 - 1;
+            cache_info.max_agg_len = 16;
+        }
         let mut header = D11AcTxh {
             pkt_info: D11AcTxhPkt {
                 mac_tx_control_low: U16::new(control.value),
-                mac_tx_control_high: U16::new(attempt_count.value),
+                mac_tx_control_high: U16::new(match aggregate {
+                    true => 0,
+                    false => attempt_count.value,
+                }),
                 chanspec: U16::new(self.channel.chanspec()),
-                iv_offset: size_of::<Header>() as u8,
+                iv_offset: self.header_len() as u8,
                 frame_len: U16::new(air_len),
                 tx_frame_id: U16::new(id.0),
+                seq: U16::new(self.qos.map_or(0, |qos| qos.sequence << 4)),
                 ..Default::default()
             },
-            cache_info: match self.sealed {
-                true => D11AcTxhCache {
-                    bss_id_enc_alg: CIPHER_AES << 4,
-                    key_idx: PAIRWISE_KEY_SLOT,
-                    ..Default::default()
-                },
-                false => Default::default(),
-            },
+            cache_info,
             ..Default::default()
         };
         let rates = self.distinct_rates();
         for (info, &rate) in header.rate_info.iter_mut().zip(&rates) {
             /// The hardware looks no further.
             const LAST_RATE: u16 = 0x0020;
-            let [phy_tx_control_word0, phy_tx_control_word1] = phy_control(rate);
+            /// Announce aggregates with RTS and CTS at 24 Mbps, the last try at 12 Mbps.
+            const RTS_24_MBPS: u16 = 0x0905;
+            const RTS_12_MBPS: u16 = 0x0A05;
+            let is_last = Some(&rate) == rates.last();
+            let protection = match (aggregate, is_last) {
+                (false, _) => 0,
+                (true, false) => RTS_24_MBPS,
+                (true, true) => RTS_12_MBPS,
+            };
+            let [
+                phy_tx_control_word0,
+                phy_tx_control_word1,
+                phy_tx_control_word2,
+            ] = phy_control(rate);
             *info = D11AcTxhRate {
                 phy_tx_control_word0,
                 phy_tx_control_word1,
+                phy_tx_control_word2,
                 plcp: plcp(rate, air_len),
                 fbw_info: U16::new(0x0003),
                 tx_rate: U16::new(rate.units_of_500_kbps()),
-                rts_cts_control: U16::new(match Some(&rate) == rates.last() {
-                    true => LAST_RATE,
-                    false => 0,
-                }),
+                rts_cts_control: U16::new(protection | if is_last { LAST_RATE } else { 0 }),
                 ..Default::default()
             };
         }
@@ -281,8 +359,13 @@ impl TxFrame<'_> {
     /// Writes prefix, TX header and frame into `out` and returns the DMA length.
     pub fn write_to(&self, id: FrameId, out: &mut [u8]) -> Result<usize, FrameTooLong> {
         let body_len: usize = self.body.iter().map(|part| part.len()).sum();
-        let frame_len = size_of::<Header>() + body_len;
+        let frame_len = self.header_len() + body_len;
         let mut header = self.header;
+        let qos = self.qos.map(Qos::control);
+        if let Some(qos) = self.qos {
+            header.kind = Kind::QosData as u8;
+            header.sequence = U16::new(qos.sequence << 4);
+        }
         if !is_group(header.receiver) {
             header.duration = U16::new(self.rates[0].ack_duration_us());
         }
@@ -294,6 +377,7 @@ impl TxFrame<'_> {
             &D11AC_TX_PREFIX[..],
             tx_header.as_bytes(),
             header.as_bytes(),
+            qos.as_ref().map_or(&[], |qos| &qos[..]),
         ]
         .iter()
         .chain(self.body)
@@ -309,7 +393,8 @@ impl TxFrame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dot11::{BROADCAST, Kind, MacAddr};
+    use crate::dot11::{BROADCAST, MacAddr, flags};
+    use crate::rate::Mcs;
 
     /// Start of what stock 7.45.265 handed to the TX FIFO for a broadcast probe request of 108
     /// bytes at 1 Mbps and an authentication request of 45 bytes at 6 Mbps, both on channel 1.
@@ -340,6 +425,7 @@ mod tests {
                 rates: [rate; 3],
                 channel: Channel::new(1).unwrap(),
                 sealed: false,
+                qos: None,
             };
             let mut out = [0; 512];
             let len = frame.write_to(FrameId::new(TxFifo::Voice, sequence), &mut out);
@@ -349,35 +435,103 @@ mod tests {
         }
     }
 
+    /// What stock 7.45.265 put in front of an encrypted data frame of 1694 bytes while it
+    /// sent aggregates.
+    #[rustfmt::skip]
+    const STOCK_AGGREGATE: [u8; D11AC_FULL_TXH_LEN] = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x47, 0x00, 0x00, 0x01, 0x10,
+            0x1A, 0x00, 0x9E, 0x06, 0x01, 0x1E, 0xE0, 0x43, 0x00, 0x00, 0x00, 0x00,
+            0x46, 0x00, 0x00, 0x00, 0x07, 0x00, 0x07, 0x72, 0x00, 0xC7, 0x00, 0x00,
+            0x03, 0x00, 0x90, 0x00, 0x05, 0x09, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00,
+            0x04, 0x00, 0x04, 0x72, 0x00, 0xC7, 0x00, 0x00, 0x03, 0x00, 0x56, 0x00,
+            0x05, 0x09, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x72,
+            0x00, 0xC7, 0x00, 0x00, 0x03, 0x00, 0x39, 0x00, 0x05, 0x09, 0x00, 0x00,
+            0x46, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x72, 0x00, 0xC7, 0x00, 0x00,
+            0x03, 0x00, 0x2B, 0x00, 0x25, 0x0A, 0x00, 0x00, 0x50, 0x04, 0x20, 0x20,
+            0x25, 0x15, 0x3F, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn aggregate_header_matches_stock_capture() {
+        let stock = D11AcTxh::ref_from_bytes(&STOCK_AGGREGATE[D11AC_TX_PREFIX_LEN..]).unwrap();
+        let mut rates = Mcs::all().map(Rate::Ht);
+        let frame = TxFrame {
+            header: Header {
+                flags: flags::TO_NETWORK | flags::PROTECTED,
+                ..Header::management(Kind::QosData, [2; 6], [2, 0, 0, 0, 0, 1])
+            },
+            body: &[&[0; 1694 - 26 - MIC_LEN - FCS_LEN]],
+            rates: [rates.nth(7).unwrap(); 3],
+            channel: Channel::new(1).unwrap(),
+            sealed: true,
+            qos: Some(Qos {
+                stream: 0,
+                sequence: stock.pkt_info.seq.get() >> 4,
+                aggregate: true,
+            }),
+        };
+        let mut out = [0; 2048];
+        let id = FrameId(stock.pkt_info.tx_frame_id.get());
+        assert_eq!(
+            frame.write_to(id, &mut out),
+            Ok(D11AC_FULL_TXH_LEN + 1694 - MIC_LEN - FCS_LEN)
+        );
+        let ours = D11AcTxh::ref_from_bytes(&out[D11AC_TX_PREFIX_LEN..D11AC_FULL_TXH_LEN]).unwrap();
+        assert_eq!(ours.pkt_info.as_bytes(), stock.pkt_info.as_bytes());
+        assert_eq!(ours.cache_info.as_bytes(), stock.cache_info.as_bytes());
+
+        let (ours, stock) = (&ours.rate_info[0], &stock.rate_info[0]);
+        assert_eq!(ours.phy_tx_control_word0, stock.phy_tx_control_word0);
+        assert_eq!(ours.phy_tx_control_word2, stock.phy_tx_control_word2);
+        assert_eq!(ours.tx_rate, stock.tx_rate);
+        // Stock uses LDPC coding (bit 6), and the hardware fills in the length.
+        assert_eq!(
+            (ours.plcp[0], ours.plcp[3] | 1 << 6),
+            (stock.plcp[0], stock.plcp[3])
+        );
+    }
+
     /// Status words read on a Pi 5: a unicast frame the access point acknowledged, one nobody
-    /// answered at a single rate, and one nobody answered at 54, 24 and 6 Mbps.
+    /// answered at a single rate, one nobody answered at 54, 24 and 6 Mbps, and an aggregate.
     #[test]
     fn decodes_captured_tx_status() {
         let single = [Rate::Ofdm6; 3];
         let several = [Rate::Ofdm54, Rate::Ofdm24, Rate::Ofdm6];
         let tried = |made, succeeded| Attempts { made, succeeded };
         let none = Attempts::default();
-        for (words, series, outcome, attempts) in [
+        for (words, frames, series, outcome, attempts) in [
             (
                 [0x0040_8103, 2, 1, 0],
+                1,
                 single,
                 TxOutcome::Acked,
                 [tried(1, 1), none, none],
             ),
             (
                 [0x0040_0103, 2, 7, 0],
+                1,
                 single,
                 TxOutcome::NotAcked,
                 [tried(7, 0), none, none],
             ),
             (
                 [0x0083_0103, 5, 0x0001_0003, 3],
+                1,
                 several,
                 TxOutcome::NotAcked,
                 [tried(3, 0), tried(1, 0), tried(3, 0)],
             ),
+            (
+                [0x7601_8D03, 0x3B0, 0x0C0C, 0],
+                13,
+                single,
+                TxOutcome::Acked,
+                [tried(12, 12), none, none],
+            ),
         ] {
             let status = TxStatus::from_package(words);
+            assert_eq!(status.frames, frames);
             assert_eq!(status.outcome, outcome);
             assert_eq!(status.attempts(series), attempts);
         }

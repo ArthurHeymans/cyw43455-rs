@@ -1,6 +1,8 @@
 //! The link to `brcmfmac` over SDIO function 2.
 
-use crate::dma64::{DmaError, Response, RxOutcome, SdioDma, SendError};
+use crate::dma64::{
+    DmaError, RING_LEN, Response, RingMemory, RxOutcome, SdioDma, SendError, stop_sdio_queues,
+};
 use crate::mmio::{SDIODEV, dmb};
 use crate::sdio::{CORECONTROL_F2_READY, RX_STATUS_OFFSET, SDIO_BASE};
 use crate::{console, halt_always, log};
@@ -41,7 +43,7 @@ pub fn wait_for_reset() -> ! {
         SDIO_BASE + sdiodev::CORECONTROL_OFFSET,
         control & !CORECONTROL_F2_READY,
     );
-    unsafe { SdioDma::stop() };
+    unsafe { stop_sdio_queues() };
     loop {
         core::hint::spin_loop();
     }
@@ -58,8 +60,16 @@ pub trait Handler {
 /// The frame must be offered again later.
 pub struct NoRoom;
 
+/// Aggregates arrive from the air in one go, faster than the host reads.
+const SEND_BUFFERS: usize = 48;
+
+#[unsafe(link_section = ".buffers")]
+static SEND_MEMORY: RingMemory<SEND_BUFFERS> = RingMemory::new();
+#[unsafe(link_section = ".buffers")]
+static RECEIVE_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
+
 pub struct HostLink {
-    dma: SdioDma,
+    dma: SdioDma<SEND_BUFFERS>,
     /// Sequence number of the next frame we send.
     sequence: u8,
     /// Sequence number the host uses next.
@@ -94,7 +104,7 @@ impl HostLink {
         );
         // Before anything that can fail, so that the host can read why.
         console::publish();
-        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET) }?;
+        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY) }?;
         let control = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
         write(sdiodev::CORECONTROL_OFFSET, control | CORECONTROL_F2_READY);
         tell_host(

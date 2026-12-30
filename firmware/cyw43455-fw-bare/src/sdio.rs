@@ -1,6 +1,6 @@
 //! SDIO Device Core (`0x18004000`, `rev 21`) F2 echo service.
 
-use crate::dma64::{DmaError, Response, RxOutcome, SdioDma};
+use crate::dma64::{DmaError, RING_LEN, Response, RingMemory, RxOutcome, SdioDma};
 use crate::mmio::SDIODEV;
 use core::arch::asm;
 use cyw43455_fw::sdpcm::{self, Channel};
@@ -12,8 +12,13 @@ pub const RX_STATUS_OFFSET: usize = 8;
 /// `corecontrol` bit signalling Function 2 readiness to the host.
 pub const CORECONTROL_F2_READY: u32 = 1 << 2;
 
+#[unsafe(link_section = ".buffers")]
+static SEND_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
+#[unsafe(link_section = ".buffers")]
+static RECEIVE_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
+
 pub struct F2Echo {
-    dma: SdioDma,
+    dma: SdioDma<RING_LEN>,
     tx_seq: u8,
     last_dma_err: bool,
     pub rx_frames: u32,
@@ -35,7 +40,7 @@ impl F2Echo {
             SDIO_BASE + sdiodev::INTSTATUS_OFFSET,
             sdiodev::I_DEVICE_DMA_ACK,
         );
-        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET)? };
+        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY)? };
         let cc = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
         SDIODEV.write32(
             SDIO_BASE + sdiodev::CORECONTROL_OFFSET,

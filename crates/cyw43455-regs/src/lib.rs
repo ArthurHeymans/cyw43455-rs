@@ -315,6 +315,8 @@ register_bitfields! [u32,
         RE OFFSET(0) NUMBITS(1) [],
         RO OFFSET(1) NUMBITS(7) [],
         FM OFFSET(8) NUMBITS(1) [],
+        /// Each frame starts at a descriptor with `SOF` set.
+        SH OFFSET(9) NUMBITS(1) [],
         OC OFFSET(10) NUMBITS(1) [],
         PD OFFSET(11) NUMBITS(1) [],
         AE OFFSET(16) NUMBITS(2) [],
@@ -499,8 +501,13 @@ pub mod tx {
         /// First control word of `D11AcTxh`. Older cores put IMMEDIATE_ACK at bit 0. Here bit
         /// 0 selects a short header format, and the microcode hangs if we set it.
         pub MacTxControlLow [
+            /// Together with AGGREGATE_FALLBACK: the frame may go into an aggregate.
+            AGGREGATE OFFSET(6) NUMBITS(1) [],
             IMMEDIATE_ACK OFFSET(7) NUMBITS(1) [],
+            AGGREGATE_FALLBACK OFFSET(8) NUMBITS(1) [],
             IGNORE_PMQ OFFSET(9) NUMBITS(1) [],
+            /// Stock sets this instead of AUTO_SEQUENCE for QoS data.
+            QOS_DATA OFFSET(10) NUMBITS(1) [],
             AUTO_SEQUENCE OFFSET(11) NUMBITS(1) [],
             START_MSDU OFFSET(14) NUMBITS(1) []
         ],
@@ -521,6 +528,8 @@ pub mod tx {
             VALID OFFSET(0) NUMBITS(1) [],
             /// Why the MAC gave up on the frame without sending it. 0 if it did send it.
             SUPPRESS_REASON OFFSET(4) NUMBITS(4) [],
+            /// How many frames this is about: all of an aggregate, or one.
+            FRAMES OFFSET(8) NUMBITS(7) [],
             ACK_RECEIVED OFFSET(15) NUMBITS(1) [],
             FRAME_ID OFFSET(16) NUMBITS(16) []
         ]
