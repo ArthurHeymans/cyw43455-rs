@@ -52,8 +52,11 @@ pub trait Handler {
     /// Carries out a command. A GET writes its answer to `out`.
     fn command(&mut self, command: &Command, out: &mut [u8]) -> Result<(), CommandError>;
     /// Sends an Ethernet frame.
-    fn transmit(&mut self, frame: &[u8]);
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NoRoom>;
 }
+
+/// The frame must be offered again later.
+pub struct NoRoom;
 
 pub struct HostLink {
     dma: SdioDma,
@@ -72,7 +75,8 @@ pub struct HostLink {
 impl HostLink {
     /// Frames the host may have on the way. Fewer than the receive ring has buffers.
     const WINDOW: u8 = 8;
-    /// The least the host may always send, so that commands get through.
+    /// The least the host may always send, so that commands get through. If it sends data
+    /// instead, that waits, but not for long.
     const WINDOW_FOR_COMMANDS: u8 = 2;
     /// Free buffers to leave for replies and events.
     const RESERVED: usize = 4;
@@ -135,16 +139,21 @@ impl HostLink {
             let Ok(frame) = sdpcm::decode_rx(raw) else {
                 return Response::Malformed;
             };
-            expected = frame.seq.wrapping_add(1);
+            let next = frame.seq.wrapping_add(1);
             if frame.channel != Channel::Control {
-                return match DataHeader::strip(frame.payload) {
+                let response = match DataHeader::strip(frame.payload) {
                     Some(ethernet) if frame.channel == Channel::Data => {
-                        handler.transmit(ethernet);
-                        Response::Done
+                        match handler.transmit(ethernet) {
+                            Ok(()) => Response::Done,
+                            Err(NoRoom) => return Response::Later,
+                        }
                     }
                     _ => Response::Malformed,
                 };
+                expected = next;
+                return response;
             }
+            expected = next;
             let (header, payload) = out.split_at_mut(SDPCM_HDR_LEN);
             bcdc::reply(frame.payload, payload, |command, out| {
                 handler.command(command, out)

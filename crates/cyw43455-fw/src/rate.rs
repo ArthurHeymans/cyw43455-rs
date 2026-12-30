@@ -1,6 +1,8 @@
 //! Transmit rates and the choice between them.
 
 use crate::dot11::{element, find_element};
+use crate::station::Millis;
+use heapless::Vec;
 
 /// The rates we send at. We receive every 802.11b/g rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,77 +107,153 @@ impl Rates {
         })
     }
 
-    fn iter(self) -> impl DoubleEndedIterator<Item = Rate> {
+    fn iter(self) -> impl Iterator<Item = Rate> {
         Rate::ALL
             .into_iter()
             .filter(move |&rate| self.common & 1 << rate as u16 != 0)
     }
 }
 
-/// Picks the rate for data frames: slower after a loss, faster after a run of successes.
+/// The rates to try for one frame, in this order. Repeating a rate has no effect.
+pub type Series = [Rate; 3];
+
+/// How the attempts at one rate of a [`Series`] went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attempts {
+    pub made: u8,
+    pub succeeded: u8,
+}
+
+/// Share of attempts that succeed, in 1/4096.
+type Share = u32;
+const ALL: Share = 4096;
+
 #[derive(Clone, Copy, Debug)]
+struct Record {
+    rate: Rate,
+    /// `None` until we tried it.
+    success: Option<Share>,
+    made: u32,
+    succeeded: u32,
+}
+
+impl Record {
+    /// Folds the attempts since the last time into the average.
+    fn settle(&mut self) {
+        if self.made == 0 {
+            return;
+        }
+        let recent = ALL * self.succeeded / self.made;
+        self.success = Some(match self.success {
+            // One frame lost to a collision says little. A new rate must prove itself faster.
+            Some(old) => (3 * old + recent) / 4,
+            None => recent,
+        });
+        (self.made, self.succeeded) = (0, 0);
+    }
+
+    /// What the rate delivers, in frames per second.
+    fn goodput(&self) -> u32 {
+        const FRAME_BITS: u32 = 1500 * 8;
+        /// Waiting for the medium, preamble and ACK.
+        const OVERHEAD_US: u32 = 150;
+        let airtime_us = OVERHEAD_US + 2 * FRAME_BITS / u32::from(self.rate.units_of_500_kbps());
+        let success = self.success.unwrap_or(0);
+        // Hardly ever working rates only waste time.
+        if success < ALL / 10 {
+            return 0;
+        }
+        1_000_000 / airtime_us * success / ALL
+    }
+}
+
+/// Picks the rates for data frames: measures how often each one works, uses the one that
+/// delivers most, and keeps trying others.
+#[derive(Clone, Debug)]
 pub struct RateControl {
-    rates: Rates,
-    current: Rate,
-    successes: u16,
-    /// Successes before we try a faster rate. Grows each time that fails.
-    patience: u16,
+    /// Slowest first.
+    records: Vec<Record, { Rate::ALL.len() }>,
+    best: usize,
+    /// Slower than `best` and reliable.
+    fallback: usize,
+    frames: u32,
+    next_sample: usize,
+    settled: Millis,
 }
 
 impl RateControl {
-    const PATIENCE_MIN: u16 = 10;
-    const PATIENCE_MAX: u16 = 640;
+    const SETTLE_MS: Millis = 50;
+    const FRAMES_PER_SAMPLE: u32 = 16;
 
     pub fn new(rates: Rates) -> Self {
-        // A cautious start: the first frames set up the link.
-        let current = rates
+        let records: Vec<Record, _> = rates
             .iter()
-            .rfind(|&rate| rate <= Rate::Ofdm12)
-            .unwrap_or(rates.basic);
+            .map(|rate| Record {
+                rate,
+                success: None,
+                made: 0,
+                succeeded: 0,
+            })
+            .collect();
+        // A cautious start: the first frames set up the link.
+        let best = records
+            .iter()
+            .rposition(|record| record.rate <= Rate::Ofdm12)
+            .unwrap_or(0);
         Self {
-            rates,
-            current,
-            successes: 0,
-            patience: Self::PATIENCE_MIN,
+            records,
+            best,
+            fallback: 0,
+            frames: 0,
+            next_sample: 0,
+            settled: 0,
         }
     }
 
-    pub fn rate(&self) -> Rate {
-        self.current
-    }
-
-    fn slower(&self) -> Option<Rate> {
-        self.rates.iter().rfind(|&rate| rate < self.current)
-    }
-
-    /// What to try if the current rate keeps failing.
-    pub fn fallback(&self) -> [Rate; 2] {
-        let slower = self.slower().unwrap_or(self.current);
-        [slower, slower.min(self.rates.basic)]
-    }
-
-    /// Learns from a data frame sent at `rate`. Frames from before a change say nothing about
-    /// the current rate.
-    pub fn report(&mut self, rate: Rate, acknowledged: bool, attempts: u16) {
-        const MANY_ATTEMPTS: u16 = 3;
-        if rate != self.current {
-            return;
+    /// The rates for the next frame.
+    pub fn series(&mut self) -> Series {
+        let [best, fallback, slowest] = [self.best, self.fallback, 0].map(|n| self.records[n].rate);
+        self.frames = self.frames.wrapping_add(1);
+        if !self.frames.is_multiple_of(Self::FRAMES_PER_SAMPLE) {
+            return [best, fallback, slowest];
         }
-        if !acknowledged || attempts >= MANY_ATTEMPTS {
-            if self.successes < Self::PATIENCE_MIN {
-                self.patience = (2 * self.patience).min(Self::PATIENCE_MAX);
+        // Try something else now and then, but not what could not beat the best anyway.
+        self.next_sample = (self.next_sample + 1) % self.records.len();
+        let sample = self
+            .next_sample
+            .max(self.best + 1)
+            .min(self.records.len() - 1);
+        // Two steps up at most, or a bad link would lose too many frames to hopeless rates.
+        let sample = self.records[sample.min(self.best + 2).min(self.records.len() - 1)].rate;
+        [sample, best.min(sample), fallback.min(sample)]
+    }
+
+    /// Learns how a frame went that was sent with `series`.
+    pub fn report(&mut self, series: Series, attempts: [Attempts; 3], now: Millis) {
+        for (rate, attempts) in series.into_iter().zip(attempts) {
+            if let Some(record) = self.records.iter_mut().find(|record| record.rate == rate) {
+                record.made += u32::from(attempts.made);
+                record.succeeded += u32::from(attempts.succeeded);
             }
-            self.successes = 0;
-            self.current = self.slower().unwrap_or(self.current);
-            return;
         }
-        self.successes = self.successes.saturating_add(1);
-        if self.successes >= self.patience
-            && let Some(faster) = self.rates.iter().find(|&rate| rate > self.current)
-        {
-            self.successes = 0;
-            self.current = faster;
+        if now.wrapping_sub(self.settled) >= Self::SETTLE_MS {
+            self.settled = now;
+            self.settle();
         }
+    }
+
+    fn settle(&mut self) {
+        self.records.iter_mut().for_each(Record::settle);
+        let best = (0..self.records.len()).max_by_key(|&n| self.records[n].goodput());
+        // Without any success, go down step by step.
+        self.best = best
+            .filter(|&n| self.records[n].goodput() > 0)
+            .unwrap_or(self.best.saturating_sub(1));
+        let is_reliable = |record: &Record| record.success.is_none_or(|share| share > ALL * 9 / 10);
+        self.fallback = self.records[..self.best]
+            .iter()
+            .rposition(is_reliable)
+            .unwrap_or(0);
     }
 }
 
@@ -186,33 +264,46 @@ mod tests {
     /// Rates of an access point that only allows OFDM: 6, 12 and 24 are basic.
     const OFDM_ONLY: &[u8] = &[1, 8, 0x8C, 18, 0x98, 36, 0xB0, 72, 96, 108];
 
-    #[test]
-    fn follows_the_link() {
-        let mut control = RateControl::new(Rates::from_elements(OFDM_ONLY).unwrap());
-        assert_eq!(control.rate(), Rate::Ofdm12);
-        (0..200).for_each(|_| control.report(control.rate(), true, 1));
-        assert_eq!(control.rate(), Rate::Ofdm54);
-        // Of several frames lost at one rate, only the first one counts.
-        (0..5).for_each(|_| control.report(Rate::Ofdm54, false, 7));
-        assert_eq!(control.rate(), Rate::Ofdm48);
-        (0..20).for_each(|_| control.report(control.rate(), false, 7));
-        assert_eq!(control.rate(), Rate::Ofdm6);
+    /// Sends frames over a link where `success` gives the share of attempts that work, in
+    /// percent, with several frames on the way at any time. Returns the last best rate and how
+    /// many of the last 1000 frames were lost.
+    fn run(control: &mut RateControl, success: fn(Rate) -> u32) -> (Rate, usize) {
+        let mut queue: Vec<Series, 14> = Vec::new();
+        let mut dice = 1u32;
+        let mut lost = 0;
+        for n in 0..5000u32 {
+            let _ = queue.push(control.series());
+            if queue.len() < 14 {
+                continue;
+            }
+            let series = queue.remove(0);
+            let mut attempts = [Attempts::default(); 3];
+            let arrived = series.iter().zip(&mut attempts).any(|(&rate, attempts)| {
+                (0..2).any(|_| {
+                    dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let works = (dice >> 16) % 100 < success(rate);
+                    attempts.made += 1;
+                    attempts.succeeded += u8::from(works);
+                    works
+                })
+            });
+            lost += usize::from(!arrived && n >= 4000);
+            control.report(series, attempts, n);
+        }
+        (control.records[control.best].rate, lost)
     }
 
-    /// A link that carries up to 24 Mbps, with several frames on the way at any time.
     #[test]
-    fn rarely_tries_what_does_not_work() {
-        let mut control = RateControl::new(Rates::from_elements(OFDM_ONLY).unwrap());
-        let mut queue = [control.rate(); 14];
-        let lost = (0..5000)
-            .filter(|n| {
-                let sent = core::mem::replace(&mut queue[n % 14], control.rate());
-                let works = sent <= Rate::Ofdm24;
-                control.report(sent, works, if works { 1 } else { 7 });
-                !works
-            })
-            .count();
-        assert!(lost < 250, "{lost}");
+    fn finds_the_fastest_rate_that_works() {
+        let rates = Rates::from_elements(OFDM_ONLY).unwrap();
+        let mut control = RateControl::new(rates);
+        // Collisions happen at any rate and are no reason to slow down.
+        assert_eq!(run(&mut control, |_| 85).0, Rate::Ofdm54);
+        let weak = |rate| if rate <= Rate::Ofdm24 { 95 } else { 5 };
+        let (best, lost) = run(&mut control, weak);
+        assert_eq!(best, Rate::Ofdm24);
+        assert!(lost < 5, "{lost}");
+        assert_eq!(run(&mut control, |_| 95).0, Rate::Ofdm54);
     }
 
     #[test]

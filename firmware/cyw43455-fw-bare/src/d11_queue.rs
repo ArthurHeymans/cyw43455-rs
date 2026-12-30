@@ -8,7 +8,7 @@ use crate::dma64::{BUF_SIZE, Channel, Disabled, DmaError, Enabled, RING_LEN, Rin
 use crate::mmio::dmb;
 use core::{ptr, slice};
 use cyw43455_fw::keys::Seal;
-use cyw43455_fw::rate::Rate;
+use cyw43455_fw::rate::Series;
 use cyw43455_fw::tx::{FrameId, TxFrame};
 use heapless::Deque;
 
@@ -160,8 +160,8 @@ pub struct TxQueue {
     next: usize,
     /// Tells frames apart in their TX status.
     sequence: u16,
-    /// Frames without a TX status yet, oldest first, and the rate of those that carry data.
-    in_flight: Deque<(FrameId, Option<Rate>), { Self::CAPACITY }>,
+    /// Frames without a TX status yet, oldest first, and the rates of those that carry data.
+    in_flight: Deque<(FrameId, Option<Series>), { Self::CAPACITY }>,
     /// Whether new frames wait in the ring until [`Self::release`].
     held: bool,
 }
@@ -219,7 +219,7 @@ impl TxQueue {
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
     }
 
-    /// Queues a frame. Data frames, for which `is_data` is set, report their rate when they are
+    /// Queues a frame. Data frames, for which `is_data` is set, report their rates when they are
     /// done.
     pub fn send(&mut self, frame: &TxFrame, is_data: bool) -> Result<(), TxQueueError> {
         if self.room() == 0 {
@@ -235,7 +235,7 @@ impl TxQueue {
         // There is room, as checked above.
         let _ = self
             .in_flight
-            .push_back((id, is_data.then_some(frame.rate)));
+            .push_back((id, is_data.then_some(frame.rates)));
         self.ring.post_tx_desc(self.next, len);
         self.next = (self.next + 1) % RING_LEN;
         if !self.held {
@@ -245,8 +245,8 @@ impl TxQueue {
     }
 
     /// Notes that a frame is done, together with older ones whose status got lost. Returns its
-    /// rate if it carried data.
-    pub fn complete(&mut self, id: FrameId) -> Option<Rate> {
+    /// rates if it carried data.
+    pub fn complete(&mut self, id: FrameId) -> Option<Series> {
         if !self.in_flight.iter().any(|&(other, _)| other == id) {
             return None;
         }

@@ -4,7 +4,7 @@ use crate::boot::read_pmccntr;
 use crate::d11::{CYCLES_PER_US, delay_us};
 use crate::d11_queue::{Received, TxQueueError};
 use crate::dma64::{RING_LEN, SendError};
-use crate::host::HostLink;
+use crate::host::{HostLink, NoRoom};
 use crate::log;
 use crate::radio::{Addresses, Radio};
 use cyw43455_fw::bcdc::CommandError;
@@ -174,9 +174,9 @@ impl Link {
         let [.., high, low] = encapsulation;
         let kind = [high, low];
         // The start of a link is worth the slowest rate.
-        let rate = match kind == dot11::EAPOL {
-            true => self.ap.rates.basic,
-            false => self.rate.rate(),
+        let rates = match kind == dot11::EAPOL {
+            true => [self.ap.rates.basic; 3],
+            false => self.rate.series(),
         };
         let envelope = self.port.envelope(kind)?;
         let sealed = matches!(envelope, Envelope::Sealed(_));
@@ -190,11 +190,7 @@ impl Link {
         let frame = TxFrame {
             header,
             body: &[ccmp, &encapsulation, payload],
-            rate,
-            fallback: match kind == dot11::EAPOL {
-                true => [rate; 2],
-                false => self.rate.fallback(),
-            },
+            rates,
             channel: self.ap.channel,
             sealed,
         };
@@ -360,8 +356,7 @@ impl Mac {
                     let sent = radio.send(&TxFrame {
                         header: frame.header,
                         body: &[&frame.body],
-                        rate: frame.rate,
-                        fallback: [frame.rate; 2],
+                        rates: [frame.rate; 3],
                         channel: frame.channel,
                         sealed: false,
                     });
@@ -472,16 +467,18 @@ impl Mac {
         }
     }
 
-    /// Sends an Ethernet frame of the host to the access point.
-    pub fn transmit(&mut self, ethernet: &[u8]) {
+    /// Sends an Ethernet frame of the host to the access point. `Err` if there is no room now.
+    pub fn transmit(&mut self, ethernet: &[u8]) -> Result<(), NoRoom> {
         let (Some(radio), Some(link)) = (&mut self.radio, &mut self.link) else {
-            return;
+            return Ok(());
         };
-        match link.send(ethernet, self.station.address(), radio) {
-            // The host may always send a little more than there is room for: see `HostLink`.
-            None | Some(Ok(()) | Err(TxQueueError::Full)) => {}
-            Some(Err(error)) => log!("mac: dropped a frame: {error:?}"),
+        if radio.queue().room() == 0 {
+            return Err(NoRoom);
         }
+        if let Some(Err(error)) = link.send(ethernet, self.station.address(), radio) {
+            log!("mac: dropped a frame: {error:?}");
+        }
+        Ok(())
     }
 
     /// Does what is due now.
@@ -554,13 +551,13 @@ impl Mac {
         for _ in 0..RING_LEN {
             let Some(radio) = &mut self.radio else { return };
             match radio.take_tx_status() {
-                Ok(Some((status, rate))) => {
+                Ok(Some((status, series))) => {
                     self.progress = self.now;
-                    if let (Some(link), Some(rate), TxOutcome::Acked | TxOutcome::NotAcked) =
-                        (&mut self.link, rate, status.outcome)
+                    if let (Some(link), Some(series), TxOutcome::Acked | TxOutcome::NotAcked) =
+                        (&mut self.link, series, status.outcome)
                     {
-                        let acked = status.outcome == TxOutcome::Acked;
-                        link.rate.report(rate, acked, status.attempts);
+                        let attempts = status.attempts(series);
+                        link.rate.report(series, attempts, self.now);
                     }
                 }
                 Ok(None) => return,

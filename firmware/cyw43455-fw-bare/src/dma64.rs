@@ -83,6 +83,8 @@ pub enum Response {
     Reply(usize),
     /// Handled, no answer.
     Done,
+    /// Not handled. Offer the frame again next time.
+    Later,
     Malformed,
 }
 
@@ -623,10 +625,14 @@ impl SdioDma {
             core::slice::from_raw_parts_mut(self.tx_ring.buf_addr(tx_idx) as *mut u8, BUF_SIZE)
         };
         let response = f(rx_slice, tx_slice);
+        if matches!(response, Response::Later) {
+            return RxOutcome::Empty;
+        }
         self.repost_rx(rx_idx);
         match response {
             Response::Reply(len) if self.commit_tx(len).is_ok() => RxOutcome::Sent,
             Response::Done => RxOutcome::Handled,
+            Response::Later => RxOutcome::Empty,
             Response::Reply(_) | Response::Malformed => RxOutcome::RxError,
         }
     }

@@ -7,7 +7,7 @@ use cyw43455_fw::bcdc::{Command, CommandError};
 use cyw43455_fw::control::{Control, RevisionInfo};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::scan::Channel;
-use cyw43455_fw_bare::host::{self, Handler, HostLink};
+use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
 use cyw43455_fw_bare::radio::{Addresses, Radio};
 use cyw43455_fw_bare::{boot, d11, halt_always, log};
@@ -77,8 +77,8 @@ impl Handler for Firmware {
         result
     }
 
-    fn transmit(&mut self, frame: &[u8]) {
-        self.mac.transmit(frame);
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NoRoom> {
+        self.mac.transmit(frame)
     }
 }
 

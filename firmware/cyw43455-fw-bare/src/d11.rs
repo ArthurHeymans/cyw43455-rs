@@ -924,7 +924,8 @@ impl D11Core<Suspended> {
         }
         // `0x001C_15F4` sets these two once the FIFOs are configured.
         let mc = D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
-            | (MacControl::INFRA::SET + MacControl::DISCARD_PMQ::SET).value;
+            | (MacControl::INFRA::SET + MacControl::DISCARD_PMQ::SET + MacControl::GMODE::SET)
+                .value;
         D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
         // Stock 7.45.265 RX-path defaults from a live snapshot.
         D11.write16(D11_BASE + 0x500, 0x4000);
@@ -1054,7 +1055,8 @@ impl D11Core<Suspended> {
             + MacControl::INFRA::SET
             + MacControl::BCNS_PROMISC::SET
             + MacControl::WAKE::SET
-            + MacControl::DISCARD_PMQ::SET)
+            + MacControl::DISCARD_PMQ::SET
+            + MacControl::GMODE::SET)
             .value;
         D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
         D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
@@ -1130,6 +1132,40 @@ impl D11Core<RxEnabled> {
 
 /// These work in any state once the microcode runs.
 impl<S> D11Core<S> {
+    /// Sets how long stations wait before they send: short slots if everyone in the network
+    /// knows them, and the default access parameters of the four queues.
+    pub fn set_access_timing(&mut self, short_slots: bool) {
+        const SLOT_TIME: usize = 0x684;
+        const SHM_SLOT_TIME: u32 = 0x10;
+        /// Slot time in the register, in units of its own, and in microseconds.
+        const SHORT: (u16, u16) = (0x0207, 9);
+        const LONG: (u16, u16) = (0x0212, 20);
+        const SHM_QUEUES: u32 = 0x240;
+        const QUEUE_LEN: u32 = 0x20;
+        /// Tells the microcode to take over new values.
+        const CHANGED: u16 = 0x100;
+        /// For background, best effort, video and voice: smallest and largest contention window,
+        /// slots to wait, and how long to keep the medium (32 us units). From stock.
+        const QUEUES: [[u16; 4]; 4] = [
+            [15, 1023, 7, 0],
+            [15, 1023, 3, 0],
+            [7, 15, 2, 94],
+            [3, 7, 2, 47],
+        ];
+
+        let (register, slot_us) = if short_slots { SHORT } else { LONG };
+        D11.write16(D11_BASE + SLOT_TIME, register);
+        self.write_shm16_checked(SHM_SLOT_TIME, slot_us);
+        for (base, [min, max, slots, burst]) in
+            (SHM_QUEUES..).step_by(QUEUE_LEN as usize).zip(QUEUES)
+        {
+            let values = [32 * burst, min, max, min, slots, 0, slots, CHANGED];
+            for (offset, value) in (base..).step_by(2).zip(values) {
+                self.write_shm16_checked(offset, value);
+            }
+        }
+    }
+
     /// Loads a key, or removes it. `peer` is who sends with the pairwise key.
     ///
     /// Layout from a snapshot of stock with a WPA2 link.

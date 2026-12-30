@@ -505,7 +505,7 @@ pub mod tx {
             START_MSDU OFFSET(14) NUMBITS(1) []
         ],
         pub MacTxControlHigh [
-            /// The TX status reports one attempt count instead of one per rate.
+            /// The TX status has one attempt count instead of attempts and successes per rate.
             SINGLE_ATTEMPT_COUNT OFFSET(1) NUMBITS(1) []
         ],
         /// `TxFrameID` of the TX header, returned in the TX status.
@@ -523,10 +523,6 @@ pub mod tx {
             SUPPRESS_REASON OFFSET(4) NUMBITS(4) [],
             ACK_RECEIVED OFFSET(15) NUMBITS(1) [],
             FRAME_ID OFFSET(16) NUMBITS(16) []
-        ],
-        pub TxStatusWord2 [
-            /// Valid with `MacTxControlHigh::SINGLE_ATTEMPT_COUNT`.
-            ATTEMPTS OFFSET(0) NUMBITS(16) []
         ]
     ];
 }

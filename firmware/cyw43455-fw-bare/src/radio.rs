@@ -5,7 +5,7 @@ use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::phy::{self, PhyError};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
-use cyw43455_fw::rate::Rate;
+use cyw43455_fw::rate::Series;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::tx::{TxFrame, TxStatus};
 
@@ -53,6 +53,7 @@ impl Radio {
         core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, channel.chanspec());
         core.set_station_address(addresses.station);
         core.set_access_point(addresses.access_point);
+        core.set_access_timing(true);
         Ok(core.enable_rx())
     }
 
@@ -103,8 +104,8 @@ impl Radio {
         self.tx.send(frame, false)
     }
 
-    /// The next frame that is done, and its rate if it carried data.
-    pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<Rate>)>, D11Error> {
+    /// The next frame that is done, and its rates if it carried data.
+    pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<Series>)>, D11Error> {
         let status = self.core.take_tx_status()?;
         Ok(status.map(|status| (status, self.tx.complete(status.frame_id))))
     }

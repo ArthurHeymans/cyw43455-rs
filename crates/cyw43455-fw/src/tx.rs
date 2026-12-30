@@ -6,12 +6,11 @@
 
 use crate::dot11::{Header, is_group};
 use crate::keys::MIC_LEN;
-use crate::rate::Rate;
+use crate::rate::{Attempts, Rate, Series};
 use crate::scan::Channel;
 use core::num::NonZeroU8;
-use cyw43455_regs::tx::{
-    MacTxControlHigh, MacTxControlLow, TxFrameId, TxStatusWord0, TxStatusWord2,
-};
+use cyw43455_regs::tx::{MacTxControlHigh, MacTxControlLow, TxFrameId, TxStatusWord0};
+use heapless::Vec;
 use tock_registers::LocalRegisterCopy;
 use zerocopy::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -127,14 +126,16 @@ pub enum TxOutcome {
 pub struct TxStatus {
     pub frame_id: FrameId,
     pub outcome: TxOutcome,
-    pub attempts: u16,
+    /// Attempts and successes, or only attempts for a frame with a single rate.
+    counts: [u8; 8],
 }
 
 impl TxStatus {
     /// Decodes the first of the two 4-word packages the TX status FIFO holds per frame.
     pub fn from_package(words: [u32; 4]) -> Self {
         let w0 = LocalRegisterCopy::<u32, TxStatusWord0::Register>::new(words[0]);
-        let w2 = LocalRegisterCopy::<u32, TxStatusWord2::Register>::new(words[2]);
+        let [a, b, c, d] = words[2].to_le_bytes();
+        let [e, f, g, h] = words[3].to_le_bytes();
         let reason = NonZeroU8::new(w0.read(TxStatusWord0::SUPPRESS_REASON) as u8);
         Self {
             frame_id: FrameId(w0.read(TxStatusWord0::FRAME_ID) as u16),
@@ -143,8 +144,28 @@ impl TxStatus {
                 None if w0.is_set(TxStatusWord0::ACK_RECEIVED) => TxOutcome::Acked,
                 None => TxOutcome::NotAcked,
             },
-            attempts: w2.read(TxStatusWord2::ATTEMPTS) as u16,
+            counts: [a, b, c, d, e, f, g, h],
         }
+    }
+
+    /// How the frame went, which was sent with `series`.
+    pub fn attempts(&self, series: Series) -> [Attempts; 3] {
+        let mut out = [Attempts::default(); 3];
+        let mut used = 0;
+        for n in 0..series.len() {
+            if n > 0 && series[n] == series[n - 1] {
+                continue;
+            }
+            out[n] = Attempts {
+                made: self.counts[2 * used],
+                succeeded: self.counts[2 * used + 1],
+            };
+            used += 1;
+        }
+        if used == 1 {
+            out[0].succeeded = u8::from(self.outcome == TxOutcome::Acked);
+        }
+        out
     }
 }
 
@@ -183,21 +204,34 @@ pub struct TxFrame<'a> {
     pub header: Header,
     /// What follows the header, in pieces.
     pub body: &'a [&'a [u8]],
-    pub rate: Rate,
-    /// Slower rates for when the first one keeps failing, fastest first. The same rate again
-    /// does nothing.
-    pub fallback: [Rate; 2],
+    pub rates: Series,
     pub channel: Channel,
     /// Whether the hardware encrypts the body after its CCMP header and adds the check value.
     pub sealed: bool,
 }
 
 impl TxFrame<'_> {
+    /// The rates in the order the hardware tries them.
+    fn distinct_rates(&self) -> Vec<Rate, 3> {
+        let mut rates = Vec::new();
+        for rate in self.rates {
+            if rates.last() != Some(&rate) {
+                // At most three.
+                let _ = rates.push(rate);
+            }
+        }
+        rates
+    }
+
     fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
         // Only one station can answer.
         let ack = match is_group(self.header.receiver) {
             true => MacTxControlLow::IMMEDIATE_ACK::CLEAR,
             false => MacTxControlLow::IMMEDIATE_ACK::SET,
+        };
+        let attempt_count = match self.distinct_rates().len() {
+            1 => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET,
+            _ => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::CLEAR,
         };
         let control = MacTxControlLow::IGNORE_PMQ::SET
             + MacTxControlLow::AUTO_SEQUENCE::SET
@@ -206,7 +240,7 @@ impl TxFrame<'_> {
         let mut header = D11AcTxh {
             pkt_info: D11AcTxhPkt {
                 mac_tx_control_low: U16::new(control.value),
-                mac_tx_control_high: U16::new(MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET.value),
+                mac_tx_control_high: U16::new(attempt_count.value),
                 chanspec: U16::new(self.channel.chanspec()),
                 iv_offset: size_of::<Header>() as u8,
                 frame_len: U16::new(air_len),
@@ -223,14 +257,7 @@ impl TxFrame<'_> {
             },
             ..Default::default()
         };
-        let [second, third] = self.fallback;
-        let mut rates = heapless::Vec::<Rate, 3>::new();
-        for rate in [self.rate, second, third] {
-            if rates.last().is_none_or(|&last| rate < last) {
-                // At most three.
-                let _ = rates.push(rate);
-            }
-        }
+        let rates = self.distinct_rates();
         for (info, &rate) in header.rate_info.iter_mut().zip(&rates) {
             /// The hardware looks no further.
             const LAST_RATE: u16 = 0x0020;
@@ -257,7 +284,7 @@ impl TxFrame<'_> {
         let frame_len = size_of::<Header>() + body_len;
         let mut header = self.header;
         if !is_group(header.receiver) {
-            header.duration = U16::new(self.rate.ack_duration_us());
+            header.duration = U16::new(self.rates[0].ack_duration_us());
         }
         let total = D11AC_FULL_TXH_LEN + frame_len;
         let mut rest = out.get_mut(..total).ok_or(FrameTooLong)?;
@@ -310,8 +337,7 @@ mod tests {
             let frame = TxFrame {
                 header: Header::management(kind, [2; 6], receiver),
                 body: &[&body[..usize::from(air_len) - size_of::<Header>() - FCS_LEN]],
-                rate,
-                fallback: [rate; 2],
+                rates: [rate; 3],
                 channel: Channel::new(1).unwrap(),
                 sealed: false,
             };
@@ -323,24 +349,37 @@ mod tests {
         }
     }
 
-    /// Status words read on a Pi 5: a broadcast, a unicast frame the AP acknowledged, and
-    /// a unicast frame nobody answered.
+    /// Status words read on a Pi 5: a unicast frame the access point acknowledged, one nobody
+    /// answered at a single rate, and one nobody answered at 54, 24 and 6 Mbps.
     #[test]
     fn decodes_captured_tx_status() {
-        let status = |sequence, outcome, attempts| TxStatus {
-            frame_id: FrameId::new(TxFifo::Background, sequence),
-            outcome,
-            attempts,
-        };
-        for (words, expected) in [
-            ([0x0020_0103, 1, 1, 0], status(1, TxOutcome::NotAcked, 1)),
+        let single = [Rate::Ofdm6; 3];
+        let several = [Rate::Ofdm54, Rate::Ofdm24, Rate::Ofdm6];
+        let tried = |made, succeeded| Attempts { made, succeeded };
+        let none = Attempts::default();
+        for (words, series, outcome, attempts) in [
             (
-                [0x0040_8103, 2, 0x0001_0001, 0],
-                status(2, TxOutcome::Acked, 1),
+                [0x0040_8103, 2, 1, 0],
+                single,
+                TxOutcome::Acked,
+                [tried(1, 1), none, none],
             ),
-            ([0x0040_0103, 2, 7, 0], status(2, TxOutcome::NotAcked, 7)),
+            (
+                [0x0040_0103, 2, 7, 0],
+                single,
+                TxOutcome::NotAcked,
+                [tried(7, 0), none, none],
+            ),
+            (
+                [0x0083_0103, 5, 0x0001_0003, 3],
+                several,
+                TxOutcome::NotAcked,
+                [tried(3, 0), tried(1, 0), tried(3, 0)],
+            ),
         ] {
-            assert_eq!(TxStatus::from_package(words), expected);
+            let status = TxStatus::from_package(words);
+            assert_eq!(status.outcome, outcome);
+            assert_eq!(status.attempts(series), attempts);
         }
     }
 }

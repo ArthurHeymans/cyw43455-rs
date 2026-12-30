@@ -80,8 +80,7 @@ fn exchange(
             &TxFrame {
                 header: Header::management(Kind::ProbeRequest, STATION, destination),
                 body: &[ELEMENTS],
-                rate,
-                fallback: [rate; 2],
+                rates: [rate; 3],
                 channel: ap.channel,
                 sealed: false,
             },
@@ -106,8 +105,10 @@ fn exchange(
                 break;
             };
             report.completed += 1;
-            report.attempts += u32::from(status.attempts);
-            let rate = tx.complete(status.frame_id);
+            let series = tx.complete(status.frame_id);
+            let rate = series.map(|[rate, ..]| rate);
+            let tries = status.attempts(series.unwrap_or([Rate::Dsss1; 3]));
+            report.attempts += u32::from(tries[0].made);
             let slot = unacked
                 .iter_mut()
                 .find(|slot| slot.is_some() && **slot == rate);
