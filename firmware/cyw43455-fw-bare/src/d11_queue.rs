@@ -18,10 +18,9 @@ const RX_BUF_BASE: usize = 0x0024_6000;
 const TX_BUF_BASE: usize = 0x0024_E000;
 
 /// Bytes of receive status the hardware puts in front of each frame.
-pub const RX_STATUS_LEN: usize = 38;
-/// The 802.11 header follows the receive status and a 6-byte PLCP header. This includes the
-/// padding most frames have.
-const PADDED_FRAME_OFFSET: usize = RX_STATUS_LEN + 6;
+pub const RX_STATUS_LEN: usize = 36;
+/// Receive offset stock sets in the DMA channel. Not the same as the length above.
+const RX_DMA_OFFSET: usize = 38;
 
 const _: () = {
     assert!(RX_BUF_BASE + RING_LEN * BUF_SIZE <= TX_BUF_BASE);
@@ -44,10 +43,13 @@ impl<'a> Received<'a> {
         /// Two bytes in front of the PLCP header align the payload. Frames whose header is not a
         /// multiple of four long, such as QoS data, come without.
         const PADDED: u8 = 1 << 2;
+        const PADDING_LEN: usize = 2;
+        const PLCP_LEN: usize = 6;
         const FCS_LEN: usize = 4;
 
         let status = *buf.get(RX_STATUS_1)?;
-        let start = PADDED_FRAME_OFFSET - if status & PADDED != 0 { 0 } else { 2 };
+        let padding = if status & PADDED != 0 { PADDING_LEN } else { 0 };
+        let start = RX_STATUS_LEN + padding + PLCP_LEN;
         let rssi = i16::from(buf[RSSI] as i8);
         let end = buf.len().checked_sub(FCS_LEN)?;
         let frame = buf.get_mut(start..end)?;
@@ -79,7 +81,7 @@ impl RxQueue {
             unsafe { ptr::write_bytes(ring.buf_addr(idx) as *mut u8, 0, BUF_SIZE) };
             ring.post_rx_desc(idx);
         }
-        let channel = unsafe { disabled.enable_rx(RX_RING_ADDR as u32, RX_STATUS_LEN) }?;
+        let channel = unsafe { disabled.enable_rx(RX_RING_ADDR as u32, RX_DMA_OFFSET) }?;
         unsafe { channel.write_ptr(ring.ptr_offset(RING_LEN - 1)) };
         Ok(Self {
             ring,
@@ -124,6 +126,7 @@ impl RxQueue {
                 return false;
             }
             self.length_missing = false;
+            // The length counts everything after the status, padding included.
             let len = RX_STATUS_LEN + usize::from(frame_len);
             self.oversized = len.saturating_sub(BUF_SIZE);
             if frame_len > 0 && self.oversized == 0 {
