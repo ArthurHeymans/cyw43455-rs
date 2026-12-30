@@ -64,6 +64,9 @@
 #define TEL_OFF_EXC_LR      388u
 #define TEL_OFF_INTSTATUS   412u
 #define TEL_OFF_RX_FRAMES   416u
+/* Frames the firmware can queue: its 16 descriptors, less the gap and the frame it keeps
+ * in case the host could not read it. */
+#define TX_RING_FRAMES 14
 #define TEL_OFF_TX_FRAMES   420u
 #define TEL_OFF_RX_ERRORS   424u
 #define TEL_OFF_EXC_SPSR    712u
@@ -846,8 +849,8 @@ static int run_f2_stress(struct load_ctx *ctx)
 	}
 	pr_info("cyw_load: TEST1 sequential 1024/1024 PASS (ok=%d)\n", ok);
 
-	/* 2) Burst of 15 frames back-to-back without reading, then drain all 15 in order. */
-	for (i = 0; i < 15; i++) {
+	/* 2) Fill the TX ring back-to-back without reading, then drain it in order. */
+	for (i = 0; i < TX_RING_FRAMES; i++) {
 		char msg[32];
 		int mlen = snprintf(msg, sizeof(msg), "burst-%02d-ok", i);
 		err = f2_send_sdpcm(ctx, tx, (u8)(i + 1), 2, (const u8 *)msg, mlen);
@@ -863,7 +866,7 @@ static int run_f2_stress(struct load_ctx *ctx)
 		       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), expected_tx);
 		goto out_dis;
 	}
-	for (i = 0; i < 15; i++) {
+	for (i = 0; i < TX_RING_FRAMES; i++) {
 		char msg[32];
 		int mlen = snprintf(msg, sizeof(msg), "burst-%02d-ok", i);
 		u16 flen = (u16)(12 + mlen);
@@ -875,10 +878,10 @@ static int run_f2_stress(struct load_ctx *ctx)
 			goto out_dis;
 		}
 	}
-	pr_info("cyw_load: TEST2 burst 15/15 PASS\n");
+	pr_info("cyw_load: TEST2 burst %d/%d PASS\n", i, TX_RING_FRAMES);
 
-	/* 2b) Burst of 28 frames (> 15-slot ring) exercising TX backpressure.
-	 * Send all 28 without reading; firmware must fill the 15-slot TX ring and
+	/* 2b) Burst of 28 frames (more than the ring holds) exercising TX backpressure.
+	 * Send all 28 without reading; firmware must fill the TX ring and
 	 * pause cleanly without dropping or overwriting, then drain all 28 in order. */
 	{
 		u32 base_tx = expected_tx;
@@ -892,14 +895,14 @@ static int run_f2_stress(struct load_ctx *ctx)
 			}
 			expected_tx++;
 		}
-		err = f2_wait_tx_count(ctx, base_tx + 15);
+		err = f2_wait_tx_count(ctx, base_tx + TX_RING_FRAMES);
 		if (err) {
 			pr_err("cyw_load: bp initial fill timeout (tx_cnt=%u)\n",
 			       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES));
 			goto out_dis;
 		}
-		pr_info("cyw_load: TEST2b backpressure paused cleanly at tx_cnt=%u (base=%u, +15)\n",
-			get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), base_tx);
+		pr_info("cyw_load: TEST2b backpressure paused cleanly at tx_cnt=%u (base=%u, +%d)\n",
+			get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), base_tx, TX_RING_FRAMES);
 		for (i = 0; i < 28; i++) {
 			char msg[32];
 			int mlen = snprintf(msg, sizeof(msg), "bp-%02d-backpressure", i);

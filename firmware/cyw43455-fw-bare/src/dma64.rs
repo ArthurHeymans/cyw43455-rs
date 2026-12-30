@@ -268,6 +268,8 @@ impl<D: Direction> Channel<D, Enabled> {
 pub struct Ring<const N: usize> {
     desc_base: usize,
     buf_base: usize,
+    /// Buffer that belongs to descriptor 0.
+    first_buf: usize,
 }
 
 impl<const N: usize> Ring<N> {
@@ -277,6 +279,7 @@ impl<const N: usize> Ring<N> {
         Self {
             desc_base,
             buf_base,
+            first_buf: 0,
         }
     }
 
@@ -305,7 +308,7 @@ impl<const N: usize> Ring<N> {
 
     #[inline]
     pub fn buf_addr(&self, idx: usize) -> usize {
-        self.buf_base + (idx % N) * BUF_SIZE
+        self.buf_base + ((idx + self.first_buf) % N) * BUF_SIZE
     }
 
     #[inline]
@@ -449,11 +452,18 @@ impl SdioDma {
         self.rx.has_error() || self.tx.has_error()
     }
 
-    /// Returns `true` if at least one TX descriptor slot is free (`N - 1` max in-flight).
+    /// Whether a frame can be queued. Besides the gap, the frame the host took last stays in
+    /// the ring, in case it could not read it.
     pub fn tx_has_space(&self) -> bool {
-        self.tx_ring
-            .has_space(self.tx_out, self.tx.curr_desc_offset())
-            .unwrap_or(false)
+        self.tx_unread()
+            .is_some_and(|(_, unread)| unread + 2 < RING_LEN)
+    }
+
+    /// First frame the host has not taken, and how many there are. The hardware stays on a
+    /// frame until the host has read or discarded it.
+    fn tx_unread(&self) -> Option<(usize, usize)> {
+        let first = self.tx_ring.idx_from_curr(self.tx.curr_desc_offset())?;
+        Some((first, (self.tx_out + RING_LEN - first) % RING_LEN))
     }
 
     fn repost_rx(&mut self, idx: usize) {
@@ -483,23 +493,34 @@ impl SdioDma {
         self.commit_tx(len.ok_or(SendError::BadLength)?)
     }
 
-    /// Queues the frame the host took last once more, after `patch` has changed it.
-    pub fn resend_last(&mut self, patch: impl FnOnce(&mut [u8])) -> Result<(), SendError> {
-        let next = self
-            .tx_ring
-            .idx_from_curr(self.tx.curr_desc_offset())
-            .ok_or(SendError::Full)?;
-        let last = (next + RING_LEN - 1) % RING_LEN;
-        let len = self.tx_ring.posted_len(last);
-        let from = self.tx_ring.buf_addr(last) as *const u8;
-        self.send(|out| {
-            // `send` never picks this buffer: the one before `next` counts as the free gap.
-            let sent = unsafe { core::slice::from_raw_parts(from, len.min(BUF_SIZE)) };
-            let copy = &mut out[..sent.len()];
-            copy.copy_from_slice(sent);
-            patch(copy);
-            Some(copy.len())
-        })
+    /// Starts the send queue over with the frame the host took last, followed by those it has not
+    /// taken yet. `patch` can change each one first. Returns how many there are.
+    pub fn replay(&mut self, mut patch: impl FnMut(&mut [u8])) -> Result<usize, DmaError> {
+        let (unread, unread_count) = self.tx_unread().ok_or(DmaError::Timeout)?;
+        let taken = (unread + RING_LEN - 1) % RING_LEN;
+        // Before the first frame there is none to go back to.
+        let (first, count) = match self.tx_ring.posted_len(taken) {
+            0 => (unread, unread_count),
+            _ => (taken, unread_count + 1),
+        };
+        let mut lens = [0; RING_LEN];
+        for (n, len) in lens[..count].iter_mut().enumerate() {
+            *len = self.tx_ring.posted_len(first + n);
+        }
+
+        let stopped = unsafe { Channel::<Tx, Disabled>::reset_tx() }?;
+        self.tx_ring.zero_descs();
+        // The hardware starts at descriptor 0 again, so that one gets the oldest frame's buffer.
+        self.tx_ring.first_buf = (self.tx_ring.first_buf + first) % RING_LEN;
+        self.tx = unsafe { stopped.enable_tx(TX_RING_ADDR as u32) }?;
+        for (n, &len) in lens[..count].iter().enumerate() {
+            let buf = self.tx_ring.buf_addr(n) as *mut u8;
+            patch(unsafe { core::slice::from_raw_parts_mut(buf, len) });
+            self.tx_ring.post_tx_desc(n, len);
+        }
+        self.tx_out = count;
+        unsafe { self.tx.write_ptr(self.tx_ring.ptr_offset(count)) };
+        Ok(count)
     }
 
     /// Sends `len` bytes of the buffer that was just filled.

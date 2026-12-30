@@ -216,10 +216,10 @@ pub fn write_header(
     Ok(needed)
 }
 
-/// Changes the sequence number of a finished frame.
-pub fn set_sequence(frame: &mut [u8], seq: u8) {
+/// Changes how far the receiver of a finished frame may send.
+pub fn set_credit(frame: &mut [u8], max_seq: u8) {
     if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(frame) {
-        header.seq = seq;
+        header.max_seq = max_seq;
     }
 }
 

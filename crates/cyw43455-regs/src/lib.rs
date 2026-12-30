@@ -107,6 +107,8 @@ pub mod sdiodev {
     /// The host could not read a frame (`SMB_NAK`), in `intstatus`. It then ignores every frame
     /// until it gets [`HMB_DATA_NAK_HANDLED`].
     pub const I_SMB_NAK: u32 = 1 << 0;
+    /// The host opened or closed Function 2 (`I_IOE2`), in `intstatus`.
+    pub const I_F2_CHANGED: u32 = 1 << 31;
     /// Host-owned mailbox status bits in `intstatus` (`I_HMB_SW0..3`).
     /// Firmware must NEVER write-1-to-clear these bits.
     pub const I_HMB_SW_MASK: u32 = 0x0000_00F0;

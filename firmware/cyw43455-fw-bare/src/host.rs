@@ -1,7 +1,7 @@
 //! The link to `brcmfmac` over SDIO function 2.
 
 use crate::dma64::{DmaError, RxOutcome, SdioDma, SendError};
-use crate::mmio::SDIODEV;
+use crate::mmio::{SDIODEV, dmb};
 use crate::sdio::{CORECONTROL_F2_READY, RX_STATUS_OFFSET, SDIO_BASE};
 use crate::{console, halt_always, log};
 use cyw43455_fw::bcdc::{self, Command, CommandError};
@@ -10,6 +10,8 @@ use cyw43455_regs::sdiodev;
 
 /// Leaves a message in the mailbox. The host picks it up from its interrupt handler.
 pub fn tell_host(message: u32) {
+    // It may refer to memory we just wrote.
+    dmb();
     SDIODEV.write32(SDIO_BASE + sdiodev::TOHOSTMAILBOXDATA_OFFSET, message);
     SDIODEV.write32(
         SDIO_BASE + sdiodev::TOHOSTMAILBOX_OFFSET,
@@ -64,9 +66,13 @@ impl HostLink {
     pub unsafe fn start() -> Result<Self, DmaError> {
         let write = |offset, value| SDIODEV.write32(SDIO_BASE + offset, value);
         write(sdiodev::INTMASK_OFFSET, 0);
-        write(sdiodev::INTSTATUS_OFFSET, sdiodev::I_DEVICE_DMA_ACK);
-        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET) }?;
+        write(
+            sdiodev::INTSTATUS_OFFSET,
+            sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED,
+        );
+        // Before anything that can fail, so that the host can read why.
         console::publish();
+        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET) }?;
         let control = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
         write(sdiodev::CORECONTROL_OFFSET, control | CORECONTROL_F2_READY);
         tell_host(
@@ -84,8 +90,10 @@ impl HostLink {
 
     /// Whether the host has closed the frame channel, which it does before it stops us.
     pub fn has_left(&mut self) -> bool {
+        // The interrupt status also tells if it opened and closed since we last looked.
+        let status = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
         let open = is_open();
-        self.opened |= open;
+        self.opened |= open || status & sdiodev::I_F2_CHANGED != 0;
         self.opened && !open
     }
 
@@ -127,13 +135,10 @@ impl HostLink {
 
     /// Sends the frame the host could not read again, and asks it to go on reading.
     fn recover_failed_read(&mut self) {
-        let sequence = self.sequence;
-        let resent = self
-            .dma
-            .resend_last(|frame| sdpcm::set_sequence(frame, sequence));
-        log!("host: failed to read a frame, resent: {resent:?}");
-        if resent.is_ok() {
-            self.sequence = self.sequence.wrapping_add(1);
+        let credit = self.credit;
+        match self.dma.replay(|frame| sdpcm::set_credit(frame, credit)) {
+            Ok(count) => log!("host: could not read a frame, sent {count} again"),
+            Err(_) => halt_always!(0xD003),
         }
         // The host looks for frames when it gets this.
         tell_host(sdiodev::HMB_DATA_NAK_HANDLED);
