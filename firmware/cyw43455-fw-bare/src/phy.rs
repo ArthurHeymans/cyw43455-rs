@@ -568,8 +568,8 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> Result<([u32; 3], TxFilterCodes), PhyErro
     phy.write_table_u8(0x0B, 0x60, &phy_tables::T0B_20_CLIP);
     phy.write_table_u8(0x44, 0x08, &phy_tables::T44_08_LNA1);
     phy.write_table_u8(0x45, 0x08, &phy_tables::T45_08_IDX);
-    phy.write_table_u8(0x44, 0x10, &phy_tables::T44_08_LNA1);
-    phy.write_table_u8(0x45, 0x10, &phy_tables::T45_08_IDX);
+    phy.write_table_u8(0x44, 0x10, &phy_tables::T44_10_LNA2);
+    phy.write_table_u8(0x45, 0x10, &phy_tables::T45_10_IDX);
     phy.write_table_u8(0x44, 0x20, &phy_tables::T44_20_GAIN);
     phy.write_table_u8(0x45, 0x20, &phy_tables::T45_20_IDX);
     phy.write_table_u8(0x45, 0x73, &[2]);
@@ -933,6 +933,9 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
             Op::Phy(reg, value) => phy.write_phy(reg, value),
             Op::Radio(reg, value) => phy.write_radio(reg, value),
         }
+    }
+    for &(table, offset, values) in phy_setup::RECEIVE_TABLES_2G {
+        phy.write_table_u16(table, offset, values);
     }
 }
 
