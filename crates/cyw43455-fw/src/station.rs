@@ -87,15 +87,16 @@ pub struct ManagementFrame {
 }
 
 /// What we can do with 802.11n: receive aggregates of up to 64 KB with frames 4 us apart, one
-/// stream, 20 MHz, short guard intervals.
+/// stream, 20 MHz, short guard intervals, LDPC coding.
 const HT_CAPABILITIES: [u8; 28] = {
+    const LDPC: u8 = 1 << 0;
     const SHORT_GUARD_20_MHZ: u8 = 1 << 5;
     const AGGREGATE_LEN_64_KB: u8 = 3;
     const SPACING_4_US: u8 = 5 << 2;
     let mut element = [0; 28];
     element[0] = element::HT_CAPABILITIES;
     element[1] = 26;
-    element[2] = SHORT_GUARD_20_MHZ;
+    element[2] = LDPC | SHORT_GUARD_20_MHZ;
     element[4] = AGGREGATE_LEN_64_KB | SPACING_4_US;
     // The eight schemes of one stream.
     element[5] = 0xFF;
@@ -376,7 +377,7 @@ impl Station {
             }
         }
         let _ = elements.extend_from_slice(&self.security);
-        if ap.rates.ht {
+        if ap.rates.ht.is_some() {
             let _ = elements.extend_from_slice(&HT_CAPABILITIES);
         }
         if ap.qos {

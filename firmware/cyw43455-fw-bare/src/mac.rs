@@ -250,7 +250,7 @@ impl Link {
                 const REFUSED: u16 = 37;
                 /// What stock agrees to.
                 const RECEIVE_WINDOW: u16 = 32;
-                let is_ours = self.ap.rates.ht && stream == STREAM;
+                let is_ours = self.ap.rates.ht.is_some() && stream == STREAM;
                 if is_ours {
                     self.receiving = Some(Session::new(stream, start));
                 }
@@ -296,7 +296,7 @@ impl Link {
         const PATIENCE_MS: Millis = 1000;
         const TRIES: u8 = 3;
         let tries = match self.sending {
-            Sending::Single if self.ap.rates.ht && self.port.is_open() => 0,
+            Sending::Single if self.ap.rates.ht.is_some() && self.port.is_open() => 0,
             Sending::Asked(tries, since) if now.wrapping_sub(since) >= PATIENCE_MS => tries,
             _ => return None,
         };

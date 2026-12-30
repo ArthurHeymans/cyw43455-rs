@@ -7,7 +7,7 @@
 use crate::aggregation::WINDOW;
 use crate::dot11::{Header, Kind, is_group};
 use crate::keys::MIC_LEN;
-use crate::rate::{Attempts, Rate, Series};
+use crate::rate::{Attempts, Coding, Rate, Series};
 use crate::scan::Channel;
 use core::num::NonZeroU8;
 use cyw43455_regs::tx::{MacTxControlHigh, MacTxControlLow, TxFrameId, TxStatusWord0};
@@ -185,7 +185,7 @@ impl TxStatus {
 fn phy_control(rate: Rate) -> [U16; 3] {
     match rate {
         Rate::Dsss1 => [0x0044, 0x0008, 0],
-        Rate::Ht(mcs) => [0x0046, 0, u16::from(mcs.number())],
+        Rate::Ht(mcs, _) => [0x0046, 0, u16::from(mcs.number())],
         _ => [0x0045, 0, 0],
     }
     .map(U16::new)
@@ -195,11 +195,16 @@ fn phy_control(rate: Rate) -> [U16; 3] {
 /// length of an aggregate.
 fn plcp(rate: Rate, air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
     let [lo, hi] = air_len.to_le_bytes();
-    if let Rate::Ht(mcs) = rate {
+    if let Rate::Ht(mcs, coding) = rate {
         /// Smoothing recommended, not a sounding frame, a reserved bit that is one, and short
         /// guard intervals.
         const HT_FLAGS: u8 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 7;
-        return [mcs.number(), lo, hi, HT_FLAGS, 0, 0];
+        const LDPC: u8 = 1 << 6;
+        let flags = match coding {
+            Coding::Convolutional => HT_FLAGS,
+            Coding::Ldpc => HT_FLAGS | LDPC,
+        };
+        return [mcs.number(), lo, hi, flags, 0, 0];
     }
     match rate.ofdm_signal() {
         None => {
@@ -455,7 +460,7 @@ mod tests {
     #[test]
     fn aggregate_header_matches_stock_capture() {
         let stock = D11AcTxh::ref_from_bytes(&STOCK_AGGREGATE[D11AC_TX_PREFIX_LEN..]).unwrap();
-        let mut rates = Mcs::all().map(Rate::Ht);
+        let mut rates = Mcs::all().map(|mcs| Rate::Ht(mcs, Coding::Ldpc));
         let frame = TxFrame {
             header: Header {
                 flags: flags::TO_NETWORK | flags::PROTECTED,
@@ -485,11 +490,8 @@ mod tests {
         assert_eq!(ours.phy_tx_control_word0, stock.phy_tx_control_word0);
         assert_eq!(ours.phy_tx_control_word2, stock.phy_tx_control_word2);
         assert_eq!(ours.tx_rate, stock.tx_rate);
-        // Stock uses LDPC coding (bit 6), and the hardware fills in the length.
-        assert_eq!(
-            (ours.plcp[0], ours.plcp[3] | 1 << 6),
-            (stock.plcp[0], stock.plcp[3])
-        );
+        // The hardware fills in the length.
+        assert_eq!((ours.plcp[0], ours.plcp[3]), (stock.plcp[0], stock.plcp[3]));
     }
 
     /// Status words read on a Pi 5: a unicast frame the access point acknowledged, one nobody

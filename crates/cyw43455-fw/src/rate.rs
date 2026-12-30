@@ -19,7 +19,16 @@ pub enum Rate {
     Ofdm54,
     /// 802.11n in a 20 MHz channel with one stream and short guard intervals: 7.2 to
     /// 72.2 Mbps.
-    Ht(Mcs),
+    Ht(Mcs, Coding),
+}
+
+/// How 802.11n protects data against errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Coding {
+    /// Every receiver knows it.
+    Convolutional,
+    /// Works with a weaker signal.
+    Ldpc,
 }
 
 /// Modulation and coding scheme of 802.11n, 0 to 7.
@@ -64,14 +73,14 @@ impl Rate {
             Self::Ofdm48 => 96,
             Self::Ofdm54 => 108,
             // Rounded like stock does.
-            Self::Ht(Mcs(mcs)) => [14, 28, 43, 57, 86, 115, 130, 144][mcs as usize],
+            Self::Ht(Mcs(mcs), _) => [14, 28, 43, 57, 86, 115, 130, 144][mcs as usize],
         }
     }
 
     /// RATE field of the OFDM SIGNAL symbol.
     pub(crate) const fn ofdm_signal(self) -> Option<u8> {
         Some(match self {
-            Self::Dsss1 | Self::Ht(_) => return None,
+            Self::Dsss1 | Self::Ht(..) => return None,
             Self::Ofdm6 => 0xB,
             Self::Ofdm9 => 0xF,
             Self::Ofdm12 => 0xA,
@@ -88,7 +97,7 @@ impl Rate {
         match self {
             Self::Dsss1 => 314,
             Self::Ofdm6 | Self::Ofdm9 => 60,
-            Self::Ofdm12 | Self::Ofdm18 | Self::Ht(_) => 48,
+            Self::Ofdm12 | Self::Ofdm18 | Self::Ht(..) => 48,
             _ => 44,
         }
     }
@@ -99,7 +108,7 @@ impl Rate {
 pub struct Rates {
     common: u16,
     /// 802.11n, if the access point has it with short guard intervals.
-    pub ht: bool,
+    pub ht: Option<Coding>,
     /// Every station of the network can receive this one.
     pub basic: Rate,
 }
@@ -124,10 +133,17 @@ impl Rates {
                 value & BASIC != 0 && u16::from(value & !BASIC) == rate.units_of_500_kbps()
             })
         };
-        /// Short guard interval at 20 MHz, in the capability field.
+        // From the capability field.
+        const LDPC: u8 = 1 << 0;
+        /// Short guard interval at 20 MHz.
         const SHORT_GUARD: u8 = 1 << 5;
         let ht = find_element(elements, element::HT_CAPABILITIES)
-            .is_some_and(|data| data.first().is_some_and(|flags| flags & SHORT_GUARD != 0));
+            .and_then(|data| data.first())
+            .filter(|&flags| flags & SHORT_GUARD != 0)
+            .map(|flags| match flags & LDPC {
+                0 => Coding::Convolutional,
+                _ => Coding::Ldpc,
+            });
         Some(Self {
             ht,
             common: known().fold(0, |set, rate| set | 1 << Self::bit(rate)),
@@ -137,13 +153,13 @@ impl Rates {
 
     /// Leaves out 802.11n.
     pub fn without_ht(self) -> Self {
-        Self { ht: false, ..self }
+        Self { ht: None, ..self }
     }
 
     /// What to send data at, slowest first: 802.11n rates if there are any, else the others.
     fn for_data(self) -> Vec<Rate, MAX_RATES> {
-        if self.ht {
-            return Mcs::all().map(Rate::Ht).collect();
+        if let Some(coding) = self.ht {
+            return Mcs::all().map(|mcs| Rate::Ht(mcs, coding)).collect();
         }
         Rate::LEGACY
             .into_iter()
