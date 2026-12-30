@@ -65,6 +65,7 @@ pub enum D11Error {
     BadOffset = 6,
     PoisonFailed = 7,
     UcodeMismatch = 8,
+    FifoSetupTimeout = 9,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -499,6 +500,17 @@ pub(crate) fn delay_us(us: u32) {
     }
 }
 
+/// Waits for a FIFO setup command to finish (`0x001C_1408` allows 200 us).
+fn wait_command_done(offset: usize, busy: u16) -> Result<(), D11Error> {
+    for _ in 0..21 {
+        if D11.read16(D11_BASE + offset) & busy == 0 {
+            return Ok(());
+        }
+        delay_us(10);
+    }
+    Err(D11Error::FifoSetupTimeout)
+}
+
 fn wait_reset_status_clear() -> Result<(), D11Error> {
     for _ in 0..10_000 {
         if D11_WRAP.read32(D11_WRAP_BASE + bcma::RESET_STATUS_OFFSET) == 0 {
@@ -835,15 +847,10 @@ impl D11Core<Suspended> {
                 D11.write32(full, val);
             }
         }
-        // FUN_001c15f4: set DISCARD_PMQ (bit 30) and INFRA (bit 17) matching 0x4002_0401
-        // before configure_fifos() (measured on Pi 5: RXE stalls at 0x40E=0x0838 without
-        // DISCARD_PMQ + EN_MAC set before configure_fifos()).
-        let mc_pre = (MacControl::EN_MAC::SET
-            + MacControl::IHR_EN::SET
-            + MacControl::INFRA::SET
-            + MacControl::DISCARD_PMQ::SET)
-            .value;
-        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc_pre);
+        // `0x001C_15F4` sets these two once the FIFOs are configured.
+        let mc = D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
+            | (MacControl::INFRA::SET + MacControl::DISCARD_PMQ::SET).value;
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
         // Stock 7.45.265 `maccontrol` RX-path defaults (`0x12C`, `0x500`, `0x50C`) from live snap.
         D11.write32(D11_BASE + 0x12C, 0xBAE7_A86C);
         D11.write16(D11_BASE + 0x500, 0x4000);
@@ -888,7 +895,7 @@ impl D11Core<Suspended> {
 
     /// Configures D11 RX/TX FIFO memory bounds matching stock `FUN_001C_1408` and
     /// `coreinit` SHM settings (`0x19E`, `0x1A0`, `0x80`, `0x5C`).
-    pub fn configure_fifos(&mut self) {
+    pub fn configure_fifos(&mut self) -> Result<(), D11Error> {
         if let Ok(o) = ShmOffset::try_from(d11::SHM_FIFO_CFG_A) {
             ObjMem::write_shm16(o, 0xFFFF);
         }
@@ -911,12 +918,9 @@ impl D11Core<Suspended> {
         D11.write16(D11_BASE + d11::XMTFIFODEF_OFFSET, 0x0001);
         D11.write16(D11_BASE + d11::FIFO_ALLOC_SZ_OFFSET, hw_sz);
         D11.write16(D11_BASE + d11::FIFO_ALLOC_CMD_OFFSET, 1);
-        for _ in 0..21 {
-            if (D11.read16(D11_BASE + d11::FIFO_ALLOC_CMD_OFFSET) & 0x8000) == 0 {
-                break;
-            }
-            delay_us(10);
-        }
+        // The hardware builds its free-buffer list. Setting up the FIFOs before it is done
+        // leaves them unusable.
+        wait_command_done(d11::FIFO_ALLOC_CMD_OFFSET, d11::FIFO_ALLOC_BUSY)?;
 
         // Exact FIFO config table from stock DAT_001c15d8 (0x1F9576) and order DAT_001c15d4 (0x1F22A4).
         const FIFO_CFG: [u16; 14] = [
@@ -929,15 +933,15 @@ impl D11Core<Suspended> {
                 (0x54u16, 0x50u16, 0x54u16, 0x54u16, 0x54u16)
             } else {
                 let word = FIFO_CFG[(idx as usize) + 5];
-                let (s6, s10, s11) = if idx == 6 || idx == 8 {
+                let (s10, s11) = if idx == 6 || idx == 8 {
                     let s = word << 1;
                     D11.write16(D11_BASE + d11::TXFIFO_EXTRA_OFFSET, s);
-                    (s, s.wrapping_add(3), s.wrapping_add(3))
+                    (s.wrapping_add(3), s.wrapping_add(3))
                 } else {
-                    (1u16, word << 1, hw_sz.saturating_sub(0x54))
+                    (word << 1, hw_sz.saturating_sub(0x54))
                 };
-                // FIFO_CFG byte[7] == 1 -> s9 = 2, u4 = 2 (s6 overridden to 1 except idx 6/8).
-                (s6, 2u16, 2u16, s10, s11)
+                // FIFO_CFG byte[7] is set, so stock uses 1, 2 and 2 for every FIFO but 7.
+                (1u16, 2u16, 2u16, s10, s11)
             };
             D11.write16(D11_BASE + d11::TXFIFO_START_OFFSET, s11);
             D11.write16(D11_BASE + d11::TXFIFO_END_OFFSET, s10);
@@ -956,23 +960,17 @@ impl D11Core<Suspended> {
             D11.write16(D11_BASE + d11::TXQ_ARG2_OFFSET, s11 as u16);
             D11.write16(D11_BASE + d11::TXQ_ARG0_OFFSET, s11.wrapping_add(s6) as u16);
             D11.write16(D11_BASE + d11::TXQ_CTL_OFFSET, 0x8007 | (i12 << 4));
-            for _ in 0..21 {
-                if (D11.read16(D11_BASE + d11::TXQ_CTL_OFFSET) & 0x8000) == 0 {
-                    break;
-                }
-                delay_us(10);
-            }
+            wait_command_done(d11::TXQ_CTL_OFFSET, d11::TXQ_CTL_BUSY)?;
             s6 -= 1;
         }
-    }
 
-    /// Resumes the PSM (`MacControl::PSM_RUN`) after FIFO reconfiguration.
-    pub fn resume_psm(&mut self) {
-        let mc = D11.read32(D11_BASE + d11::MACCONTROL_OFFSET);
-        D11.write32(
-            D11_BASE + d11::MACCONTROL_OFFSET,
-            mc | MacControl::PSM_RUN::SET.value,
-        );
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_80) {
+            ObjMem::write_shm16(o, 8);
+        }
+        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_5C) {
+            ObjMem::write_shm16(o, 10);
+        }
+        Ok(())
     }
 
     /// Enables D11 MAC RX in promiscuous monitor mode, clearing `macintstatus = 1`
@@ -1161,7 +1159,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         return Err(D11Error::UcodeMismatch);
     }
 
-    let (suspended, dbgst_pre, applied) = match loaded.start_psm(&img.initvals) {
+    let (mut suspended, dbgst_pre, applied) = match loaded.start_psm(&img.initvals) {
         Ok(r) => r,
         Err(e) => {
             rep.state = U32::new(0xE005);
@@ -1170,6 +1168,14 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
             return Err(e);
         }
     };
+
+    // Stock does this right after the init table, before anything can use a FIFO.
+    if let Err(e) = suspended.configure_fifos() {
+        rep.state = U32::new(0xE009);
+        rep.err_code = U32::new(e as u32);
+        publish_report(&mut rep);
+        return Err(e);
+    }
 
     rep.initvals_applied = U32::new(applied);
     rep.ucode_dbgst = U32::new(dbgst_pre as u32);

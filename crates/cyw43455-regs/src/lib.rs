@@ -164,10 +164,12 @@ pub mod d11 {
     pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
     pub const TXFIFO_SZ_OFFSET: usize = 0x520;
     pub const TXQ_CTL_OFFSET: usize = 0x530;
+    pub const TXQ_CTL_BUSY: u16 = 1 << 15;
     pub const TXQ_ARG0_OFFSET: usize = 0x532;
     pub const TXQ_ARG1_OFFSET: usize = 0x534;
     pub const TXQ_ARG2_OFFSET: usize = 0x536;
     pub const FIFO_ALLOC_CMD_OFFSET: usize = 0x540;
+    pub const FIFO_ALLOC_BUSY: u16 = 1 << 0;
     pub const FIFO_ALLOC_SZ_OFFSET: usize = 0x542;
     pub const TXFIFO_CTL_OFFSET: usize = 0x548;
     pub const TXFIFO_START_OFFSET: usize = 0x54A;

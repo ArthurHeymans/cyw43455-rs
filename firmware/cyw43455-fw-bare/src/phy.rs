@@ -948,12 +948,8 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
         U32::new(rc_cal[2]),
     ];
 
-    // Apply 2.4 GHz band initvals (sets DISCARD_PMQ | INFRA) and configure FIFOs.
-    core.configure_fifos();
+    // Apply 2.4 GHz band initvals (sets DISCARD_PMQ | INFRA).
     core.apply_bs_initvals(&phy_tables::D11_BS_INITVALS_2G);
-    core.configure_fifos();
-    // Restore PSM_RUN=1 before tune_2g_channel & RX.
-    core.resume_psm();
 
     // Set up D11 RX FIFO 0 DMA64 ring in reclaimed UCODE_STAGE SRAM.
     let mut rx_ring = unsafe { Ring::<RING_LEN>::new(D11_RX_RING_ADDR, D11_RX_BUF_BASE) };
