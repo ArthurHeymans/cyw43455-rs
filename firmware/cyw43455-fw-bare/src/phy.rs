@@ -1,11 +1,11 @@
 //! Milestone 4a/4c: AC-PHY (`phytype 11`, `phyrev 20`) and Radio 20691 (`0.88.3.11`)
 //! identity probe, 2.4 GHz init/RC-cal/PLL tune, and D11 RX FIFO 0 beacon capture.
 
-use crate::d11::{D11Core, D11Rx, Phy, PhyReg, RadioId, RadioReg, Suspended, delay_us};
-use crate::dma64::{BUF_SIZE, Channel, Disabled, RING_LEN, Ring};
-use crate::mmio::dmb;
+use crate::d11::{D11Core, Phy, PhyReg, RadioId, RadioReg, Suspended, TxFilterCodes, delay_us};
+use crate::d11_queue::{MAC_HDR_OFFSET, RX_STATUS_LEN, RxQueue};
+use crate::phy_setup::{self, Op};
 use crate::phy_tables;
-use core::ptr;
+use crate::report;
 use cyw43455_fw::d11_report::{
     PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport, RX_REPORT_ADDR, RX_REPORT_MAGIC, RX_SAMPLE_LEN,
     RxReport,
@@ -18,11 +18,40 @@ pub const EXPECTED_RADIO_ID: u16 = 0x030B;
 const EXPECTED_PHY_TYPE: u16 = 11;
 const EXPECTED_PHY_REV: u16 = 20;
 
-/// Reclaimed TCM SRAM region (`UCODE_STAGE_ADDR`, already consumed by `d11::bring_up_and_report`).
-const D11_RX_RING_ADDR: usize = 0x0024_4000;
-const D11_RX_BUF_BASE: usize = 0x0024_6000;
-/// `BRCMS_HWRXOFF` default (38 bytes); we also dump raw bytes starting at offset 0.
-const D11_RX_OFFSET: usize = 38;
+/// SHM word holding the current chanspec (`M_CURCHANNEL`).
+pub const SHM_CURRENT_CHANNEL: u32 = 0x00A0;
+
+/// Chanspec of a 20 MHz channel in the 2.4 GHz band.
+pub const fn chanspec_2g(channel: u8) -> u16 {
+    0x1000 | channel as u16
+}
+
+/// An access point heard during the RX capture.
+#[derive(Clone, Copy, Debug)]
+pub struct HeardAp {
+    pub channel: u8,
+    pub bssid: [u8; 6],
+}
+
+impl HeardAp {
+    /// `None` if the beacon comes from another channel: the receiver also hears neighbours.
+    fn from_beacon(tuned: u8, buf: &[u8]) -> Option<Self> {
+        const BSSID: usize = MAC_HDR_OFFSET + 16;
+        const ELEMENTS: usize = MAC_HDR_OFFSET + 24 + 12;
+        const DS_PARAMETER: u8 = 3;
+
+        let elements = core::iter::successors(buf.get(ELEMENTS..), |rest| {
+            rest.get(2 + usize::from(*rest.get(1)?)..)
+        });
+        let channel = elements
+            .filter(|element| element.first() == Some(&DS_PARAMETER))
+            .find_map(|element| element.get(2).copied())?;
+        (channel == tuned).then_some(Self {
+            channel,
+            bssid: *buf.get(BSSID..)?.first_chunk()?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -33,6 +62,12 @@ pub enum PhyError {
     UnknownChannel = 4,
     DmaError = 5,
     MacSuspendTimeout = 6,
+    /// The RX capture heard no access point on the channel the TX check uses.
+    NoAccessPoint = 7,
+    TxQueue = 8,
+    TxStatus = 9,
+    RcCalibration = 10,
+    PllUnlocked = 11,
 }
 
 pub struct PhyIdentity {
@@ -40,31 +75,19 @@ pub struct PhyIdentity {
 }
 
 fn publish_report(rep: &PhyReport) {
-    let dst = PHY_REPORT_ADDR as *mut PhyReport;
-    let mut tmp = *rep;
-    tmp.magic = [0; 8];
-    unsafe {
-        ptr::write_volatile(dst, tmp);
-    }
-    dmb();
-    unsafe {
-        ptr::write_volatile(dst as *mut [u8; 8], PHY_REPORT_MAGIC);
-    }
-    dmb();
+    unsafe { report::publish(PHY_REPORT_ADDR, rep, PHY_REPORT_MAGIC) };
 }
 
 fn publish_rx_report(rep: &RxReport) {
-    let dst = RX_REPORT_ADDR as *mut RxReport;
-    let mut tmp = *rep;
-    tmp.magic = [0; 8];
-    unsafe {
-        ptr::write_volatile(dst, tmp);
-    }
-    dmb();
-    unsafe {
-        ptr::write_volatile(dst as *mut [u8; 8], RX_REPORT_MAGIC);
-    }
-    dmb();
+    unsafe { report::publish(RX_REPORT_ADDR, rep, RX_REPORT_MAGIC) };
+}
+
+/// Publishes a failed RX capture and passes the error on.
+fn fail_rx(rep: &mut RxReport, state: u32, error: PhyError) -> PhyError {
+    rep.state = U32::new(state);
+    rep.err_code = U32::new(error as u32);
+    publish_rx_report(rep);
+    error
 }
 
 /// Probes AC-PHY + Radio 20691 identity and verifies `write_phy` via safe save/write/
@@ -143,7 +166,7 @@ pub fn probe_and_report(core: &mut D11Core<Suspended>) -> Result<PhyIdentity, Ph
 }
 
 /// Runs stock Radio 20691 RC calibration (`FUN_001D_2354`) with params from `0x1F22F4+0x3E1`.
-fn radio20691_rc_cal(phy: &mut Phy<'_>) -> [u32; 3] {
+fn radio20691_rc_cal(phy: &mut Phy<'_>) -> Result<[u32; 3], PhyError> {
     const P1: [u16; 3] = [0x01, 0x01, 0x00];
     const P2: [u16; 3] = [0x00, 0x01, 0x02];
     const P3: [u16; 3] = [0x1C, 0x70, 0x40];
@@ -188,13 +211,14 @@ fn radio20691_rc_cal(phy: &mut Phy<'_>) -> [u32; 3] {
             phy.mod_radio(r8e, 0x0001, 0x0001);
             phy.delay_us(35);
             phy.mod_radio(r8f, 0x0001, 0x0001);
-            for _ in 0..100 {
+            let done = (0..100).any(|_| {
                 phy.delay_us(100);
-                if (phy.read_radio(r91) & 0x0001) != 0 {
-                    break;
-                }
-            }
+                phy.read_radio(r91) & 0x0001 != 0
+            });
             phy.mod_radio(r8f, 0x0001, 0x0000);
+            if !done {
+                return Err(PhyError::RcCalibration);
+            }
             let lo = phy.read_radio(r92) & 0x1FFF;
             let hi = phy.read_radio(r93) & 0x1FFF;
             results[i] = ((hi as u32) << 16) | (lo as u32);
@@ -206,11 +230,11 @@ fn radio20691_rc_cal(phy: &mut Phy<'_>) -> [u32; 3] {
         }
         phy.mod_radio(r3, 0x0080, 0x0000);
     }
-    results
+    Ok(results)
 }
 
 /// Executes AC-PHY rev 20 & Radio 20691 bring-up (`0x1D2E30`, `0x1D231C`, `0x1D2354`, `0x1DDC74`).
-fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
+fn init_acphy_2g(phy: &mut Phy<'_>) -> Result<([u32; 3], TxFilterCodes), PhyError> {
     // FUN_001d2e30: digital PHY clock/reset + Radio 20691 register init pairs (0x201298).
     phy.apply_batch(&phy_tables::BATCH_PHY_INIT_A);
     phy.delay_us(100);
@@ -283,7 +307,7 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
     phy.apply_batch(&phy_tables::BATCH_RAD_INIT_D);
 
     // FUN_001d2354: Radio 20691 RC calibration.
-    let rc_cal = radio20691_rc_cal(phy);
+    let rc_cal = radio20691_rc_cal(phy)?;
 
     // FUN_001ddc74: AC-PHY core init + zero tables 3, 4, 0x5D.
     if let Ok(r) = PhyReg::try_from(0x410) {
@@ -323,31 +347,36 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
 
     // Program baseband filter bandwidth regs (0x47..0x4C) from measured RC cal (FUN_001D_08F8).
     let d0 = ((rc_cal[0] >> 16).saturating_sub(rc_cal[0] & 0xFFFF)) as u64;
-    let d1 = ((rc_cal[1] >> 16).saturating_sub(rc_cal[1] & 0xFFFF)) as u64;
+    if d0 == 0 {
+        // Zero filter codes would mute the transmitter.
+        return Err(PhyError::RcCalibration);
+    }
     let xtal_shift = 37_400_000u64 >> 12;
     let rc0 = ((0x18CA5u64 * d0) / xtal_shift) as u32;
-    let rc1 = ((0x18CA5u64 * d1) / xtal_shift) as u32;
-    if d0 > 0 {
-        let v47 = ((rc0 * 0x29D2) >> 15).min(0x1FFF) as u16;
-        let v4b = ((rc0 * 0x202B) >> 15).min(0x1FFF) as u16;
-        let v48 = ((rc0 * 0x28DE) >> 15).min(0x1FFF) as u16;
-        let v49 = ((rc0 * 0x1952) >> 15).min(0x1FFF) as u16;
-        let v4a = ((rc1 * 0x0202) >> 15).min(0x01FF) as u16;
-        if let (Ok(r47), Ok(r48), Ok(r49), Ok(r4a), Ok(r4b), Ok(r4c)) = (
-            RadioReg::try_from(0x47),
-            RadioReg::try_from(0x48),
-            RadioReg::try_from(0x49),
-            RadioReg::try_from(0x4A),
-            RadioReg::try_from(0x4B),
-            RadioReg::try_from(0x4C),
-        ) {
-            phy.mod_radio(r47, 0x1FFF, v47);
-            phy.mod_radio(r4b, 0x1FFF, v4b);
-            phy.mod_radio(r48, 0x1FFF, v48);
-            phy.mod_radio(r49, 0x1FFF, v49);
-            phy.mod_radio(r4a, 0x01FF, v4a);
-            phy.mod_radio(r4c, 0x00FF, 0x0060);
-        }
+    // 9-bit filter codes. Stock scales both from the first RC measurement (`0x001D_2354`).
+    let filter_code = |scale: u32| ((rc0 * scale) >> 15).min(0x01FF) as u16;
+    let tx_filter = TxFilterCodes {
+        ofdm: filter_code(0x0202),
+        cck: filter_code(0x003E),
+    };
+    let v47 = ((rc0 * 0x29D2) >> 15).min(0x1FFF) as u16;
+    let v4b = ((rc0 * 0x202B) >> 15).min(0x1FFF) as u16;
+    let v48 = ((rc0 * 0x28DE) >> 15).min(0x1FFF) as u16;
+    let v49 = ((rc0 * 0x1952) >> 15).min(0x1FFF) as u16;
+    if let (Ok(r47), Ok(r48), Ok(r49), Ok(r4a), Ok(r4b), Ok(r4c)) = (
+        RadioReg::try_from(0x47),
+        RadioReg::try_from(0x48),
+        RadioReg::try_from(0x49),
+        RadioReg::try_from(0x4A),
+        RadioReg::try_from(0x4B),
+        RadioReg::try_from(0x4C),
+    ) {
+        phy.mod_radio(r47, 0x1FFF, v47);
+        phy.mod_radio(r4b, 0x1FFF, v4b);
+        phy.mod_radio(r48, 0x1FFF, v48);
+        phy.mod_radio(r49, 0x1FFF, v49);
+        phy.mod_radio(r4a, 0x01FF, tx_filter.ofdm);
+        phy.mod_radio(r4c, 0x00FF, 0x0060);
     }
 
     // FUN_001D_6838 + FUN_001D_784C + FUN_001D_73CC + FUN_001C_EC40 + FUN_001D_04C4 + FUN_001D_2B74:
@@ -392,15 +421,7 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
     if let Ok(r) = PhyReg::try_from(0x1CA) {
         phy.mod_phy(r, 0x1000, 0x1000);
     }
-    if let (Ok(r01), Ok(r19e)) = (PhyReg::try_from(0x001), PhyReg::try_from(0x19E)) {
-        phy.mod_phy(r01, 0x4000, 0x4000);
-        phy.delay_us(1);
-        phy.mod_phy(r19e, 0x0001, 0x0001);
-        phy.delay_us(1);
-        phy.mod_phy(r01, 0x4000, 0x0000);
-        phy.delay_us(1);
-        phy.mod_phy(r19e, 0x0001, 0x0000);
-    }
+    reset_baseband(phy);
     if let Ok(r) = PhyReg::try_from(0x072) {
         phy.mod_phy(r, 0x0004, 0x0004);
     }
@@ -526,7 +547,8 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
     phy.apply_batch(&phy_tables::BATCH_D2D20);
     phy.apply_batch(&phy_tables::BATCH_D2D24);
     if let Ok(rab) = RadioReg::try_from(0xAB) {
-        phy.mod_radio(rab, 0x000E, 0x0008);
+        // Clock code 3: this board sets bit 0 of its bandwidth options (`0x001D_2B74`).
+        phy.mod_radio(rab, 0x000E, 0x0006);
     }
     if let Ok(r175) = PhyReg::try_from(0x175) {
         phy.mod_phy(r175, 0x0010, 0x0000);
@@ -716,9 +738,8 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> [u32; 3] {
     if let Ok(r678) = PhyReg::try_from(0x678) {
         phy.mod_phy(r678, 0x0004, 0x0004);
     }
-    // Ensure ADC/RX path active (phy[0x400] bit 0 = 1?) - keep dump to inspect!
 
-    rc_cal
+    Ok((rc_cal, tx_filter))
 }
 
 fn vco_cal(phy: &mut Phy<'_>) {
@@ -804,26 +825,20 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     }
     phy.apply_batch(&phy_tables::BATCH_TUNE_POST);
 
-    let mut pll_st = 0u16;
+    const VCO_STATUS: RadioReg = RadioReg::new(0x39);
     for _ in 0..3 {
         vco_cal(phy);
         phy.delay_us(200);
-        if let Ok(r39) = RadioReg::try_from(0x39) {
-            pll_st = phy.read_radio(r39);
-            if (pll_st & 0x0004) == 0 {
-                break;
-            }
+        if phy.read_radio(VCO_STATUS) & 0x0004 == 0 {
+            break;
         }
     }
-    let pll_3b_pre = RadioReg::try_from(0x3B)
-        .map(|r| phy.read_radio(r))
-        .unwrap_or(0xDEAD);
-
     // Post-tune 2.4 GHz RX path setup (FUN_001D_03E8 + FUN_001D_2B74 20MHz).
     phy.apply_batch(&phy_tables::BATCH_RX_POST_A);
     phy.apply_batch(&phy_tables::BATCH_RX_POST_2G);
     if let Ok(rab) = RadioReg::try_from(0xAB) {
-        phy.mod_radio(rab, 0x000E, 0x0008);
+        // Clock code 3: this board sets bit 0 of its bandwidth options (`0x001D_2B74`).
+        phy.mod_radio(rab, 0x000E, 0x0006);
     }
 
     if let Ok(rc3) = RadioReg::try_from(0xC3) {
@@ -868,49 +883,26 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     }
 
     // Reset PHY RX/TX state machine (FUN_001D_61C8).
-    if let (Ok(r01), Ok(r19e)) = (PhyReg::try_from(0x001), PhyReg::try_from(0x19E)) {
-        phy.mod_phy(r01, 0x4000, 0x4000);
-        phy.delay_us(1);
-        phy.mod_phy(r19e, 0x0001, 0x0001);
-        phy.delay_us(1);
-        phy.mod_phy(r01, 0x4000, 0x0000);
-        phy.delay_us(1);
-        phy.mod_phy(r19e, 0x0001, 0x0000);
-        phy.delay_us(2);
-    }
+    reset_baseband(phy);
 
-    // Settle PLL (FUN_001D_212E).
-    let mut pll_3b_post = 0u16;
-    if let Ok(r3b) = RadioReg::try_from(0x3B) {
-        for _ in 0..100 {
+    // Wait for PLL lock (`0x001D_212E`), radio register 0x3B bit 8.
+    const PLL_STATUS: RadioReg = RadioReg::new(0x3B);
+    let status = (0..100)
+        .map(|_| {
             phy.delay_us(10);
-            pll_3b_post = phy.read_radio(r3b);
-            if (pll_3b_post & 0x0100) != 0 {
-                break;
-            }
-        }
-    }
+            phy.read_radio(PLL_STATUS)
+        })
+        .find(|status| status & 0x0100 != 0)
+        .ok_or(PhyError::PllUnlocked)?;
     phy.delay_us(120);
-
-    // Pack (r39 low 8 bits | r3b_pre << 8) if r3b_post is 0, else r3b_post!
-    let _ = pll_3b_pre;
-    let combined_pll = if pll_3b_post != 0 {
-        pll_3b_post
-    } else {
-        (pll_st & 0x00FF) | (pll_3b_pre << 8)
-    };
-    Ok((entry.freq_mhz, combined_pll))
+    Ok((entry.freq_mhz, status))
 }
 
-/// `d11rxhdr_le` (4 B DMA `RxFrameSize`/pad + 34 B `d11rxhdr` = 38 B `RO`) followed by
-/// 6-byte PLCP header places the 802.11 MAC header at offset 44 on `corerev 54`.
-const D11_MAC_HDR_OFFSET: usize = D11_RX_OFFSET + 6;
-
 /// Parses `RxStatus1` (`d11rxhdr_le` offset 16 bit 0 = `RXS_FCSERR`) and the 802.11
-/// Frame Control at `D11_MAC_HDR_OFFSET` (with fallback check at `D11_RX_OFFSET`).
+/// Frame Control at `MAC_HDR_OFFSET` (with fallback check at `RX_STATUS_LEN`).
 fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
     let fcs_err = buf.len() >= 18 && (u16::from_le_bytes([buf[16], buf[17]]) & 1) != 0;
-    for &off in &[D11_MAC_HDR_OFFSET, D11_RX_OFFSET, 40usize, 42] {
+    for &off in &[MAC_HDR_OFFSET, RX_STATUS_LEN, 40usize, 42] {
         if off + 24 <= buf.len() {
             let fc = u16::from_le_bytes([buf[off], buf[off + 1]]);
             let ver = fc & 0x3;
@@ -921,8 +913,8 @@ fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
             }
         }
     }
-    if D11_MAC_HDR_OFFSET + 2 <= buf.len() {
-        let fc = u16::from_le_bytes([buf[D11_MAC_HDR_OFFSET], buf[D11_MAC_HDR_OFFSET + 1]]);
+    if MAC_HDR_OFFSET + 2 <= buf.len() {
+        let fc = u16::from_le_bytes([buf[MAC_HDR_OFFSET], buf[MAC_HDR_OFFSET + 1]]);
         let ftype = ((fc >> 2) & 0x3) as u8;
         let subtype = ((fc >> 4) & 0xF) as u8;
         return (false, ftype, subtype, !fcs_err);
@@ -931,17 +923,18 @@ fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
 }
 
 /// Milestone 4c: initializes AC-PHY rev 20 + Radio 20691, applies 2.4 GHz band initvals
-/// (including `MacControl::DISCARD_PMQ` before `configure_fifos`), sets up RX FIFO 0
+/// (including `MacControl::DISCARD_PMQ`), sets up RX FIFO 0
 /// DMA64 (`0x1800_1220`), scans 2.4 GHz channels `[1, 6, 11]`, captures real 802.11
 /// frames off the air, and publishes `CYWRX001` at `0x0025_F600`.
-pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Suspended>, PhyError> {
+pub fn capture_rx_and_report(
+    mut core: D11Core<Suspended>,
+) -> Result<(D11Core<Suspended>, RxQueue, Option<HeardAp>), PhyError> {
+    let mut heard = None;
     let mut rep = RxReport::default();
 
     // Bring up AC-PHY rev 20 + Radio 20691 + RC cal while MAC is suspended.
-    let rc_cal = {
-        let mut phy = core.phy();
-        init_acphy_2g(&mut phy)
-    };
+    let (rc_cal, tx_filter) =
+        init_acphy_2g(&mut core.phy()).map_err(|e| fail_rx(&mut rep, 0xE201, e))?;
     rep.rc_cal = [
         U32::new(rc_cal[0]),
         U32::new(rc_cal[1]),
@@ -951,33 +944,9 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
     // Apply 2.4 GHz band initvals (sets DISCARD_PMQ | INFRA).
     core.apply_bs_initvals(&phy_tables::D11_BS_INITVALS_2G);
 
-    // Set up D11 RX FIFO 0 DMA64 ring in reclaimed UCODE_STAGE SRAM.
-    let mut rx_ring = unsafe { Ring::<RING_LEN>::new(D11_RX_RING_ADDR, D11_RX_BUF_BASE) };
-    let rx_dis = unsafe { Channel::<D11Rx, Disabled>::reset_rx() }.map_err(|_| {
-        rep.state = U32::new(0xE200);
-        rep.err_code = U32::new(PhyError::DmaError as u32);
-        publish_rx_report(&rep);
-        PhyError::DmaError
-    })?;
-    rx_ring.zero_descs();
-    for i in 0..RING_LEN {
-        unsafe {
-            ptr::write_bytes(rx_ring.buf_addr(i) as *mut u8, 0, BUF_SIZE);
-        }
-        rx_ring.post_rx_desc(i);
-    }
-    let rx_ch =
-        unsafe { rx_dis.enable_rx(D11_RX_RING_ADDR as u32, D11_RX_OFFSET) }.map_err(|_| {
-            rep.state = U32::new(0xE201);
-            rep.err_code = U32::new(PhyError::DmaError as u32);
-            publish_rx_report(&rep);
-            PhyError::DmaError
-        })?;
-    unsafe {
-        rx_ch.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
-    }
+    let mut rx =
+        unsafe { RxQueue::start() }.map_err(|_| fail_rx(&mut rep, 0xE200, PhyError::DmaError))?;
 
-    let mut rx_in = 0usize;
     let mut rx_frames = 0u32;
     let mut beacon_frames = 0u32;
     let mut mgmt_frames = 0u32;
@@ -988,7 +957,7 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
     for (ci, &ch) in [1u8, 6, 11].iter().enumerate() {
         let (freq_mhz, pll_st) = {
             let mut phy = core.phy();
-            tune_2g_channel(&mut phy, ch, ci == 0)?
+            tune_2g_channel(&mut phy, ch, ci == 0).map_err(|e| fail_rx(&mut rep, 0xE203, e))?
         };
         rep.pll_ch[ci] = U32::new(pll_st as u32);
         rep.channel_tuned = U32::new(ch as u32);
@@ -996,64 +965,43 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
         rep.radio_pll_status = U32::new(pll_st as u32);
 
         // Set M_CURCHANNEL (0x00A0) = 2.4 GHz, 20 MHz, channel `ch`.
-        core.write_shm16_checked(0x00A0, 0x1000 | ch as u16);
+        core.write_shm16_checked(SHM_CURRENT_CHANNEL, chanspec_2g(ch));
         let rx_core = core.enable_rx();
         rep.tsf_0 = U32::new(rx_core.tsf_low());
 
         for _ in 0..600 {
             delay_us(1000);
-            while let Some(curr_idx) = rx_ring.idx_from_curr(rx_ch.curr_desc_offset()) {
-                if curr_idx == rx_in {
-                    break;
-                }
-                dmb();
-                let buf_ptr = rx_ring.buf_addr(rx_in) as *const u8;
-                let hw_word = unsafe { ptr::read_volatile(buf_ptr as *const u32) };
-                let hw_len = (hw_word & 0xFFFF) as usize;
-                let total_len = hw_len.saturating_add(D11_MAC_HDR_OFFSET).min(BUF_SIZE);
-                if hw_len > 0 {
-                    let raw = unsafe { core::slice::from_raw_parts(buf_ptr, total_len) };
-                    rx_frames = rx_frames.wrapping_add(1);
-                    rep.last_hw_len = U32::new(hw_len as u32);
+            rx.drain(|raw| {
+                rx_frames = rx_frames.wrapping_add(1);
+                rep.last_hw_len = U32::new((raw.len() - RX_STATUS_LEN) as u32);
 
-                    if rep.sample_len.get() == 0 {
-                        let copy_n = total_len.min(RX_SAMPLE_LEN);
-                        rep.sample[..copy_n].copy_from_slice(&raw[..copy_n]);
-                        rep.sample_len = U32::new(copy_n as u32);
-                    }
-
-                    let (is_bcn, ftype, _subtype, fcs_ok) = classify_d11_frame(raw);
-                    if fcs_ok {
-                        fcs_ok_frames = fcs_ok_frames.wrapping_add(1);
-                    }
-                    match ftype {
-                        0 => mgmt_frames = mgmt_frames.wrapping_add(1),
-                        1 => ctrl_frames = ctrl_frames.wrapping_add(1),
-                        2 => data_frames = data_frames.wrapping_add(1),
-                        _ => {}
-                    }
-                    if is_bcn {
-                        beacon_frames = beacon_frames.wrapping_add(1);
-                        if rep.sample_bcn_len.get() == 0 {
-                            let copy_n = total_len.min(RX_SAMPLE_LEN);
-                            rep.sample_bcn[..copy_n].copy_from_slice(&raw[..copy_n]);
-                            rep.sample_bcn_len = U32::new(copy_n as u32);
-                        }
-                    }
+                if rep.sample_len.get() == 0 {
+                    let copy_n = raw.len().min(RX_SAMPLE_LEN);
+                    rep.sample[..copy_n].copy_from_slice(&raw[..copy_n]);
+                    rep.sample_len = U32::new(copy_n as u32);
                 }
 
-                // Clear header & repost descriptor, keeping 1 gap (PTR = rx_in).
-                unsafe {
-                    ptr::write_bytes(buf_ptr as *mut u8, 0, 64);
+                let (is_bcn, ftype, _subtype, fcs_ok) = classify_d11_frame(raw);
+                if fcs_ok {
+                    fcs_ok_frames = fcs_ok_frames.wrapping_add(1);
                 }
-                rx_ring.post_rx_desc(rx_in);
-                let ptr_off = rx_ring.ptr_offset(rx_in);
-                rx_in = (rx_in + 1) % RING_LEN;
-                unsafe {
-                    rx_ch.write_ptr(ptr_off);
+                match ftype {
+                    0 => mgmt_frames = mgmt_frames.wrapping_add(1),
+                    1 => ctrl_frames = ctrl_frames.wrapping_add(1),
+                    2 => data_frames = data_frames.wrapping_add(1),
+                    _ => {}
                 }
-            }
-            if beacon_frames >= 3 {
+                if is_bcn {
+                    heard = heard.or_else(|| HeardAp::from_beacon(ch, raw));
+                    beacon_frames = beacon_frames.wrapping_add(1);
+                    if rep.sample_bcn_len.get() == 0 {
+                        let copy_n = raw.len().min(RX_SAMPLE_LEN);
+                        rep.sample_bcn[..copy_n].copy_from_slice(&raw[..copy_n]);
+                        rep.sample_bcn_len = U32::new(copy_n as u32);
+                    }
+                }
+            });
+            if beacon_frames >= 3 && heard.is_some() {
                 break;
             }
         }
@@ -1062,18 +1010,15 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
         rep.maccontrol = U32::new(rx_core.maccontrol());
         rep.macintstatus = U32::new(rx_core.macintstatus());
         rep.psmdebug = U32::new(rx_core.psmdebug());
-        rep.d11_rx_ctrl = U32::new(rx_ch.control());
-        rep.d11_rx_status0 = U32::new(rx_ch.status0());
-        rep.d11_rx_status1 = U32::new(rx_ch.status1());
+        rep.d11_rx_ctrl = U32::new(rx.channel().control());
+        rep.d11_rx_status0 = U32::new(rx.channel().status0());
+        rep.d11_rx_status1 = U32::new(rx.channel().status1());
 
-        core = rx_core.disable_rx().map_err(|_| {
-            rep.state = U32::new(0xE202);
-            rep.err_code = U32::new(PhyError::MacSuspendTimeout as u32);
-            publish_rx_report(&rep);
-            PhyError::MacSuspendTimeout
-        })?;
+        core = rx_core
+            .disable_rx()
+            .map_err(|_| fail_rx(&mut rep, 0xE202, PhyError::MacSuspendTimeout))?;
 
-        if beacon_frames >= 3 {
+        if beacon_frames >= 3 && heard.is_some() {
             break;
         }
     }
@@ -1105,5 +1050,119 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
     rep.state = U32::new(1);
     rep.err_code = U32::new(0);
     publish_rx_report(&rep);
-    Ok(core)
+    core.set_tx_filter(tx_filter);
+    Ok((core, rx, heard))
+}
+
+/// Tunes to channel 1 (20 MHz) and completes stock's channel setup so the PHY can transmit.
+pub fn set_channel_1(phy: &mut Phy<'_>) -> Result<(), PhyError> {
+    tune_2g_channel(phy, 1, false)?;
+    for op in phy_setup::CHANNEL_1_HT20 {
+        match *op {
+            Op::Phy(reg, value) => phy.write_phy(reg, value),
+            Op::Radio(reg, value) => phy.write_radio(reg, value),
+        }
+    }
+    calibrate_rx_dc_offset(phy);
+    Ok(())
+}
+
+/// Resets the baseband state machines (`0x001D_61C8`).
+fn reset_baseband(phy: &mut Phy<'_>) {
+    const BB_CONFIG: PhyReg = PhyReg::new(0x001);
+    const FIFO_CONTROL: PhyReg = PhyReg::new(0x19E);
+    phy.force_clock(true);
+    phy.mod_phy(BB_CONFIG, 0x4000, 0x4000);
+    phy.delay_us(1);
+    phy.mod_phy(FIFO_CONTROL, 0x0001, 0x0001);
+    phy.delay_us(1);
+    phy.force_clock(false);
+    phy.delay_us(1);
+    phy.mod_phy(BB_CONFIG, 0x4000, 0x0000);
+    phy.delay_us(1);
+    phy.mod_phy(FIFO_CONTROL, 0x0001, 0x0000);
+    phy.delay_us(2);
+}
+
+/// Connects or isolates the 2.4 GHz receive path (`0x001D_8490`).
+fn set_rx_isolated(phy: &mut Phy<'_>, isolated: bool) {
+    let pick = |on: u16, off: u16| if isolated { on } else { off };
+    phy.mod_phy(PhyReg::new(0x140), 0x0007, pick(0x0004, 0x0007));
+    for reg in [0x2ED, 0x2F1, 0x2F5, 0x2F9].map(PhyReg::new) {
+        phy.mod_phy(reg, 0x0010, pick(0x0000, 0x0010));
+    }
+    phy.mod_phy(PhyReg::new(0x6D4), 0x4000, pick(0x4000, 0x0000));
+}
+
+/// Nulls the receiver's DC offset with its input disconnected (`0x001D_851C`, `0x001C_F1E8`).
+fn calibrate_rx_dc_offset(phy: &mut Phy<'_>) {
+    const INPUT_A: RadioReg = RadioReg::new(0xC4);
+    const INPUT_B: RadioReg = RadioReg::new(0xBA);
+    const RX_GAIN: RadioReg = RadioReg::new(0xCC);
+    const RX_OVERRIDE: PhyReg = PhyReg::new(0x402);
+    const CLASSIFIER: PhyReg = PhyReg::new(0x16A);
+    const FIFO_CONTROL: PhyReg = PhyReg::new(0x19E);
+    const CCK_HOLD: PhyReg = PhyReg::new(0x339);
+    const SAMPLE_I: PhyReg = PhyReg::new(0x698);
+    const SAMPLE_Q: PhyReg = PhyReg::new(0x699);
+    const OFFSET: PhyReg = PhyReg::new(0xD21);
+    const PASSES: usize = 3;
+    const SAMPLES: usize = 13;
+
+    /// Restarts the AGC and packet classifier (`0x001D_11F8`).
+    fn restart_classifier(phy: &mut Phy<'_>) {
+        let value = phy.read_phy(CLASSIFIER);
+        phy.write_phy(CLASSIFIER, value | 0x8000);
+        phy.write_phy(CLASSIFIER, value & 0x7FFF);
+        phy.delay_us(10);
+    }
+    /// The offset DACs take 6-bit two's complement: I at bit 1, Q at bit 9.
+    fn write_offset(phy: &mut Phy<'_>, [i, q]: [i32; 2]) {
+        let field = |v: i32| (v.clamp(-0x20, 0x1F) & 0x3F) as u16;
+        phy.mod_phy(OFFSET, 0x7E7E, field(i) << 1 | field(q) << 9);
+    }
+
+    let cck_hold = phy.read_phy(CCK_HOLD);
+    set_rx_isolated(phy, true);
+    phy.write_phy(CCK_HOLD, 0);
+    reset_baseband(phy);
+
+    let input_a = phy.read_radio(INPUT_A) & 1;
+    let input_b = phy.read_radio(INPUT_B) & 1;
+    let rx_gain = phy.read_radio(RX_GAIN);
+    let classifier = phy.read_phy(CLASSIFIER);
+    let fifo_control = phy.read_phy(FIFO_CONTROL);
+
+    phy.mod_radio(INPUT_A, 0x0003, 0x0003);
+    phy.mod_radio(INPUT_B, 0x0003, 0x0002);
+    phy.mod_phy(RX_OVERRIDE, 0x8000, 0x0000);
+    phy.mod_radio(RX_GAIN, 0x007E, 0x0002);
+    phy.delay_us(1);
+    restart_classifier(phy);
+    phy.write_phy(CLASSIFIER, classifier | 0x4000);
+    phy.mod_phy(FIFO_CONTROL, 0x0040, 0x0000);
+
+    let offset = (0..PASSES).fold([0; 2], |offset, _| {
+        write_offset(phy, offset);
+        let sum = (0..SAMPLES).fold([0; 2], |[i, q], _| {
+            [
+                i + i32::from(phy.read_phy(SAMPLE_I) as i16),
+                q + i32::from(phy.read_phy(SAMPLE_Q) as i16),
+            ]
+        });
+        [offset[0] - (sum[0] >> 11), offset[1] - (sum[1] >> 11)]
+    });
+    write_offset(phy, offset.map(|v| v.clamp(-0x0F, 0x0F)));
+
+    phy.mod_phy(FIFO_CONTROL, 0x0040, fifo_control);
+    phy.mod_radio(RX_GAIN, 0x007E, rx_gain);
+    phy.mod_radio(INPUT_A, 0x0003, input_a);
+    phy.mod_radio(INPUT_B, 0x0003, input_b);
+    phy.delay_us(2);
+    phy.write_phy(CLASSIFIER, classifier & 0xBFFF);
+    phy.mod_phy(RX_OVERRIDE, 0x8000, 0x8000);
+    restart_classifier(phy);
+    set_rx_isolated(phy, false);
+    phy.write_phy(CCK_HOLD, cck_hold);
+    restart_classifier(phy);
 }

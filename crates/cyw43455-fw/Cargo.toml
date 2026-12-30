@@ -5,4 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cyw43455-regs = { path = "../cyw43455-regs" }
+tock-registers.workspace = true
 zerocopy.workspace = true

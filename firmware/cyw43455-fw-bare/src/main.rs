@@ -2,15 +2,19 @@
 #![no_main]
 
 mod d11;
+mod d11_queue;
 mod dma64;
 mod erom;
 mod exception;
 mod mmio;
 mod mpu;
 mod phy;
+mod phy_setup;
 mod phy_tables;
 mod pmu;
+mod report;
 mod sdio;
+mod tx_check;
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -171,9 +175,10 @@ pub extern "C" fn rust_main() -> ! {
     if let Some(mut core) = d11_running.take() {
         let probe_ok = phy::probe_and_report(&mut core).is_ok();
         append_log(unsafe { &mut *tel_ptr }, b"PHY probe done\n");
-        if probe_ok {
-            let _ = phy::capture_rx_and_report(core);
+        if probe_ok && let Ok((core, rx, ap)) = phy::capture_rx_and_report(core) {
             append_log(unsafe { &mut *tel_ptr }, b"D11 RX capture done\n");
+            tx_check::run_and_report(core, rx, ap);
+            append_log(unsafe { &mut *tel_ptr }, b"D11 TX check done\n");
         }
     }
 

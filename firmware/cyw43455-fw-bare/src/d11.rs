@@ -10,12 +10,15 @@
 
 use crate::dma64;
 use crate::mmio::{CHIPCOMMON, RegisterWindow, dmb};
+use crate::report;
 use core::marker::PhantomData;
 use core::ptr;
 use cyw43455_fw::d11_report::{
     D11_REPORT_ADDR, D11_REPORT_MAGIC, D11Report, InitVal, UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC,
     UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
 };
+use cyw43455_fw::tx::{TxFifo, TxStatus};
+use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
     BcmaResetCtl, D11ClkCtlSt, D11Ioctl, MacControl, PhyVersion, bcma, chipcommon, d11,
 };
@@ -41,14 +44,30 @@ impl dma64::Direction for D11Rx {
     }
 }
 
+impl dma64::RxDirection for D11Rx {}
+
+/// D11 TX DMA64 channel of the voice queue, which stock also uses for management frames.
+pub struct D11Tx;
+
+impl D11Tx {
+    pub const FIFO: TxFifo = TxFifo::Voice;
+}
+
+impl dma64::Direction for D11Tx {
+    const BASE: usize = D11_BASE + d11::XMT0_OFFSET + Self::FIFO as usize * d11::XMT_STRIDE;
+    fn window() -> &'static RegisterWindow {
+        &D11
+    }
+}
+
+impl dma64::TxDirection for D11Tx {}
+
 /// ARM Cortex-R4 clock inferred from 1 MHz D11 TSF measurement (~160 MHz).
 const CYCLES_PER_US: u32 = 160;
 /// Maximum SHM byte offset (corerev 54 has 0xD00+ 16-bit words -> < 0x2000 B).
 const MAX_SHM_BYTE_OFF: u32 = 0x2000;
-/// Maximum AMT slot count allocated by stock firmware (`0x0006_75D8`).
-const MAX_AMT_SLOTS: u32 = 12;
-/// Full hardware AMT slot count cleared by stock `0x0004_8334`.
-const AMT_CLEAR_COUNT: u32 = 64;
+/// Hardware address-match table size (`0x0004_8334`).
+const AMT_SLOTS: u32 = 64;
 /// Maximum template RAM end offset (byte address in template memory).
 const MAX_TPL_END: u32 = 0x1_0000;
 /// Distinct poison pattern written before ucode load to prove loader works.
@@ -66,6 +85,7 @@ pub enum D11Error {
     PoisonFailed = 7,
     UcodeMismatch = 8,
     FifoSetupTimeout = 9,
+    BadTxStatus = 10,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,10 +104,17 @@ impl TryFrom<u32> for ShmOffset {
 #[derive(Clone, Copy, Debug)]
 pub struct AmtSlot(u32);
 
+impl AmtSlot {
+    /// Slot stock 7.45.265 keeps its own MAC address in.
+    const STATION: Self = Self(63);
+    /// Attributes of that slot: valid, plus bit 3 (match as receiver address).
+    const STATION_ATTR: u32 = 0x8008;
+}
+
 impl TryFrom<u32> for AmtSlot {
     type Error = D11Error;
     fn try_from(slot: u32) -> Result<Self, Self::Error> {
-        if slot >= MAX_AMT_SLOTS {
+        if slot >= AMT_SLOTS {
             return Err(D11Error::BadOffset);
         }
         Ok(Self(slot))
@@ -114,6 +141,20 @@ impl ObjSel {
 struct ObjMem;
 
 impl ObjMem {
+    fn write_amt(slot: AmtSlot, mac_lo: u32, mac_hi_attr: u32) {
+        let off = slot.0 << 3;
+        Self::write32(ObjSel::Amt, off, mac_lo);
+        Self::write32(ObjSel::Amt, off + 4, mac_hi_attr);
+    }
+
+    fn read_amt(slot: AmtSlot) -> (u32, u32) {
+        let off = slot.0 << 3;
+        (
+            Self::read32(ObjSel::Amt, off),
+            Self::read32(ObjSel::Amt, off + 4),
+        )
+    }
+
     #[inline]
     fn read_shm16(off: ShmOffset) -> u16 {
         D11.write32(
@@ -254,6 +295,20 @@ fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> 
 #[derive(Clone, Copy, Debug)]
 pub struct PhyReg(u16);
 
+/// Values of the 9-bit radio register `0x4A` for each modulation.
+#[derive(Clone, Copy, Debug)]
+pub struct TxFilterCodes {
+    pub ofdm: u16,
+    pub cck: u16,
+}
+
+impl PhyReg {
+    pub const fn new(reg: u16) -> Self {
+        assert!(reg <= 0x1FFF);
+        Self(reg)
+    }
+}
+
 impl TryFrom<u16> for PhyReg {
     type Error = D11Error;
     fn try_from(reg: u16) -> Result<Self, Self::Error> {
@@ -266,6 +321,13 @@ impl TryFrom<u16> for PhyReg {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RadioReg(u16);
+
+impl RadioReg {
+    pub const fn new(reg: u16) -> Self {
+        assert!(reg <= 0x1FFF);
+        Self(reg)
+    }
+}
 
 impl TryFrom<u16> for RadioReg {
     type Error = D11Error;
@@ -408,6 +470,15 @@ impl Phy<'_> {
                 _ => break,
             }
         }
+    }
+
+    /// Keeps the D11 clock running, or lets the core gate it again (`0x001E_6F98`).
+    pub fn force_clock(&mut self, on: bool) {
+        let ioctl = D11_WRAP_BASE + bcma::IOCTL_OFFSET;
+        let mut value = LocalRegisterCopy::<u32, D11Ioctl::Register>::new(D11_WRAP.read32(ioctl));
+        value.modify(D11Ioctl::FGC.val(u32::from(on)));
+        D11_WRAP.write32(ioctl, value.get());
+        let _ = D11_WRAP.read32(ioctl);
     }
 
     pub fn delay_us(&self, us: u32) {
@@ -640,20 +711,6 @@ impl D11Core<Reset> {
 }
 
 impl D11Core<Clocked> {
-    fn write_amt(&mut self, slot: AmtSlot, mac_lo: u32, mac_hi_attr: u32) {
-        let off = slot.0 << 3;
-        ObjMem::write32(ObjSel::Amt, off, mac_lo);
-        ObjMem::write32(ObjSel::Amt, off + 4, mac_hi_attr);
-    }
-
-    fn read_amt(&self, slot: AmtSlot) -> (u32, u32) {
-        let off = slot.0 << 3;
-        (
-            ObjMem::read32(ObjSel::Amt, off),
-            ObjMem::read32(ObjSel::Amt, off + 4),
-        )
-    }
-
     /// Poisons ucode RAM with `UCODE_POISON` and verifies readback so a broken
     /// loader can never pass on stale SRAM retained across D11 core reset.
     fn poison_and_verify_ucode(&mut self, word_count: usize) -> bool {
@@ -773,7 +830,7 @@ impl D11Core<Loaded> {
             .unwrap_or(0xFFFF);
 
         // Clear all 64 hardware AMT slots matching stock 0x0004_8334.
-        for slot in 0..AMT_CLEAR_COUNT {
+        for slot in 0..AMT_SLOTS {
             let off = slot << 3;
             ObjMem::write32(ObjSel::Amt, off, 0);
             ObjMem::write32(ObjSel::Amt, off + 4, 0);
@@ -829,6 +886,23 @@ impl D11Core<Suspended> {
             .unwrap_or(0xFFFF)
     }
 
+    /// Makes the MAC accept frames for `mac`, acknowledge them, and match ACKs to our frames.
+    pub fn set_station_address(&mut self, mac: [u8; 6]) {
+        let [a, b, c, d, e, f] = mac;
+        ObjMem::write_amt(
+            AmtSlot::STATION,
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from(u16::from_le_bytes([e, f])) | AmtSlot::STATION_ATTR << 16,
+        );
+    }
+
+    /// Hands the microcode the baseband filter codes it loads into radio register `0x4A`
+    /// before each frame (end of stock `0x001D_08F8`). A zero code mutes the transmitter.
+    pub fn set_tx_filter(&mut self, codes: TxFilterCodes) {
+        self.write_shm16_checked(d11::SHM_TX_FILTER_OFDM, codes.ofdm);
+        self.write_shm16_checked(d11::SHM_TX_FILTER_CCK, codes.cck);
+    }
+
     pub fn write_shm16_checked(&self, byte_off: u32, val: u16) {
         if let Ok(o) = ShmOffset::try_from(byte_off) {
             ObjMem::write_shm16(o, val);
@@ -851,8 +925,7 @@ impl D11Core<Suspended> {
         let mc = D11.read32(D11_BASE + d11::MACCONTROL_OFFSET)
             | (MacControl::INFRA::SET + MacControl::DISCARD_PMQ::SET).value;
         D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
-        // Stock 7.45.265 `maccontrol` RX-path defaults (`0x12C`, `0x500`, `0x50C`) from live snap.
-        D11.write32(D11_BASE + 0x12C, 0xBAE7_A86C);
+        // Stock 7.45.265 RX-path defaults from a live snapshot.
         D11.write16(D11_BASE + 0x500, 0x4000);
         D11.write16(D11_BASE + 0x50C, 0xFF00);
         // intrcvlazy: deliver DMA RX immediately per frame (FRAME_CNT = 1, TIMEOUT = 0).
@@ -863,10 +936,6 @@ impl D11Core<Suspended> {
         let g688 = D11.read16(D11_BASE + 0x688);
         D11.write16(D11_BASE + 0x688, g688 & 0x0FFF);
         D11.write16(D11_BASE + 0x69C, 1);
-        let oe = D11.read16(D11_BASE + 0x49E);
-        D11.write16(D11_BASE + 0x49E, oe | 0x3000);
-        let ov = D11.read16(D11_BASE + 0x49C);
-        D11.write16(D11_BASE + 0x49C, ov | 0x3000);
         // FUN_001c15f4 sets macintmask = 0x10000 (MI_DMAINT), d11[0x128] = 0x4000, d11[0x24] = 0x10000.
         D11.write32(D11_BASE + 0x128, 0x0000_4000);
         D11.write32(D11_BASE + 0x024, 0x0001_0000);
@@ -901,12 +970,6 @@ impl D11Core<Suspended> {
         }
         if let Ok(o) = ShmOffset::try_from(d11::SHM_FIFO_CFG_B) {
             ObjMem::write_shm16(o, 0x2F00);
-        }
-        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_80) {
-            ObjMem::write_shm16(o, 8);
-        }
-        if let Ok(o) = ShmOffset::try_from(d11::SHM_RX_CFG_5C) {
-            ObjMem::write_shm16(o, 10);
         }
 
         let hw_sz = (D11.read32(D11_BASE + d11::MACHWCAP_OFFSET) & 0x0FF8) as u16;
@@ -1012,6 +1075,30 @@ impl D11Core<RxEnabled> {
         D11.read32(D11_BASE + d11::MACINTSTATUS_OFFSET)
     }
 
+    /// Pops one completed frame from the TX status FIFO (`wlc_bmac_txstatus`, `0x001B_FDBC`).
+    /// Each entry is two packages of four words. The second one holds timing data.
+    pub fn take_tx_status(&mut self) -> Result<Option<TxStatus>, D11Error> {
+        let Some(package) = Self::pop_tx_status_package()? else {
+            return Ok(None);
+        };
+        Self::pop_tx_status_package()?.ok_or(D11Error::BadTxStatus)?;
+        Ok(Some(TxStatus::from_package(package)))
+    }
+
+    /// `None` if the FIFO is empty. The other words may only be read after a valid first one,
+    /// or they can belong to an entry that arrives in between.
+    fn pop_tx_status_package() -> Result<Option<[u32; 4]>, D11Error> {
+        let word = |n: usize| D11.read32(D11_BASE + d11::TXSTATUS_OFFSET + 4 * n);
+        let first = LocalRegisterCopy::<u32, TxStatusWord0::Register>::new(word(0));
+        if first.get() == u32::MAX {
+            // What a core that is gone reads as.
+            return Err(D11Error::BadTxStatus);
+        }
+        Ok(first
+            .is_set(TxStatusWord0::VALID)
+            .then(|| [first.get(), word(1), word(2), word(3)]))
+    }
+
     /// Suspends the MAC cleanly and waits for `MACSSPNDD` (`0x001C_06F4` style).
     pub fn disable_rx(self) -> Result<D11Core<Suspended>, D11Error> {
         let mc = (MacControl::IHR_EN::SET
@@ -1033,21 +1120,8 @@ impl D11Core<RxEnabled> {
     }
 }
 
-fn publish_report(rep: &mut D11Report) {
-    let dst = D11_REPORT_ADDR as *mut D11Report;
-    // Write body first, then magic last with dmb() so host polling sees a complete report.
-    let mut tmp = *rep;
-    tmp.magic = [0; 8];
-    unsafe {
-        ptr::write_volatile(dst, tmp);
-    }
-    dmb();
-    let magic_dst = dst as *mut [u8; 8];
-    unsafe {
-        ptr::write_volatile(magic_dst, D11_REPORT_MAGIC);
-    }
-    dmb();
-    rep.magic = D11_REPORT_MAGIC;
+fn publish_report(rep: &D11Report) {
+    unsafe { report::publish(D11_REPORT_ADDR, rep, D11_REPORT_MAGIC) };
 }
 
 /// Runs Milestone 3/4b D11 bring-up, SHM/AMT self-tests, poisons ucode RAM, loads &
@@ -1068,7 +1142,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         Err(e) => {
             rep.state = U32::new(0xE001);
             rep.err_code = U32::new(e as u32);
-            publish_report(&mut rep);
+            publish_report(&rep);
             return Err(e);
         }
     };
@@ -1078,7 +1152,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         Err(e) => {
             rep.state = U32::new(0xE002);
             rep.err_code = U32::new(e as u32);
-            publish_report(&mut rep);
+            publish_report(&rep);
             return Err(e);
         }
     };
@@ -1100,9 +1174,9 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     if let Ok(slot0) = AmtSlot::try_from(0) {
         let mac_lo = 0x5545_4302u32;
         let mac_hi_attr = 0x8001_0100u32;
-        core_clk.write_amt(slot0, mac_lo, mac_hi_attr);
-        let (rb_lo, rb_hi) = core_clk.read_amt(slot0);
-        core_clk.write_amt(slot0, 0, 0);
+        ObjMem::write_amt(slot0, mac_lo, mac_hi_attr);
+        let (rb_lo, rb_hi) = ObjMem::read_amt(slot0);
+        ObjMem::write_amt(slot0, 0, 0);
         rep.amt_rb_mac_lo = U32::new(rb_lo);
         rep.amt_rb_mac_hi_attr = U32::new(rb_hi);
         rep.amt_test_ok = U32::new(u32::from(rb_lo == mac_lo && rb_hi == mac_hi_attr));
@@ -1123,13 +1197,13 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         Err(D11Error::NoStage) => {
             rep.state = U32::new(1);
             rep.err_code = U32::new(D11Error::NoStage as u32);
-            publish_report(&mut rep);
+            publish_report(&rep);
             return Ok(None);
         }
         Err(e) => {
             rep.state = U32::new(0xE004);
             rep.err_code = U32::new(e as u32);
-            publish_report(&mut rep);
+            publish_report(&rep);
             return Err(e);
         }
     };
@@ -1139,7 +1213,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     if !poison_ok {
         rep.state = U32::new(0xE007);
         rep.err_code = U32::new(D11Error::PoisonFailed as u32);
-        publish_report(&mut rep);
+        publish_report(&rep);
         return Err(D11Error::PoisonFailed);
     }
 
@@ -1155,7 +1229,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     if mismatches != 0 || w0_read != w0_wrote {
         rep.state = U32::new(0xE008);
         rep.err_code = U32::new(D11Error::UcodeMismatch as u32);
-        publish_report(&mut rep);
+        publish_report(&rep);
         return Err(D11Error::UcodeMismatch);
     }
 
@@ -1164,7 +1238,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         Err(e) => {
             rep.state = U32::new(0xE005);
             rep.err_code = U32::new(e as u32);
-            publish_report(&mut rep);
+            publish_report(&rep);
             return Err(e);
         }
     };
@@ -1173,7 +1247,7 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     if let Err(e) = suspended.configure_fifos() {
         rep.state = U32::new(0xE009);
         rep.err_code = U32::new(e as u32);
-        publish_report(&mut rep);
+        publish_report(&rep);
         return Err(e);
     }
 
@@ -1198,6 +1272,6 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         rep.bom_rev_minor = U32::new(ObjMem::read_shm16(min) as u32);
     }
     rep.state = U32::new(2);
-    publish_report(&mut rep);
+    publish_report(&rep);
     Ok(Some(suspended))
 }

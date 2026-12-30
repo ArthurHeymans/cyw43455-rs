@@ -22,6 +22,10 @@ pub const RX_REPORT_ADDR: u32 = 0x0025_F600;
 pub const RX_REPORT_MAGIC: [u8; 8] = *b"CYWRX001";
 pub const RX_SAMPLE_LEN: usize = 160;
 
+/// Address of `TxReport` in the telemetry page, after `RxReport`.
+pub const TX_REPORT_ADDR: u32 = 0x0025_F800;
+pub const TX_REPORT_MAGIC: [u8; 8] = *b"CYWTX002";
+
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct UcodeStageHeader {
@@ -179,3 +183,29 @@ impl Default for RxReport {
         }
     }
 }
+
+/// Result of the on-air TX check (`CYWTX002`).
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct TxReport {
+    pub magic: [u8; 8],
+    pub state: U32,
+    pub err_code: U32,
+    /// Frames handed to the TX FIFO, and how many of those asked for an ACK.
+    pub queued: U32,
+    pub ack_requested: U32,
+    pub completed: U32,
+    pub acked: U32,
+    /// Transmissions over the air, including retries.
+    pub attempts: U32,
+    /// Probe responses addressed to our MAC.
+    pub probe_responses: U32,
+    pub macintstatus: U32,
+    /// AP the unicast frames went to.
+    pub peer: [u8; 6],
+    pub pad: [u8; 2],
+}
+
+const _: () = {
+    assert!(RX_REPORT_ADDR as usize + core::mem::size_of::<RxReport>() <= TX_REPORT_ADDR as usize);
+};

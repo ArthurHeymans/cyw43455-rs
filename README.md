@@ -8,8 +8,8 @@ Reverse-engineering tools and `no_std` Rust firmware groundwork for the CYW43455
 - `crates/cyw43455-regs` — `no_std` SDIO backplane, ARMCR4, and D11 MAC register/bitfield definitions (`tock-registers`).
 - `crates/cyw43455-tool` — host CLI (`inspect`, `extract`) for pulling `ucode.bin`, `templateram.bin`, `rom_patched.bin`, and merged `complete.bin`.
 - `firmware/cyw43455-fw-stub` — `thumbv7r-none-eabi` `#![no_std]` stub linked at `0x22D000` (`LENGTH = 0x4000`, past the firmware tail `0x22CC1D` and reclaim section `[0x21F060, 0x22CAD4)`).
-- `firmware/cyw43455-fw-bare` — standalone `#![no_std]` bare-metal Cortex-R4 Rust firmware at `0x198000` with stock MPU setup, real ROM-vectored exception trampolines at `0x199C00`, and SDIO F2 DMA64 SDPCM echo (`cyw43455-rs-bare.bin`).
-- `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`).
+- `firmware/cyw43455-fw-bare` — standalone `#![no_std]` bare-metal Cortex-R4 Rust firmware at `0x198000` with stock MPU setup, its own exception vectors and trampolines at `0x199C00`, SDIO F2 DMA64 SDPCM echo, D11 MAC and AC-PHY bring-up, and 802.11 receive and transmit on 2.4 GHz channel 1 (`cyw43455-rs-bare.bin`). It starts from a powered-off chip. The only Broadcom code it runs is the D11 microcode. It also uses register init values and PHY tables taken from the stock firmware.
+- `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`). With `load_ucode=1` it also checks beacon reception and that an access point acknowledges and answers our frames.
 - `tools/ghidra` — headless Ghidra setup script (`SetupCyw43455.java`) for `ARM:LE:32:v7` analysis.
 - `dumps/` — local gitignored firmware/ROM dumps (never committed).
 

@@ -41,8 +41,14 @@ pub trait Direction {
     fn window() -> &'static RegisterWindow;
 }
 
+pub trait TxDirection: Direction {}
+pub trait RxDirection: Direction {}
+
 pub struct Tx;
 pub struct Rx;
+
+impl TxDirection for Tx {}
+impl RxDirection for Rx {}
 
 impl Direction for Tx {
     const BASE: usize = 0x1800_4200;
@@ -94,16 +100,22 @@ fn wait_state<D: Direction>(target: D64Status0::STATE::Value) -> Result<(), DmaE
 }
 
 impl Channel<Tx, Disabled> {
+    /// Stops the SDIO TX channel, which may still run when we take over the chip.
+    ///
+    /// Only for SDIO: the same suspend write to a D11 channel kills its TX queue until the
+    /// next core reset. The queue still takes frames but never sends them.
+    ///
     /// # Safety
-    /// Caller must hold exclusive ownership of `XMT0`.
-    pub unsafe fn reset() -> Result<Self, DmaError> {
+    /// Caller must hold exclusive ownership of `Tx::BASE`.
+    pub unsafe fn reset_tx() -> Result<Self, DmaError> {
+        let win = Tx::window();
         unsafe {
-            SDIODEV.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, D64TxCtrl::SE::SET.value);
+            win.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, D64TxCtrl::SE::SET.value);
         }
         let mut suspended = false;
         for _ in 0..50_000 {
             let s = LocalRegisterCopy::<u32, D64Status0::Register>::new(
-                SDIODEV.read32(Tx::BASE + dma64::STATUS0_OFFSET),
+                win.read32(Tx::BASE + dma64::STATUS0_OFFSET),
             );
             match s.read_as_enum(D64Status0::STATE) {
                 Some(D64Status0::STATE::Value::Disabled)
@@ -119,7 +131,7 @@ impl Channel<Tx, Disabled> {
             return Err(DmaError::Timeout);
         }
         unsafe {
-            SDIODEV.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, 0);
+            win.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, 0);
         }
         wait_state::<Tx>(D64Status0::STATE::Value::Disabled)?;
         Ok(Self {
@@ -127,21 +139,35 @@ impl Channel<Tx, Disabled> {
             _state: PhantomData,
         })
     }
+}
+
+impl<D: TxDirection> Channel<D, Disabled> {
+    /// Takes a channel that is idle because its core just came out of reset.
+    ///
+    /// # Safety
+    /// The channel must not have been started since, and the caller must own it.
+    pub const unsafe fn idle_after_core_reset() -> Self {
+        Self {
+            _dir: PhantomData,
+            _state: PhantomData,
+        }
+    }
 
     /// Programs `ADDRLOW`/`ADDRHIGH` while disabled, enables `XE | PD | BL=Burst64`,
-    /// and waits for `STATE == Idle` (when CYW43455 reloads `CURR_DESC` from `ADDRLOW`).
+    /// and waits for `STATE == Idle`.
     ///
     /// # Safety
     /// `ring_addr` must point to a valid zeroed/initialized TX descriptor ring of `RING_LEN`.
-    pub unsafe fn enable(self, ring_addr: u32) -> Result<Channel<Tx, Enabled>, DmaError> {
+    pub unsafe fn enable_tx(self, ring_addr: u32) -> Result<Channel<D, Enabled>, DmaError> {
+        let win = D::window();
         dmb();
         unsafe {
-            SDIODEV.write_dma32(Tx::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
-            SDIODEV.write_dma32(Tx::BASE + dma64::ADDRHIGH_OFFSET, 0);
+            win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
+            win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
             let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + D64TxCtrl::BL::Burst64).value;
-            SDIODEV.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, ctrl);
+            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
-        wait_state::<Tx>(D64Status0::STATE::Value::Idle)?;
+        wait_state::<D>(D64Status0::STATE::Value::Idle)?;
         Ok(Channel {
             _dir: PhantomData,
             _state: PhantomData,
@@ -149,8 +175,8 @@ impl Channel<Tx, Disabled> {
     }
 }
 
-impl<D: Direction> Channel<D, Disabled> {
-    /// Resets a generic DMA64 RX channel (`SDIO` or `D11`).
+impl<D: RxDirection> Channel<D, Disabled> {
+    /// Resets a DMA64 RX channel (`SDIO` or `D11`).
     ///
     /// # Safety
     /// Caller must hold exclusive ownership of `D::BASE`.
@@ -270,6 +296,13 @@ impl<const N: usize> Ring<N> {
         (idx < N).then_some(idx)
     }
 
+    /// Whether descriptor `next` can be filled, given the channel's current descriptor. One
+    /// stays free, because a full ring would look empty. `None` if `curr_off` is not in the ring.
+    pub fn has_space(&self, next: usize, curr_off: usize) -> Option<bool> {
+        self.idx_from_curr(curr_off)
+            .map(|busy| (next + 1) % N != busy)
+    }
+
     #[inline]
     pub fn buf_addr(&self, idx: usize) -> usize {
         self.buf_base + (idx % N) * BUF_SIZE
@@ -308,6 +341,22 @@ impl<const N: usize> Ring<N> {
             self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
         }
     }
+
+    /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
+    /// matching stock `dma_txfast` (`0x0019_D9C0`: `0xE000_0000`).
+    pub fn post_tx_desc(&mut self, idx: usize, len: usize) {
+        assert!(len <= BUF_SIZE);
+        let mut c1 = D64DescCtrl1::SOF::SET.value
+            | D64DescCtrl1::EOF::SET.value
+            | D64DescCtrl1::IOC::SET.value;
+        if idx == N - 1 {
+            c1 |= D64DescCtrl1::EOT::SET.value;
+        }
+        let c2 = (len as u32) & D64DescCtrl2::BC.mask;
+        unsafe {
+            self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
+        }
+    }
 }
 
 pub struct SdioDma {
@@ -328,7 +377,7 @@ impl SdioDma {
     /// # Safety
     /// Must only be called once (exclusive ownership of `XMT0`, `RCV0`, and the fixed TCM rings).
     pub unsafe fn init(rx_offset: usize) -> Result<Self, DmaError> {
-        let tx_dis = unsafe { Channel::<Tx, Disabled>::reset()? };
+        let tx_dis = unsafe { Channel::<Tx, Disabled>::reset_tx()? };
         let rx_dis = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
 
         let mut tx_ring = unsafe { Ring::<RING_LEN>::new(TX_RING_ADDR, TX_BUF_BASE) };
@@ -347,7 +396,7 @@ impl SdioDma {
             rx.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
         }
 
-        let tx = unsafe { tx_dis.enable(TX_RING_ADDR as u32)? };
+        let tx = unsafe { tx_dis.enable_tx(TX_RING_ADDR as u32)? };
 
         Ok(Self {
             tx,
@@ -377,11 +426,9 @@ impl SdioDma {
 
     /// Returns `true` if at least one TX descriptor slot is free (`N - 1` max in-flight).
     pub fn tx_has_space(&self) -> bool {
-        let curr = self.tx.curr_desc_offset();
-        let Some(tx_in) = self.tx_ring.idx_from_curr(curr) else {
-            return false;
-        };
-        (self.tx_out + 1) % RING_LEN != tx_in
+        self.tx_ring
+            .has_space(self.tx_out, self.tx.curr_desc_offset())
+            .unwrap_or(false)
     }
 
     fn repost_rx(&mut self, idx: usize) {
@@ -480,16 +527,7 @@ impl SdioDma {
             if len == 0 || len > BUF_SIZE {
                 return RxOutcome::RxError;
             }
-            let mut c1 =
-                (D64DescCtrl1::SOF::SET + D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value;
-            if tx_idx == RING_LEN - 1 {
-                c1 |= D64DescCtrl1::EOT::SET.value;
-            }
-            let c2 = (len as u32) & D64DescCtrl2::BC.mask;
-            let buf_addr = self.tx_ring.buf_addr(tx_idx) as u32;
-            unsafe {
-                self.tx_ring.write_desc(tx_idx, c1, c2, buf_addr);
-            }
+            self.tx_ring.post_tx_desc(tx_idx, len);
             self.tx_out = (tx_idx + 1) % RING_LEN;
             let ptr_off = self.tx_ring.ptr_offset(self.tx_out);
             unsafe {

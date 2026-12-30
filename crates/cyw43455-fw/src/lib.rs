@@ -4,6 +4,7 @@ pub mod d11_report;
 pub mod sdpcm;
 pub mod symbols;
 pub mod telemetry;
+pub mod tx;
 
 use core::fmt;
 use zerocopy::little_endian::{U32, U64};

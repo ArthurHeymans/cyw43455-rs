@@ -179,8 +179,18 @@ pub mod d11 {
     pub const TXFIFO_EXTRA_OFFSET: usize = 0xB00;
     pub const TXFIFO_EXTRA2_OFFSET: usize = 0xB04;
 
-    /// D11 DMA64 RX FIFO 0 register block offset (`0x1800_1220`).
+    /// D11 TX status FIFO: four words, popped by reading them (`wlc_bmac_txstatus`, `0x001B_FDBC`).
+    pub const TXSTATUS_OFFSET: usize = 0x170;
+
+    /// D11 DMA64 RX FIFO 0 (`0x1800_1220`).
     pub const RCV0_OFFSET: usize = 0x220;
+    /// D11 DMA64 TX FIFO 0 (`0x1800_1200`). Each further FIFO is one stride up.
+    pub const XMT0_OFFSET: usize = 0x200;
+    pub const XMT_STRIDE: usize = 0x40;
+
+    /// SHM words the microcode copies to radio register `0x4A` per frame (`0x001D_08F8`).
+    pub const SHM_TX_FILTER_OFDM: u32 = 0x190;
+    pub const SHM_TX_FILTER_CCK: u32 = 0x192;
 
     /// Key PSM shared-memory (SHM) byte offsets (added for `FUN_001C_1408` FIFO setup).
     pub const SHM_FIFO_CFG_A: u32 = 0x19E;
@@ -465,3 +475,43 @@ register_bitfields! [u16,
         GMODE OFFSET(15) NUMBITS(1) [],
     ],
 ];
+
+/// TX header control and TX status words of `corerev 54`.
+pub mod tx {
+    use tock_registers::register_bitfields;
+
+    register_bitfields! [u16,
+        /// First control word of `D11AcTxh`. Older cores put IMMEDIATE_ACK at bit 0. Here bit
+        /// 0 selects a short header format, and the microcode hangs if we set it.
+        pub MacTxControlLow [
+            IMMEDIATE_ACK OFFSET(7) NUMBITS(1) [],
+            IGNORE_PMQ OFFSET(9) NUMBITS(1) [],
+            AUTO_SEQUENCE OFFSET(11) NUMBITS(1) [],
+            START_MSDU OFFSET(14) NUMBITS(1) []
+        ],
+        pub MacTxControlHigh [
+            /// The TX status reports one attempt count instead of one per rate.
+            SINGLE_ATTEMPT_COUNT OFFSET(1) NUMBITS(1) []
+        ],
+        /// `TxFrameID` of the TX header, returned in the TX status.
+        pub TxFrameId [
+            /// The queue the frame is on. The MAC never sends a frame that names another one.
+            QUEUE OFFSET(0) NUMBITS(3) [],
+            SEQUENCE OFFSET(5) NUMBITS(10) []
+        ]
+    ];
+
+    register_bitfields! [u32,
+        pub TxStatusWord0 [
+            VALID OFFSET(0) NUMBITS(1) [],
+            /// Why the MAC gave up on the frame without sending it. 0 if it did send it.
+            SUPPRESS_REASON OFFSET(4) NUMBITS(4) [],
+            ACK_RECEIVED OFFSET(15) NUMBITS(1) [],
+            FRAME_ID OFFSET(16) NUMBITS(16) []
+        ],
+        pub TxStatusWord2 [
+            /// Valid with `MacTxControlHigh::SINGLE_ATTEMPT_COUNT`.
+            ATTEMPTS OFFSET(0) NUMBITS(16) []
+        ]
+    ];
+}

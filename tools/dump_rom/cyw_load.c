@@ -47,10 +47,12 @@
 #define D11_REP_BASE    0x0025F400u
 #define PHY_REP_BASE    0x0025F500u
 #define RX_REP_BASE     0x0025F600u
+#define TX_REP_BASE     0x0025F800u
 #define TEL_SIZE        1024u
 #define D11_REP_SIZE    128u
 #define PHY_REP_SIZE    128u
 #define RX_REP_SIZE     512u
+#define TX_REP_SIZE     256u
 #define RX_SAMPLE_LEN   160u
 
 #define TEL_OFF_VER         8u
@@ -583,6 +585,53 @@ static int wait_and_check_rx_report(struct load_ctx *ctx)
 	return 0;
 }
 
+static int wait_and_check_tx_report(struct load_ctx *ctx)
+{
+	u8 buf[TX_REP_SIZE];
+	u32 state, err_code, wanted, acked, responses;
+	int i;
+
+	if (!load_ucode)
+		return 0;
+
+	for (i = 0; i < 200; i++) {
+		if (!bp_rw(ctx, false, TX_REP_BASE, buf, sizeof(buf)) &&
+		    memcmp(buf, "CYWTX002", 8) == 0)
+			break;
+		msleep(10);
+	}
+	if (i == 200) {
+		pr_err("cyw_load: [tx-rs] timed out waiting for CYWTX002\n");
+		return -ETIMEDOUT;
+	}
+
+	state = get_unaligned_le32(buf + 8);
+	err_code = get_unaligned_le32(buf + 12);
+	wanted = get_unaligned_le32(buf + 20);
+	acked = get_unaligned_le32(buf + 28);
+	responses = get_unaligned_le32(buf + 36);
+
+	pr_info("cyw_load: [tx-rs] state=0x%x err=%u queued=%u completed=%u attempts=%u mis=0x%08x\n",
+		state, err_code, get_unaligned_le32(buf + 16),
+		get_unaligned_le32(buf + 24), get_unaligned_le32(buf + 32),
+		get_unaligned_le32(buf + 40));
+	pr_info("cyw_load: [tx-rs] peer=%pM acked=%u/%u probe_responses=%u\n",
+		buf + 44, acked, wanted, responses);
+	if (state != 1) {
+		/* `PhyError` in the firmware. */
+		pr_err("cyw_load: [tx-rs] FAIL: %s (err=%u)\n",
+		       err_code == 7 ? "no access point heard on channel 1" : "check did not finish",
+		       err_code);
+		return -EIO;
+	}
+	if (acked == 0 || responses == 0) {
+		pr_err("cyw_load: [tx-rs] FAIL: nothing acknowledged or answered us\n");
+		return -EIO;
+	}
+	pr_info("cyw_load: [tx-rs] on-air TX PASS\n");
+	return 0;
+}
+
 static int wait_and_check_d11_report(struct load_ctx *ctx)
 {
 	u8 buf[D11_REP_SIZE];
@@ -956,7 +1005,7 @@ static int start_bare(struct load_ctx *ctx)
 	const struct firmware *fw = NULL;
 	u8 clk = 0;
 	u32 chipid, erom, rstvec, vec_rb;
-	int err, test_err, i;
+	int err, test_err, tx_err = 0, i;
 
 	err = request_firmware(&fw, fw_name, &ctx->func1->dev);
 	if (err) {
@@ -1034,6 +1083,8 @@ static int start_bare(struct load_ctx *ctx)
 			err = bp_rw(ctx, true, PHY_REP_BASE, zeros, PHY_REP_SIZE);
 		if (!err)
 			err = bp_rw(ctx, true, RX_REP_BASE, zeros, RX_REP_SIZE);
+		if (!err)
+			err = bp_rw(ctx, true, TX_REP_BASE, zeros, TX_REP_SIZE);
 		kfree(zeros);
 		if (err)
 			goto err_dis;
@@ -1082,6 +1133,10 @@ static int start_bare(struct load_ctx *ctx)
 		int d11_err = wait_and_check_d11_report(ctx);
 		int phy_err = d11_err ? 0 : wait_and_check_phy_report(ctx);
 		int rx_err = (d11_err || phy_err) ? 0 : wait_and_check_rx_report(ctx);
+
+		/* Depends on an access point in range, so the SDIO suite runs either way. */
+		if (!d11_err && !phy_err && !rx_err)
+			tx_err = wait_and_check_tx_report(ctx);
 		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
 		pr_info("cyw_load: pre-f2 tel1 err=%d magic=%.8s ver=%u state=0x%x sctlr=0x%08x beat=%u is=0x%08x exc=%u pc=0x%x lr=0x%x spsr=0x%x dfsr=0x%x dfar=0x%x\n",
 			err, ctx->tel1,
@@ -1134,7 +1189,7 @@ static int start_bare(struct load_ctx *ctx)
 
 	sdio_release_host(ctx->func1);
 	release_firmware(fw);
-	return test_err;
+	return test_err ?: tx_err;
 
 err_halt:
 	/* Stop the CPU and the D11 core while the backplane is still reachable. */
