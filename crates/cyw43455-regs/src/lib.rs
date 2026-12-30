@@ -34,10 +34,38 @@ pub mod chipcommon {
     pub const CORECONTROL_OFFSET: usize = 0x008;
     pub const UART0_OFFSET: usize = 0x300;
     pub const EROMPTR_OFFSET: usize = 0x0FC;
+    pub const CLK_CTL_ST_OFFSET: usize = 0x1E0;
+    pub const PMU_CONTROL_OFFSET: usize = 0x600;
+    pub const MIN_RES_MASK_OFFSET: usize = 0x618;
+    pub const MAX_RES_MASK_OFFSET: usize = 0x61C;
+    pub const RES_TABLE_SEL_OFFSET: usize = 0x620;
+    pub const RES_DEP_MASK_OFFSET: usize = 0x624;
+    pub const RES_UPDN_TIMER_OFFSET: usize = 0x628;
     pub const CHIPCTL_ADDR_OFFSET: usize = 0x650;
     pub const CHIPCTL_DATA_OFFSET: usize = 0x654;
     /// `chipcontrol` register index holding template RAM base (`bits[25:16] << 8`).
     pub const PMU_CHIPCTL_TPL_REG: u32 = 4;
+    pub const REGCTL_ADDR_OFFSET: usize = 0x658;
+    pub const REGCTL_DATA_OFFSET: usize = 0x65C;
+    pub const PLLCTL_ADDR_OFFSET: usize = 0x660;
+    pub const PLLCTL_DATA_OFFSET: usize = 0x664;
+
+    tock_registers::register_bitfields! [u32,
+        pub PmuControl [
+            /// Crystal frequency code. 15 is 37.4 MHz.
+            CRYSTAL_FREQUENCY OFFSET(2) NUMBITS(5) [],
+            /// Do not keep the slow clock running while waiting.
+            NO_ILP_ON_WAIT OFFSET(9) NUMBITS(1) [],
+            /// Loads the `pllcontrol` words into the PLL.
+            PLL_CONTROL_UPDATE OFFSET(10) NUMBITS(1) [],
+            /// Crystal cycles (in units of 128 kHz) per slow-clock tick.
+            ILP_DIVIDER OFFSET(16) NUMBITS(16) []
+        ],
+        pub ClockControlStatus [
+            ALP_AVAILABLE OFFSET(16) NUMBITS(1) [],
+            HT_AVAILABLE OFFSET(17) NUMBITS(1) []
+        ]
+    ];
 }
 
 /// AXI/BCMA wrapper offsets (relative to a core's `wrapbase`).

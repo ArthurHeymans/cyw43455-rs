@@ -1,6 +1,6 @@
 //! Cortex-R4 exception handling and telemetry fault publication.
 //!
-//! Mask ROM vectors `0x04..0x1C` branch to fixed RAM offsets:
+//! The vectors at `0x04..0x1C`, which `_start` installs, branch to these RAM addresses:
 //! - Undef:    `0x00199C00` (offset `0x00`)
 //! - SVC:      `0x00199C1C` (offset `0x1C`)
 //! - Prefetch: `0x00199C38` (offset `0x38`)

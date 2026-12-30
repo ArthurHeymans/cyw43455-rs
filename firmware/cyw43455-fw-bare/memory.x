@@ -1,8 +1,8 @@
 /* Standalone bare-metal ARM Cortex-R4 image for CYW43455 (800 KiB TCM SRAM).
  *
- * - Word 0 at 0x00198000 is copied to 0x00000000 by the SDIO loader before releasing CR4.
- * - Mask ROM vectors 0x04..0x1C branch to fixed RAM offsets 0x00199C00..0x00199CC0,
- *   so EXC_TRAMP reserves that region with real Thumb-2 trampolines.
+ * - The SDIO loader copies word 0 at 0x00198000 to 0x00000000 before releasing CR4, and
+ *   `_start` copies the other exception vectors.
+ * - The vectors branch to 0x00199C00..0x00199CC0, so EXC_TRAMP reserves that region.
  * - Initial main stack grows down from 0x0025E000 (well clear of telemetry at 0x0025F000).
  * - Dedicated exception stack grows down from 0x0025EF00.
  */

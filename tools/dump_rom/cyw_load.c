@@ -14,6 +14,8 @@
 
 #define SBSDIO_FUNC1_SBADDRLOW      0x1000A
 #define SBSDIO_FUNC1_CHIPCLKCSR     0x1000E
+#define SBSDIO_FUNC1_SDIOPULLUP     0x1000F
+#define SBSDIO_FORCE_ALP            0x01
 #define SBSDIO_FORCE_HW_CLKREQ_OFF  0x20
 #define SBSDIO_ALP_AVAIL_REQ        0x08
 #define SBSDIO_HT_AVAIL_REQ         0x10
@@ -987,23 +989,23 @@ static int start_bare(struct load_ctx *ctx)
 		err = err ? err : -ETIMEDOUT;
 		goto err_dis;
 	}
-	sdio_writeb(ctx->func1, SBSDIO_HT_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
-	for (i = 0; i < 50 && !err; i++) {
-		clk = sdio_readb(ctx->func1, SBSDIO_FUNC1_CHIPCLKCSR, &err);
-		if ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) == (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))
-			break;
-		msleep(10);
-	}
-	if (err || ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) != (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))) {
-		pr_err("cyw_load: HT clock timeout clk=0x%02x err=%d\n", clk, err);
-		err = err ? err : -ETIMEDOUT;
+
+	/* Keep the crystal clock on, or backplane reads stall on a cold chip. */
+	sdio_writeb(ctx->func1, SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_FORCE_ALP, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+	if (err) {
+		pr_err("cyw_load: force ALP clock err=%d\n", err);
 		goto err_dis;
 	}
+	udelay(65);
+	sdio_writeb(ctx->func1, 0, SBSDIO_FUNC1_SDIOPULLUP, NULL);
 
 	chipid = bp_read32(ctx, CC_BASE, &err);
-	erom = bp_read32(ctx, CC_EROMPTR, &err);
-	if (err)
+	if (!err)
+		erom = bp_read32(ctx, CC_EROMPTR, &err);
+	if (err) {
+		pr_err("cyw_load: backplane read err=%d\n", err);
 		goto err_dis;
+	}
 	find_wraps(ctx, erom);
 	pr_info("cyw_load: chipid=0x%08x erom=0x%08x cr4_wrap=0x%08x d11_wrap=0x%08x fw_size=%zu\n",
 		chipid, erom, ctx->cr4_wrap, ctx->d11_wrap, fw->size);
@@ -1061,6 +1063,21 @@ static int start_bare(struct load_ctx *ctx)
 	}
 
 	release_cr4_reset(ctx);
+
+	/* A cold chip only has the crystal clock. The firmware starts the PLL. */
+	sdio_writeb(ctx->func1, SBSDIO_HT_AVAIL_REQ, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+	for (i = 0; i < 50 && !err; i++) {
+		clk = sdio_readb(ctx->func1, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+		if ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) == (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))
+			break;
+		msleep(10);
+	}
+	if (err || ((clk & (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL)) != (SBSDIO_HT_AVAIL | SBSDIO_ALP_AVAIL))) {
+		pr_err("cyw_load: HT clock timeout clk=0x%02x err=%d\n", clk, err);
+		err = err ? err : -ETIMEDOUT;
+		goto err_halt;
+	}
+
 	{
 		int d11_err = wait_and_check_d11_report(ctx);
 		int phy_err = d11_err ? 0 : wait_and_check_phy_report(ctx);
@@ -1081,12 +1098,13 @@ static int start_bare(struct load_ctx *ctx)
 			get_unaligned_le32(ctx->tel1 + 396));
 		if (err || memcmp(ctx->tel1, "CYW43RS1", 8) != 0) {
 			err = -EIO;
-			goto err_dis;
+			goto err_halt;
 		}
 		if (d11_err || phy_err || rx_err) {
-			pr_err("cyw_load: D11/PHY/RX verification failed (d11=%d phy=%d rx=%d)\n", d11_err, phy_err, rx_err);
-			err = d11_err ? d11_err : (phy_err ? phy_err : rx_err);
-			goto err_dis;
+			pr_err("cyw_load: D11/PHY/RX verification failed (d11=%d phy=%d rx=%d)\n",
+			       d11_err, phy_err, rx_err);
+			err = d11_err ?: phy_err ?: rx_err;
+			goto err_halt;
 		}
 	}
 
@@ -1118,8 +1136,13 @@ static int start_bare(struct load_ctx *ctx)
 	release_firmware(fw);
 	return test_err;
 
+err_halt:
+	/* Stop the CPU and the D11 core while the backplane is still reachable. */
+	hold_passive(ctx);
 err_dis:
 	sdio_disable_func(ctx->func1);
+	/* The backplane is out of reach now, so load_remove() must not use it. */
+	ctx->cr4_wrap = 0;
 err_rel:
 	sdio_release_host(ctx->func1);
 	release_firmware(fw);

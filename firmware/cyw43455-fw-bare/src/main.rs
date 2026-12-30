@@ -9,6 +9,7 @@ mod mmio;
 mod mpu;
 mod phy;
 mod phy_tables;
+mod pmu;
 mod sdio;
 
 use core::arch::{asm, global_asm};
@@ -18,16 +19,22 @@ use cyw43455_regs::chipcommon;
 use zerocopy::little_endian::{U32, U64};
 
 global_asm!(
-    // Vector 0 (copied to 0x00000000 by the SDIO loader) must be self-contained
-    // because only word 0 is intercepted by the ARMCR4 reset-vector logic;
-    // 0x00000004..0x00000040 are read-only mask ROM.
-    // 0xF198 0xB83E = Thumb-2 `b.w 0x00198080` (_start).
+    // Exception vectors. The CPU takes them from address 0, so each branch is encoded for
+    // that address, not for where the image is linked. The SDIO loader writes the first word
+    // there to start us, and `_start` copies the rest. They are zero after power-on.
     ".section .vectors, \"ax\"",
     ".align 2",
     ".thumb",
     ".global _vectors",
     "_vectors:",
-    ".short 0xF198, 0xB83E", // Reset -> 0x00198080 (_start)
+    "b.w . + 0x00198080",        // Reset -> _start
+    "b.w . + 0x00199C00 - 0x04", // Undefined instruction
+    "b.w . + 0x00199C1C - 0x08", // Supervisor call
+    "b.w . + 0x00199C38 - 0x0C", // Prefetch abort
+    "b.w . + 0x00199C5A - 0x10", // Data abort
+    "b.w . + 0x00199C7C - 0x14", // Reserved
+    "b.w . + 0x00199C9E - 0x18", // IRQ
+    "b.w . + 0x00199CC0 - 0x1C", // FIQ
     ".section .text.start, \"ax\"",
     ".align 2",
     ".thumb",
@@ -39,6 +46,13 @@ global_asm!(
     "bic r0, r0, #0x1f",
     "orr r0, r0, #0xd3",
     "msr cpsr_cf, r0",
+    // Install the exception vectors.
+    "ldr r0, =_vectors",
+    "movs r1, #0",
+    "ldmia r0, {{r2-r9}}",
+    "stmia r1, {{r2-r9}}",
+    "dsb",
+    "isb",
     // Main stack sits well below telemetry (0x0025F000) and exception stack (0x0025EF00).
     "ldr sp, =0x0025E000",
     // Zero .bss.
@@ -117,6 +131,9 @@ pub extern "C" fn rust_main() -> ! {
     // Enable stock MPU map first so 0x1800_0000.. is Shareable Device before any MMIO access.
     let sctlr = mpu::init();
     enable_cycle_counter();
+    if pmu::init().is_err() {
+        halt_always!(0xC10C);
+    }
 
     let chipid = mmio::CHIPCOMMON.read32(0x1800_0000 + chipcommon::CHIPID_OFFSET);
     let caps = mmio::CHIPCOMMON.read32(0x1800_0000 + chipcommon::CAPABILITIES_OFFSET);
