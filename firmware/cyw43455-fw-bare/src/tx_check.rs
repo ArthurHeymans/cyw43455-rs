@@ -9,14 +9,11 @@ use crate::dma64::RING_LEN;
 use crate::phy::{self, HeardAp, PhyError};
 use crate::report;
 use cyw43455_fw::d11_report::{TX_REPORT_ADDR, TX_REPORT_MAGIC, TxReport};
-use cyw43455_fw::scan::Channel;
 use cyw43455_fw::tx::{AckPolicy, BROADCAST, MacAddr, ProbeRequest, TxOutcome};
 use zerocopy::little_endian::U32;
 
 /// Locally administered address used for the check.
 const STATION: MacAddr = [0x02, 0x43, 0x45, 0x55, 0x00, 0x01];
-const CHANNEL: u8 = 1;
-const CHANSPEC: u16 = Channel::new(CHANNEL).unwrap().chanspec();
 const LISTEN_MS: u32 = 500;
 
 /// Whether `buf` is an intact probe response from `ap` to us.
@@ -51,19 +48,17 @@ fn run(
     ap: Option<HeardAp>,
     report: &mut TxReport,
 ) -> Result<(), PhyError> {
-    let ap = ap
-        .filter(|ap| ap.channel == CHANNEL)
-        .ok_or(PhyError::NoAccessPoint)?;
+    let ap = ap.ok_or(PhyError::NoAccessPoint)?;
     report.peer = ap.bssid;
 
-    phy::set_channel_1(&mut core.phy())?;
-    core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, CHANSPEC);
+    phy::tune(&mut core.phy(), ap.channel)?;
+    core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, ap.channel.chanspec());
     core.set_station_address(STATION);
 
     let mut tx = unsafe { TxQueue::start() }.map_err(|_| PhyError::DmaError)?;
     let mut mac = core.enable_rx();
 
-    let checked = exchange(&mut mac, &mut rx, &mut tx, ap.bssid, report);
+    let checked = exchange(&mut mac, &mut rx, &mut tx, ap, report);
     report.macintstatus = U32::new(mac.macintstatus());
     // Turn the MAC off even if the check failed.
     mac.disable_rx().map_err(|_| PhyError::MacSuspendTimeout)?;
@@ -74,7 +69,7 @@ fn exchange(
     mac: &mut D11Core<RxEnabled>,
     rx: &mut RxQueue,
     tx: &mut TxQueue,
-    ap: MacAddr,
+    ap: HeardAp,
     report: &mut TxReport,
 ) -> Result<(), PhyError> {
     let send = |tx: &mut TxQueue, sequence, destination, ack| {
@@ -82,7 +77,7 @@ fn exchange(
             destination,
             source: STATION,
             ssid: &[],
-            chanspec: CHANSPEC,
+            chanspec: ap.channel.chanspec(),
             sequence,
             ack,
         })
@@ -92,7 +87,7 @@ fn exchange(
     report.queued += 1;
     let mut unacked = [None; 4];
     for (sequence, slot) in (2..).zip(&mut unacked) {
-        *slot = Some(send(tx, sequence, ap, AckPolicy::Immediate)?);
+        *slot = Some(send(tx, sequence, ap.bssid, AckPolicy::Immediate)?);
         report.queued += 1;
         report.ack_requested += 1;
     }
@@ -112,7 +107,7 @@ fn exchange(
                 report.acked += 1;
             }
         }
-        rx.drain(|buf| report.probe_responses += u32::from(is_probe_response(buf, ap)));
+        rx.drain(|buf| report.probe_responses += u32::from(is_probe_response(buf, ap.bssid)));
     }
     Ok(())
 }

@@ -1,10 +1,14 @@
-//! AC-PHY rev 20 / Radio 20691 channel setup for 2.4 GHz channel 1, 20 MHz.
+//! AC-PHY rev 20 / Radio 20691 setup for 20 MHz channels in the 2.4 GHz band.
 //!
 //! `phy::init_acphy_2g` + `phy::tune_2g_channel` reproduce part of stock's channel-set
 //! sequencer (`0x001D_EC9C`). These steps are the rest: every register that stock
 //! 7.45.265 writes and those two leave different, grouped by the stock function that
 //! writes it last. Values come from an ordered trace of all PHY/radio writes on a
-//! Pi 5 (board 0x06e4), so gains, TX power and filters hold for channel 1 on that board.
+//! Pi 5 (board 0x06e4), so gains, TX power and filters hold for that board.
+//!
+//! The trace was made on channel 1. On channels 2, 4, 6 and 8 stock writes the same, but for
+//! calibration results. On channel 11 it also uses narrower TX filters and slightly less power,
+//! which we do not do yet.
 
 use crate::d11::{PhyReg, RadioReg};
 
@@ -22,7 +26,7 @@ const fn radio(reg: u16, value: u16) -> Op {
 }
 
 #[rustfmt::skip]
-pub static CHANNEL_1_HT20: &[Op] = &[
+pub static SETUP_2G_HT20: &[Op] = &[
     // `0x001D_2E30` radio power-up
     radio(0x087, 0x8303),
     // `0x001D_2D98` radio bias
@@ -61,8 +65,6 @@ pub static CHANNEL_1_HT20: &[Op] = &[
     radio(0x0A4, 0x0003), radio(0x081, 0x000A), radio(0x07F, 0x0205),
     // `0x001D_2B74` bandwidth and AFE clock
     phy(0x40D, 0x00FD),
-    // `0x001D_2954` resampler
-    phy(0x603, 0x91C3), phy(0x602, 0x005A), phy(0x607, 0x91C3), phy(0x606, 0x005A),
     // `0x001C_EF1C` RX chain enable
     phy(0x7F0, 0x0003),
     // `0x001D_C38C` TX/RX filters

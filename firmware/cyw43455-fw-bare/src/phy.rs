@@ -25,7 +25,7 @@ pub const SHM_CURRENT_CHANNEL: u32 = 0x00A0;
 /// An access point heard during the RX capture.
 #[derive(Clone, Copy, Debug)]
 pub struct HeardAp {
-    pub channel: u8,
+    pub channel: Channel,
     pub bssid: [u8; 6],
 }
 
@@ -43,7 +43,7 @@ impl HeardAp {
             .filter(|element| element.first() == Some(&DS_PARAMETER))
             .find_map(|element| element.get(2).copied())?;
         (channel == tuned).then_some(Self {
-            channel,
+            channel: Channel::new(channel)?,
             bssid: *buf.get(BSSID..)?.first_chunk()?,
         })
     }
@@ -928,7 +928,7 @@ pub fn init(core: &mut D11Core<Suspended>) -> Result<[u32; 3], PhyError> {
 
 /// Completes the channel setup with what stock was seen to write.
 fn apply_recorded_setup(phy: &mut Phy<'_>) {
-    for op in phy_setup::CHANNEL_1_HT20 {
+    for op in phy_setup::SETUP_2G_HT20 {
         match *op {
             Op::Phy(reg, value) => phy.write_phy(reg, value),
             Op::Radio(reg, value) => phy.write_radio(reg, value),
@@ -939,13 +939,21 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
     }
 }
 
-/// Tunes to a 20 MHz channel to receive.
-///
-/// Uses the setup recorded on channel 1 everywhere. The parts that depend on the channel only
-/// matter for transmitting.
+/// Matches the baseband clock to the channel (`0x001D_2954`).
+fn set_resampler(phy: &mut Phy<'_>, freq_mhz: u16) {
+    let divisor = 3 * u64::from(freq_mhz);
+    let ratio = ((2560 << 24) + divisor / 2) / divisor;
+    for (high, low) in [(0x602, 0x603), (0x606, 0x607)] {
+        phy.write_phy(PhyReg::new(low), ratio as u16);
+        phy.write_phy(PhyReg::new(high), (ratio >> 16) as u16);
+    }
+}
+
+/// Tunes to a 20 MHz channel.
 pub fn tune(phy: &mut Phy<'_>, channel: Channel) -> Result<(), PhyError> {
-    tune_2g_channel(phy, channel.number(), true)?;
+    let (freq_mhz, _) = tune_2g_channel(phy, channel.number(), true)?;
     apply_recorded_setup(phy);
+    set_resampler(phy, freq_mhz);
     calibrate_rx_dc_offset(phy);
     Ok(())
 }
@@ -1075,14 +1083,6 @@ pub fn capture_rx_and_report(
     rep.err_code = U32::new(0);
     publish_rx_report(&rep);
     Ok((core, rx, heard))
-}
-
-/// Tunes to channel 1 (20 MHz) and completes stock's channel setup so the PHY can transmit.
-pub fn set_channel_1(phy: &mut Phy<'_>) -> Result<(), PhyError> {
-    tune_2g_channel(phy, 1, false)?;
-    apply_recorded_setup(phy);
-    calibrate_rx_dc_offset(phy);
-    Ok(())
 }
 
 /// Resets the baseband state machines (`0x001D_61C8`).
