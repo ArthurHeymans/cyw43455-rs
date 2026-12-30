@@ -4,6 +4,7 @@ use crate::d11::{D11Core, D11Error, RxEnabled, Suspended};
 use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::phy::{self, PhyError};
 use cyw43455_fw::dot11::MacAddr;
+use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Rate;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::tx::{TxFrame, TxStatus};
@@ -69,6 +70,11 @@ impl Radio {
         })
     }
 
+    /// Loads a key into the hardware, or removes it.
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: Option<&[u8; 16]>) {
+        self.core.set_key(slot, peer, key);
+    }
+
     /// Changes whose frames to receive, on the channel we are on.
     pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
         self.core.set_access_point(bssid);
@@ -94,7 +100,7 @@ impl Radio {
 
     /// Queues a frame as it is.
     pub fn send(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
-        self.tx.send(frame, false, |_| Ok(()))
+        self.tx.send(frame, false)
     }
 
     /// The next frame that is done, and its rate if it carried data.

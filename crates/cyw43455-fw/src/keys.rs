@@ -4,13 +4,8 @@
 //! The host does the key exchange and installs the keys here.
 
 use crate::dot11::{self, EthernetHeader, Header, MacAddr, flags, is_group};
-use aes::Aes128;
-use ccm::aead::{AeadInOut, KeyInit};
-use ccm::consts::{U8, U13};
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
-
-type Ccm = ccm::Ccm<Aes128, U8, U13>;
 
 /// `brcmf_wsec_key_le`, the argument of the `wsec_key` variable.
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
@@ -62,6 +57,12 @@ pub enum Slot {
     Group(GroupIndex),
 }
 
+impl GroupIndex {
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupIndex(u8);
 
@@ -110,9 +111,17 @@ fn stream_slot(stream: Option<u8>) -> usize {
     stream.map_or(STREAMS - 1, |stream| usize::from(stream) % (STREAMS - 1))
 }
 
+/// Length of the header in front of the encrypted part.
+pub const CCMP_HEADER_LEN: usize = 8;
+/// Length of the check value behind the encrypted part.
+pub const MIC_LEN: usize = 8;
+
+/// Says that a CCMP header has all eight bytes. The index of the key is above it.
+const EXTENDED: u8 = 1 << 5;
+
+/// What we keep track of for a key. The hardware has the key itself.
 struct Key {
     bytes: [u8; 16],
-    cipher: Ccm,
     /// Removed keys stay until the link ends, so that their counters survive if the host
     /// installs them again: a repeated frame number gives the data away.
     in_use: bool,
@@ -122,61 +131,18 @@ struct Key {
     received: [u64; STREAMS],
 }
 
-/// Length of the header in front of the encrypted part.
-pub const CCMP_HEADER_LEN: usize = 8;
-/// Length of the check value behind the encrypted part.
-pub const MIC_LEN: usize = 8;
-
-/// Says that a CCMP header has all eight bytes. The index of the key is above it.
-const EXTENDED: u8 = 1 << 5;
-
-/// The part of the header the check value covers. `tid` is the QoS stream, if there is one.
-fn authenticated(header: &Header, tid: Option<u8>) -> ([u8; 24], usize) {
-    /// The hardware may change these when it sends the frame again.
-    const CHANGING_FLAGS: u8 = flags::RETRY | 1 << 4 | 1 << 5;
-    /// Subtype bits other than the one for QoS.
-    const CHANGING_KIND: u8 = 0x70;
-    const FRAGMENT: u16 = 0xF;
-    let mut out = [0; 24];
-    out[0] = header.kind & !CHANGING_KIND;
-    out[1] = header.flags & !CHANGING_FLAGS | flags::PROTECTED;
-    out[2..8].copy_from_slice(&header.receiver);
-    out[8..14].copy_from_slice(&header.transmitter);
-    out[14..20].copy_from_slice(&header.third);
-    out[20..22].copy_from_slice(&(header.sequence.get() & FRAGMENT).to_le_bytes());
-    match tid {
-        Some(tid) => {
-            out[22] = tid;
-            (out, 24)
-        }
-        None => (out, 22),
-    }
-}
-
-fn nonce(header: &Header, tid: Option<u8>, number: u64) -> [u8; 13] {
-    let mut out = [0; 13];
-    out[0] = tid.unwrap_or(0);
-    out[1..7].copy_from_slice(&header.transmitter);
-    out[7..].copy_from_slice(&number.to_be_bytes()[2..]);
-    out
-}
-
 impl Key {
-    fn new(key: [u8; 16], received: u64) -> Self {
+    const fn new(bytes: [u8; 16], received: u64) -> Self {
         Self {
-            bytes: key,
-            cipher: Ccm::new(&key.into()),
+            bytes,
             in_use: true,
             sent: 0,
             received: [received; STREAMS],
         }
     }
 
-    /// Encrypts `body` in place. It must have room for the CCMP header in front of the data and
-    /// for the check value behind it.
-    fn seal(&mut self, header: &Header, body: &mut [u8]) -> Option<()> {
-        let (ccmp, rest) = body.split_first_chunk_mut::<CCMP_HEADER_LEN>()?;
-        let (data, mic) = rest.split_last_chunk_mut::<MIC_LEN>()?;
+    /// The header for the next frame. `None` once all numbers are used up.
+    fn next_header(&mut self) -> Option<[u8; CCMP_HEADER_LEN]> {
         const LAST_NUMBER: u64 = (1 << 48) - 1;
         if self.sent == LAST_NUMBER {
             return None;
@@ -184,60 +150,37 @@ impl Key {
         self.sent += 1;
         let [n0, n1, n2, n3, n4, n5, ..] = self.sent.to_le_bytes();
         // Pairwise keys have index 0.
-        *ccmp = [n0, n1, 0, EXTENDED, n2, n3, n4, n5];
-        let (aad, aad_len) = authenticated(header, None);
-        let tag = self
-            .cipher
-            .encrypt_inout_detached(
-                &nonce(header, None, self.sent).into(),
-                &aad[..aad_len],
-                data.into(),
-            )
-            .ok()?;
-        mic.copy_from_slice(&tag);
-        Some(())
+        Some([n0, n1, 0, EXTENDED, n2, n3, n4, n5])
     }
 
-    /// Decrypts `body` in place and returns the data. `None` if it was tampered with or is a
-    /// repetition.
-    fn open<'a>(
-        &mut self,
-        header: &Header,
-        tid: Option<u8>,
-        body: &'a mut [u8],
-    ) -> Option<&'a mut [u8]> {
-        let (&mut [n0, n1, _, _, n2, n3, n4, n5], rest) = body.split_first_chunk_mut()?;
+    /// Whether a frame with this header is newer than the last one of its stream.
+    fn accept(&mut self, stream: Option<u8>, ccmp: [u8; CCMP_HEADER_LEN]) -> bool {
+        let [n0, n1, _, _, n2, n3, n4, n5] = ccmp;
         let number = u64::from_le_bytes([n0, n1, n2, n3, n4, n5, 0, 0]);
-        let received = &mut self.received[stream_slot(tid)];
-        if number <= *received {
-            return None;
+        let last = &mut self.received[stream_slot(stream)];
+        let is_new = number > *last;
+        if is_new {
+            *last = number;
         }
-        let (data, mic) = rest.split_last_chunk_mut::<MIC_LEN>()?;
-        let (aad, aad_len) = authenticated(header, tid);
-        self.cipher
-            .decrypt_inout_detached(
-                &nonce(header, tid, number).into(),
-                &aad[..aad_len],
-                (&mut *data).into(),
-                &(*mic).into(),
-            )
-            .ok()?;
-        *received = number;
-        Some(data)
+        is_new
     }
 }
 
 /// How to send a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protection {
+pub enum Envelope {
     Plain,
-    /// With [`Port::seal`].
-    Sealed,
+    /// The hardware encrypts what follows this header with the pairwise key.
+    Sealed([u8; CCMP_HEADER_LEN]),
 }
 
-/// The key is missing or used up.
+/// What became of the encryption of a received frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CannotSeal;
+pub enum Seal {
+    /// The hardware found a key, and the check value was right.
+    Opened,
+    Broken,
+}
 
 /// The way data takes over a link. On a secured link nothing but the key exchange passes until
 /// there is a key.
@@ -267,8 +210,9 @@ impl Port {
         }
     }
 
-    pub fn apply(&mut self, command: KeyCommand) {
-        match command {
+    /// Notes a change of the keys. The caller also has to tell the hardware.
+    pub fn apply(&mut self, command: &KeyCommand) {
+        match *command {
             KeyCommand::Install {
                 slot,
                 key,
@@ -285,40 +229,32 @@ impl Port {
         }
     }
 
-    fn pairwise(&mut self) -> Option<&mut Key> {
-        self.pairwise.as_mut().filter(|key| key.in_use)
-    }
-
     /// How to send a frame with this Ethernet type. `None` if it must not be sent now.
-    pub fn protection(&mut self, kind: [u8; 2]) -> Option<Protection> {
-        let has_key = self.pairwise().is_some();
-        match (self.secured, kind == dot11::EAPOL) {
-            (false, _) => Some(Protection::Plain),
-            (true, true) if !self.exchange_sealed => Some(Protection::Plain),
-            (true, _) => has_key.then_some(Protection::Sealed),
+    pub fn envelope(&mut self, kind: [u8; 2]) -> Option<Envelope> {
+        let is_plain = kind == dot11::EAPOL && !self.exchange_sealed;
+        if !self.secured || is_plain {
+            return Some(Envelope::Plain);
         }
-    }
-
-    /// Encrypts the body of a frame to the access point in place. It must have room for the CCMP
-    /// header in front of the data and for the check value behind it.
-    pub fn seal(&mut self, header: &Header, body: &mut [u8]) -> Result<(), CannotSeal> {
-        self.pairwise()
-            .and_then(|key| key.seal(header, body))
-            .ok_or(CannotSeal)
+        self.pairwise
+            .as_mut()
+            .filter(|key| key.in_use)?
+            .next_header()
+            .map(Envelope::Sealed)
     }
 
     /// Turns the body of a received data frame into an Ethernet frame. `None` if it must not
-    /// pass.
+    /// pass. `seal` tells what the hardware did, if the frame was encrypted.
     pub fn open<'a>(
         &mut self,
         header: &Header,
         body: &'a mut [u8],
+        seal: Seal,
     ) -> Option<(EthernetHeader, &'a [u8])> {
         let (stream, body) = dot11::data_body(header, body)?;
         let sealed = header.flags & flags::PROTECTED != 0;
         let data = match (self.secured, sealed) {
-            (true, true) => self.unseal(header, stream, body)?,
-            (_, false) => body,
+            (true, true) => self.unwrap(header, stream, body, seal)?,
+            (_, false) => &*body,
             (false, true) => return None,
         };
         let (ethernet, payload) = dot11::to_ethernet(header, data)?;
@@ -332,24 +268,29 @@ impl Port {
         Some((ethernet, payload))
     }
 
-    fn unseal<'a>(
+    /// Takes the CCMP header and check value off a decrypted body.
+    fn unwrap<'a>(
         &mut self,
         header: &Header,
         stream: Option<u8>,
-        body: &'a mut [u8],
-    ) -> Option<&'a mut [u8]> {
-        let info = *body.get(3)?;
-        if info & EXTENDED == 0 {
-            return None;
-        }
+        body: &'a [u8],
+        seal: Seal,
+    ) -> Option<&'a [u8]> {
+        let (&ccmp, rest) = body.split_first_chunk::<CCMP_HEADER_LEN>()?;
+        let (data, _) = rest.split_last_chunk::<MIC_LEN>()?;
+        let info = ccmp[3];
         let slot = Slot::from_index(u32::from(info >> 6))?;
-        if (slot == Slot::Pairwise) == is_group(header.receiver) {
+        if seal != Seal::Opened
+            || info & EXTENDED == 0
+            || (slot == Slot::Pairwise) == is_group(header.receiver)
+        {
             return None;
         }
         self.key(slot)
             .as_mut()
             .filter(|key| key.in_use)?
-            .open(header, stream, body)
+            .accept(stream, ccmp)
+            .then_some(data)
     }
 }
 
@@ -357,99 +298,89 @@ impl Port {
 mod tests {
     use super::*;
 
-    /// CCMP test vector of IEEE 802.11 (annex M.6.4).
-    const KEY: [u8; 16] = [
-        0xC9, 0x7C, 0x1F, 0x67, 0xCE, 0x37, 0x11, 0x85, 0x51, 0x4A, 0x8A, 0x19, 0xF2, 0xBD, 0xD5,
-        0x2F,
-    ];
-    const NUMBER: u64 = 0xB503_9776_E70C;
-    const HEADER: [u8; 24] = [
-        0x08, 0x48, 0xC3, 0x2C, 0x0F, 0xD2, 0xE1, 0x28, 0xA5, 0x7C, 0x50, 0x30, 0xF1, 0x84, 0x44,
-        0x08, 0xAB, 0xAE, 0xA5, 0xB8, 0xFC, 0xBA, 0x80, 0x33,
-    ];
-    const PLAIN: [u8; 20] = [
-        0xF8, 0xBA, 0x1A, 0x55, 0xD0, 0x2F, 0x85, 0xAE, 0x96, 0x7B, 0xB6, 0x2F, 0xB6, 0xCD, 0xA8,
-        0xEB, 0x7E, 0x78, 0xA0, 0x50,
-    ];
-    const SEALED: [u8; 36] = [
-        0x0C, 0xE7, 0x00, 0x20, 0x76, 0x97, 0x03, 0xB5, 0xF3, 0xD0, 0xA2, 0xFE, 0x9A, 0x3D, 0xBF,
-        0x23, 0x42, 0xA6, 0x43, 0xE4, 0x32, 0x46, 0xE8, 0x0C, 0x3C, 0x04, 0xD0, 0x19, 0x78, 0x45,
-        0xCE, 0x0B, 0x16, 0xF9, 0x76, 0x23,
-    ];
-
-    #[test]
-    fn matches_the_standard() {
-        let header = Header::ref_from_bytes(&HEADER).unwrap();
-        let mut key = Key::new(KEY, 0);
-        key.sent = NUMBER - 1;
-        let mut body = [0; 36];
-        body[8..28].copy_from_slice(&PLAIN);
-        key.seal(header, &mut body).unwrap();
-        assert_eq!(body, SEALED);
-
-        assert_eq!(
-            key.open(header, None, &mut body).as_deref(),
-            Some(&PLAIN[..])
-        );
-        // The same frame again, and a changed one.
-        assert!(key.open(header, None, &mut SEALED.clone()).is_none());
-        let mut changed = SEALED;
-        changed[20] ^= 1;
-        assert!(Key::new(KEY, 0).open(header, None, &mut changed).is_none());
-    }
+    const IP: [u8; 2] = [0x08, 0x00];
+    const FROM_AP: Header = Header {
+        kind: dot11::Kind::Data as u8,
+        flags: flags::FROM_NETWORK,
+        duration: U16::ZERO,
+        receiver: [2; 6],
+        transmitter: [4; 6],
+        third: [4; 6],
+        sequence: U16::ZERO,
+    };
 
     fn install() -> KeyCommand {
         KeyCommand::Install {
             slot: Slot::Pairwise,
-            key: KEY,
+            key: [7; 16],
             received: 0,
         }
     }
 
+    fn plain(kind: [u8; 2]) -> [u8; 9] {
+        [0xAA, 0xAA, 3, 0, 0, 0, kind[0], kind[1], 1]
+    }
+
     #[test]
     fn never_repeats_a_frame_number() {
-        let header = Header::ref_from_bytes(&HEADER).unwrap();
         let mut port = Port::new(true);
-        let send = |port: &mut Port| {
-            let mut body = [0; 36];
-            port.seal(header, &mut body).map(|()| body[0])
+        let number = |port: &mut Port| match port.envelope(IP) {
+            Some(Envelope::Sealed(header)) => Some(header[0]),
+            _ => None,
         };
-        assert_eq!(send(&mut port), Err(CannotSeal));
-        port.apply(install());
-        assert_eq!(send(&mut port), Ok(1));
-        port.apply(install());
-        assert_eq!(send(&mut port), Ok(2));
-        port.apply(KeyCommand::Remove(Slot::Pairwise));
-        assert_eq!(send(&mut port), Err(CannotSeal));
-        port.apply(install());
-        assert_eq!(send(&mut port), Ok(3));
+        assert_eq!(number(&mut port), None);
+        port.apply(&install());
+        assert_eq!(number(&mut port), Some(1));
+        port.apply(&install());
+        assert_eq!(number(&mut port), Some(2));
+        port.apply(&KeyCommand::Remove(Slot::Pairwise));
+        assert_eq!(number(&mut port), None);
+        port.apply(&install());
+        assert_eq!(number(&mut port), Some(3));
     }
 
     /// Message 3 of 4 again, after we installed the key: our answer to the first got lost.
     #[test]
     fn answers_the_key_exchange_as_it_came() {
-        const IP: [u8; 2] = [0x08, 0x00];
-        let header = Header {
-            flags: flags::FROM_NETWORK,
-            receiver: [2; 6],
-            ..*Header::ref_from_bytes(&HEADER).unwrap()
-        };
-        let header = Header {
-            sequence: U16::new(0),
-            ..header
-        };
-        let plain = |kind: [u8; 2]| [0xAA, 0xAA, 3, 0, 0, 0, kind[0], kind[1], 1];
-
         let mut port = Port::new(true);
-        assert_eq!(port.protection(IP), None);
-        assert!(port.open(&header, &mut plain(IP)).is_none());
-        assert!(port.open(&header, &mut plain(dot11::EAPOL)).is_some());
-        port.apply(install());
-        assert_eq!(port.protection(IP), Some(Protection::Sealed));
-        assert!(port.open(&header, &mut plain(IP)).is_none());
-        assert!(port.open(&header, &mut plain(dot11::EAPOL)).is_some());
-        assert_eq!(port.protection(dot11::EAPOL), Some(Protection::Plain));
+        let open = |port: &mut Port, kind| {
+            port.open(&FROM_AP, &mut plain(kind), Seal::Broken)
+                .is_some()
+        };
+        assert_eq!(port.envelope(IP), None);
+        assert!(!open(&mut port, IP));
+        assert!(open(&mut port, dot11::EAPOL));
+        port.apply(&install());
+        assert!(matches!(port.envelope(IP), Some(Envelope::Sealed(_))));
+        assert!(!open(&mut port, IP));
+        assert!(open(&mut port, dot11::EAPOL));
+        assert_eq!(port.envelope(dot11::EAPOL), Some(Envelope::Plain));
 
-        assert_eq!(Port::new(false).protection(IP), Some(Protection::Plain));
+        assert_eq!(Port::new(false).envelope(IP), Some(Envelope::Plain));
+    }
+
+    #[test]
+    fn only_passes_new_frames_with_a_good_seal() {
+        let mut port = Port::new(true);
+        port.apply(&install());
+        let header = Header {
+            flags: FROM_AP.flags | flags::PROTECTED,
+            ..FROM_AP
+        };
+        let sealed = |number: u8| {
+            let mut body = [0; 8 + 9 + 8];
+            body[..8].copy_from_slice(&[number, 0, 0, EXTENDED, 0, 0, 0, 0]);
+            body[8..17].copy_from_slice(&plain(IP));
+            body
+        };
+        let mut open = |number, seal| {
+            port.open(&header, &mut sealed(number), seal)
+                .map(|(_, payload)| payload.len())
+        };
+        assert_eq!(open(5, Seal::Broken), None);
+        assert_eq!(open(5, Seal::Opened), Some(1));
+        assert_eq!(open(5, Seal::Opened), None);
+        assert_eq!(open(4, Seal::Opened), None);
+        assert_eq!(open(6, Seal::Opened), Some(1));
     }
 }

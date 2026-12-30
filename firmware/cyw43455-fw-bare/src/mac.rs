@@ -13,7 +13,7 @@ use cyw43455_fw::dot11::{
     self, Beacon, EthernetHeader, Header, Kind, MacAddr, Management, Outgoing, flags,
 };
 use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
-use cyw43455_fw::keys::{CCMP_HEADER_LEN, KeyCommand, MIC_LEN, Port, Protection};
+use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
 use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
@@ -138,6 +138,7 @@ impl Link {
         &mut self,
         header: &Header,
         body: &'a mut [u8],
+        seal: Seal,
         station: MacAddr,
     ) -> Option<(EthernetHeader, &'a [u8])> {
         let is_for_us = header.receiver == station || dot11::is_group(header.receiver);
@@ -153,7 +154,7 @@ impl Link {
         if header.flags & flags::RETRY != 0 && self.seen[stream] == sequence {
             return None;
         }
-        let frame = self.port.open(header, body)?;
+        let frame = self.port.open(header, body, seal)?;
         self.seen[stream] = sequence;
         Some(frame)
     }
@@ -177,28 +178,27 @@ impl Link {
             true => self.ap.rates.basic,
             false => self.rate.rate(),
         };
-        let sealed = self.port.protection(kind)? == Protection::Sealed;
-        let (front, back) = match sealed {
-            true => (&[0; CCMP_HEADER_LEN][..], &[0; MIC_LEN][..]),
-            false => (&[][..], &[][..]),
+        let envelope = self.port.envelope(kind)?;
+        let sealed = matches!(envelope, Envelope::Sealed(_));
+        let ccmp = match &envelope {
+            Envelope::Sealed(header) => &header[..],
+            Envelope::Plain => &[],
         };
         if sealed {
             header.flags |= flags::PROTECTED;
         }
         let frame = TxFrame {
             header,
-            body: &[front, &encapsulation, payload, back],
+            body: &[ccmp, &encapsulation, payload],
             rate,
             fallback: match kind == dot11::EAPOL {
                 true => [rate; 2],
                 false => self.rate.fallback(),
             },
             channel: self.ap.channel,
+            sealed,
         };
-        Some(radio.queue().send(&frame, true, |body| match sealed {
-            true => self.port.seal(&header, body),
-            false => Ok(()),
-        }))
+        Some(radio.queue().send(&frame, true))
     }
 }
 
@@ -255,7 +255,10 @@ impl Mac {
             Request::ChangeKey(key) => {
                 log!("station: {key:?}");
                 match &mut self.link {
-                    Some(link) => link.port.apply(key),
+                    Some(link) => {
+                        link.port.apply(&key);
+                        self.load_key(&key);
+                    }
                     // The host also cleans up after a link that is gone.
                     None if matches!(key, KeyCommand::Remove(_)) => {}
                     None => return Err(CommandError::NotAssociated),
@@ -360,6 +363,7 @@ impl Mac {
                         rate: frame.rate,
                         fallback: [frame.rate; 2],
                         channel: frame.channel,
+                        sealed: false,
                     });
                     log!("station: send {:#04x}: {sent:?}", frame.header.kind);
                 }
@@ -375,6 +379,16 @@ impl Mac {
                     self.notify(Notice::Station(report));
                 }
             }
+        }
+    }
+
+    fn load_key(&mut self, command: &KeyCommand) {
+        let (slot, key) = match command {
+            KeyCommand::Install { slot, key, .. } => (*slot, Some(key)),
+            KeyCommand::Remove(slot) => (*slot, None),
+        };
+        if let (Some(link), Some(radio)) = (&self.link, &mut self.radio) {
+            radio.set_key(slot, link.ap.bssid, key);
         }
     }
 
@@ -505,14 +519,14 @@ impl Mac {
             let (station, link, scan) = (&mut self.station, &mut self.link, &mut self.scan);
             let now = self.now;
             let mut actions = Actions::new();
-            let had_frame = radio.receive(|Received { frame, rssi }| {
+            let had_frame = radio.receive(|Received { frame, rssi, seal }| {
                 let Some((header, body)) = dot11::split(frame) else {
                     return;
                 };
                 if matches!(Kind::try_from(header.kind), Ok(Kind::Data | Kind::QosData)) {
                     let frame = link
                         .as_mut()
-                        .and_then(|link| link.receive(&header, body, station.address()));
+                        .and_then(|link| link.receive(&header, body, seal, station.address()));
                     if let Some((ethernet, payload)) = frame {
                         data_frames += 1;
                         station.heard(now);

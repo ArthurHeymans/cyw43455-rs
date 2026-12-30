@@ -83,9 +83,9 @@ fn exchange(
                 rate,
                 fallback: [rate; 2],
                 channel: ap.channel,
+                sealed: false,
             },
             is_counted,
-            |_| Ok(()),
         )
         .map_err(|_| PhyError::TxQueue)
     };

@@ -18,7 +18,8 @@ use cyw43455_fw::d11_report::{
     UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
 };
 use cyw43455_fw::dot11::MacAddr;
-use cyw43455_fw::tx::{TxFifo, TxStatus};
+use cyw43455_fw::keys::Slot;
+use cyw43455_fw::tx::{CIPHER_AES, PAIRWISE_KEY_SLOT, TxFifo, TxStatus};
 use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
     BcmaResetCtl, D11ClkCtlSt, D11Ioctl, MacControl, PhyVersion, bcma, chipcommon, d11,
@@ -909,12 +910,6 @@ impl D11Core<Suspended> {
         self.write_shm16_checked(d11::SHM_TX_FILTER_CCK, codes.cck);
     }
 
-    pub fn write_shm16_checked(&self, byte_off: u32, val: u16) {
-        if let Ok(o) = ShmOffset::try_from(byte_off) {
-            ObjMem::write_shm16(o, val);
-        }
-    }
-
     /// Applies 2.4 GHz band-specific D11 initvals (`0x1F3B3C`), `intrcvlazy` (`+0x100`),
     /// `MacControl::DISCARD_PMQ | INFRA` (`FUN_001C_15F4` `0x0004_9780`), and `SHM[0x64] = 0x0480`
     /// matching `FUN_001C_0668` / `FUN_001C_15F4` / `FUN_0004_7B54`.
@@ -1135,6 +1130,43 @@ impl D11Core<RxEnabled> {
 
 /// These work in any state once the microcode runs.
 impl<S> D11Core<S> {
+    /// Loads a key, or removes it. `peer` is who sends with the pairwise key.
+    ///
+    /// Layout from a snapshot of stock with a WPA2 link.
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: Option<&[u8; 16]>) {
+        /// Word that holds the word offset of the key table.
+        const KEY_TABLE_POINTER: ShmOffset = ShmOffset(0x56);
+        /// One word per address slot: which key its frames use, and the cipher. The first ones
+        /// are for the group keys.
+        const KEY_INDEX: u32 = 0x5E0;
+        /// Valid, and matches as transmitter.
+        const PEER_ATTRIBUTES: u16 = 0x8004;
+        const PEER: AmtSlot = AmtSlot(0);
+
+        let number = match slot {
+            Slot::Pairwise => PAIRWISE_KEY_SLOT,
+            Slot::Group(index) => index.number(),
+        };
+        let (cipher, bytes) = key.map_or((0, [0; 16]), |key| (CIPHER_AES, *key));
+        let table = 2 * u32::from(ObjMem::read_shm16(KEY_TABLE_POINTER));
+        let entry = table + 16 * u32::from(number);
+        for (offset, word) in (entry..).step_by(2).zip(bytes.as_chunks().0) {
+            self.write_shm16_checked(offset, u16::from_le_bytes(*word));
+        }
+        let index = u16::from(number) << 4 | u16::from(cipher);
+        self.write_shm16_checked(KEY_INDEX + 2 * u32::from(number), index);
+        if slot == Slot::Pairwise {
+            let attributes = if key.is_some() { PEER_ATTRIBUTES } else { 0 };
+            ObjMem::write_address(PEER, peer, attributes);
+        }
+    }
+
+    pub fn write_shm16_checked(&self, byte_off: u32, val: u16) {
+        if let Ok(o) = ShmOffset::try_from(byte_off) {
+            ObjMem::write_shm16(o, val);
+        }
+    }
+
     /// Tells the MAC which access point we belong to (`0x001A_B458`).
     pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
         /// Valid, and we are associated.

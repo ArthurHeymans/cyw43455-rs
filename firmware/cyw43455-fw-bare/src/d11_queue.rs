@@ -7,7 +7,7 @@ use crate::d11::{D11Rx, D11Tx};
 use crate::dma64::{BUF_SIZE, Channel, Disabled, DmaError, Enabled, RING_LEN, Ring};
 use crate::mmio::dmb;
 use core::{ptr, slice};
-use cyw43455_fw::keys::CannotSeal;
+use cyw43455_fw::keys::Seal;
 use cyw43455_fw::rate::Rate;
 use cyw43455_fw::tx::{FrameId, TxFrame};
 use heapless::Deque;
@@ -31,6 +31,8 @@ const _: () = {
 pub struct Received<'a> {
     pub frame: &'a mut [u8],
     pub rssi: i16,
+    /// Only means something for encrypted frames.
+    pub seal: Seal,
 }
 
 impl<'a> Received<'a> {
@@ -45,6 +47,8 @@ impl<'a> Received<'a> {
         const PADDED: u8 = 1 << 2;
         const PADDING_LEN: usize = 2;
         const PLCP_LEN: usize = 6;
+        const DECRYPTED: u8 = 1 << 3;
+        const DECRYPT_ERROR: u8 = 1 << 4;
         const FCS_LEN: usize = 4;
 
         let status = *buf.get(RX_STATUS_1)?;
@@ -53,7 +57,14 @@ impl<'a> Received<'a> {
         let rssi = i16::from(buf[RSSI] as i8);
         let end = buf.len().checked_sub(FCS_LEN)?;
         let frame = buf.get_mut(start..end)?;
-        (status & FCS_ERROR == 0).then_some(Self { frame, rssi })
+        (status & FCS_ERROR == 0).then_some(Self {
+            frame,
+            rssi,
+            seal: match status & (DECRYPTED | DECRYPT_ERROR) {
+                DECRYPTED => Seal::Opened,
+                _ => Seal::Broken,
+            },
+        })
     }
 }
 
@@ -159,8 +170,6 @@ pub struct TxQueue {
 pub enum TxQueueError {
     Full,
     TooLong,
-    /// The frame could not be encrypted.
-    Refused,
 }
 
 impl TxQueue {
@@ -210,14 +219,9 @@ impl TxQueue {
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
     }
 
-    /// Queues a frame. `finish` can change its body first, or refuse it. Data frames, for which
-    /// `is_data` is set, report their rate when they are done.
-    pub fn send(
-        &mut self,
-        frame: &TxFrame,
-        is_data: bool,
-        finish: impl FnOnce(&mut [u8]) -> Result<(), CannotSeal>,
-    ) -> Result<(), TxQueueError> {
+    /// Queues a frame. Data frames, for which `is_data` is set, report their rate when they are
+    /// done.
+    pub fn send(&mut self, frame: &TxFrame, is_data: bool) -> Result<(), TxQueueError> {
         if self.room() == 0 {
             return Err(TxQueueError::Full);
         }
@@ -227,7 +231,6 @@ impl TxQueue {
         let buf = self.ring.buf_addr(self.next) as *mut u8;
         let buf = unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) };
         let len = frame.write_to(id, buf).map_err(|_| TxQueueError::TooLong)?;
-        finish(&mut buf[TxFrame::BODY_OFFSET..len]).map_err(|_| TxQueueError::Refused)?;
         self.sequence = self.sequence.wrapping_add(1);
         // There is room, as checked above.
         let _ = self

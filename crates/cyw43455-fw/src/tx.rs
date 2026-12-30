@@ -5,6 +5,7 @@
 //! from stock at `wlc_txfifo` (`0x001A_D2F4`).
 
 use crate::dot11::{Header, is_group};
+use crate::keys::MIC_LEN;
 use crate::rate::Rate;
 use crate::scan::Channel;
 use core::num::NonZeroU8;
@@ -170,6 +171,12 @@ fn plcp(rate: Rate, air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
     }
 }
 
+/// How the hardware calls AES-CCMP.
+pub const CIPHER_AES: u8 = 5;
+/// Where the hardware keeps the key we share with the access point. The slots before it are for
+/// group keys, by their index.
+pub const PAIRWISE_KEY_SLOT: u8 = 4;
+
 /// A frame to send. The hardware fills in the sequence number and the check sequence.
 #[derive(Clone, Copy, Debug)]
 pub struct TxFrame<'a> {
@@ -181,12 +188,11 @@ pub struct TxFrame<'a> {
     /// does nothing.
     pub fallback: [Rate; 2],
     pub channel: Channel,
+    /// Whether the hardware encrypts the body after its CCMP header and adds the check value.
+    pub sealed: bool,
 }
 
 impl TxFrame<'_> {
-    /// Where the body starts in what [`Self::write_to`] writes.
-    pub const BODY_OFFSET: usize = D11AC_FULL_TXH_LEN + size_of::<Header>();
-
     fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
         // Only one station can answer.
         let ack = match is_group(self.header.receiver) {
@@ -206,6 +212,14 @@ impl TxFrame<'_> {
                 frame_len: U16::new(air_len),
                 tx_frame_id: U16::new(id.0),
                 ..Default::default()
+            },
+            cache_info: match self.sealed {
+                true => D11AcTxhCache {
+                    bss_id_enc_alg: CIPHER_AES << 4,
+                    key_idx: PAIRWISE_KEY_SLOT,
+                    ..Default::default()
+                },
+                false => Default::default(),
             },
             ..Default::default()
         };
@@ -247,7 +261,8 @@ impl TxFrame<'_> {
         }
         let total = D11AC_FULL_TXH_LEN + frame_len;
         let mut rest = out.get_mut(..total).ok_or(FrameTooLong)?;
-        let tx_header = self.header(id, (frame_len + FCS_LEN) as u16);
+        let mic_len = if self.sealed { MIC_LEN } else { 0 };
+        let tx_header = self.header(id, (frame_len + mic_len + FCS_LEN) as u16);
         for part in [
             &D11AC_TX_PREFIX[..],
             tx_header.as_bytes(),
@@ -298,6 +313,7 @@ mod tests {
                 rate,
                 fallback: [rate; 2],
                 channel: Channel::new(1).unwrap(),
+                sealed: false,
             };
             let mut out = [0; 512];
             let len = frame.write_to(FrameId::new(TxFifo::Voice, sequence), &mut out);
