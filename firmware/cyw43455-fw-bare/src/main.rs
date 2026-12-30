@@ -28,7 +28,6 @@ global_asm!(
     ".global _vectors",
     "_vectors:",
     ".short 0xF198, 0xB83E", // Reset -> 0x00198080 (_start)
-
     ".section .text.start, \"ax\"",
     ".align 2",
     ".thumb",
@@ -82,9 +81,15 @@ fn read_cp15_id(op2: u8) -> u32 {
     let val: u32;
     unsafe {
         match op2 {
-            0 => asm!("mrc p15, 0, {v}, c0, c0, 0", v = out(reg) val, options(nomem, nostack, preserves_flags)),
-            4 => asm!("mrc p15, 0, {v}, c0, c0, 4", v = out(reg) val, options(nomem, nostack, preserves_flags)),
-            _ => asm!("mrc p15, 0, {v}, c1, c0, 0", v = out(reg) val, options(nomem, nostack, preserves_flags)),
+            0 => {
+                asm!("mrc p15, 0, {v}, c0, c0, 0", v = out(reg) val, options(nomem, nostack, preserves_flags))
+            }
+            4 => {
+                asm!("mrc p15, 0, {v}, c0, c0, 4", v = out(reg) val, options(nomem, nostack, preserves_flags))
+            }
+            _ => {
+                asm!("mrc p15, 0, {v}, c1, c0, 0", v = out(reg) val, options(nomem, nostack, preserves_flags))
+            }
         }
     }
     val
@@ -170,7 +175,12 @@ pub extern "C" fn rust_main() -> ! {
         last = now;
         beat = beat.wrapping_add(1);
 
-        let cur_state = (echo.tx_frames, echo.rx_errors, echo.rx_dropped, echo.dma_errors);
+        let cur_state = (
+            echo.tx_frames,
+            echo.rx_errors,
+            echo.rx_dropped,
+            echo.dma_errors,
+        );
         if (beat & 0x3F) == 0 || cur_state != last_pub_state {
             last_pub_state = cur_state;
             let (cs, is, rs0, rs1, ts0, ts1) = echo.regs();
@@ -192,7 +202,10 @@ pub extern "C" fn rust_main() -> ! {
                 ptr::write_volatile(&raw mut (*tel_ptr).dma_tx_status0, U32::new(ts0));
                 ptr::write_volatile(&raw mut (*tel_ptr).dma_tx_status1, U32::new(ts1));
                 ptr::write_volatile(&raw mut (*tel_ptr).dma_err_count, U32::new(echo.dma_errors));
-                ptr::write_volatile(&raw mut (*tel_ptr).sdio_rx_dropped, U32::new(echo.rx_dropped));
+                ptr::write_volatile(
+                    &raw mut (*tel_ptr).sdio_rx_dropped,
+                    U32::new(echo.rx_dropped),
+                );
             }
         }
     }

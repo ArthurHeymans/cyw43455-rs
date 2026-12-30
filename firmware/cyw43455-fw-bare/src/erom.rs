@@ -23,8 +23,9 @@ pub fn scan_erom(erom_ptr: u32, out: &mut [CoreInfo; MAX_CORES]) -> usize {
         }
 
         let comp_a = LocalRegisterCopy::<u32, DmpCompA::Register>::new(w);
-        let comp_b =
-            LocalRegisterCopy::<u32, DmpCompB::Register>::new(EROM.read32(p.wrapping_add(4) as usize));
+        let comp_b = LocalRegisterCopy::<u32, DmpCompB::Register>::new(
+            EROM.read32(p.wrapping_add(4) as usize),
+        );
         p = p.wrapping_add(8);
 
         let designer = comp_a.read(DmpCompA::DESIGNER);

@@ -169,9 +169,8 @@ pub fn decode_rx(raw: &[u8]) -> Result<Frame<'_>, Error> {
     if raw.len() < RX_HW_HDR_LEN + SDPCM_HDR_LEN {
         return Err(Error::TooShort { actual: raw.len() });
     }
-    let (hw, sdpcm) = RxHwHeader::ref_from_prefix(raw).map_err(|_| Error::TooShort {
-        actual: raw.len(),
-    })?;
+    let (hw, sdpcm) =
+        RxHwHeader::ref_from_prefix(raw).map_err(|_| Error::TooShort { actual: raw.len() })?;
     let err_flags = hw.err_flags();
     if err_flags != 0 {
         return Err(Error::BadRxFlags { flags: err_flags });

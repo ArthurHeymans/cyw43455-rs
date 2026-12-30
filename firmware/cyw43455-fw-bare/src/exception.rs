@@ -25,56 +25,48 @@ global_asm!(
     ".thumb",
     ".global _exc_tramp_base",
     "_exc_tramp_base:",
-
     ".org 0x00",
     ".thumb_func",
     "movs r0, #1",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0x1c",
     ".thumb_func",
     "movs r0, #2",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0x38",
     ".thumb_func",
     "movs r0, #3",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0x5a",
     ".thumb_func",
     "movs r0, #4",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0x7c",
     ".thumb_func",
     "movs r0, #5",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0x9e",
     ".thumb_func",
     "movs r0, #6",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".org 0xc0",
     ".thumb_func",
     "movs r0, #7",
     "mov  r1, lr",
     "mrs  r2, spsr",
     "b.w  _cyw_exc_common",
-
     ".align 2",
     ".thumb_func",
     "_cyw_exc_common:",
@@ -89,25 +81,33 @@ pub fn telemetry_ptr() -> *mut Telemetry {
 
 fn read_dfsr() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c5, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c5, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
 fn read_dfar() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c6, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c6, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
 fn read_ifsr() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c5, c0, 1", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c5, c0, 1", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
 fn read_ifar() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c6, c0, 2", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c6, c0, 2", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
@@ -123,8 +123,8 @@ pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
     let is_thumb = (spsr & (1 << 5)) != 0;
     let pc = match kind {
         1 => lr.wrapping_sub(if is_thumb { 2 } else { 4 }), // Undef
-        3 | 6 | 7 => lr.wrapping_sub(4),                   // Prefetch / IRQ / FIQ
-        4 => lr.wrapping_sub(8),                           // Data abort
+        3 | 6 | 7 => lr.wrapping_sub(4),                    // Prefetch / IRQ / FIQ
+        4 => lr.wrapping_sub(8),                            // Data abort
         _ => lr,
     };
     unsafe {

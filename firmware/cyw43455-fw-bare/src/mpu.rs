@@ -19,13 +19,17 @@ pub fn isb() {
 
 fn read_mpuir() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c0, c0, 4", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c0, c0, 4", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
 fn read_sctlr() -> u32 {
     let v: u32;
-    unsafe { asm!("mrc p15, 0, {v}, c1, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrc p15, 0, {v}, c1, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 

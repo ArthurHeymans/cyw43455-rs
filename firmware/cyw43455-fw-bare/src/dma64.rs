@@ -449,7 +449,10 @@ impl SdioDma {
         // oversize frame never leaves continuation payload descriptors in Header state.
         let max_single = BUF_SIZE - self.rx_offset;
         if hw_len > max_single {
-            let rem = self.rx_offset.saturating_add(hw_len).saturating_sub(BUF_SIZE);
+            let rem = self
+                .rx_offset
+                .saturating_add(hw_len)
+                .saturating_sub(BUF_SIZE);
             if let Some(r) = NonZeroUsize::new(rem) {
                 self.rx_state = RxState::Discard { remaining: r };
             }

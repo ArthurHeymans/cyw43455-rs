@@ -150,7 +150,18 @@ fn radio20691_rc_cal(phy: &mut Phy<'_>) -> [u32; 3] {
     const P4: [u16; 3] = [0x022D, 0x00F0, 0x010A];
     let mut results = [0u32; 3];
 
-    if let (Ok(r3), Ok(r44), Ok(r4e), Ok(r8e), Ok(r8f), Ok(r90), Ok(r91), Ok(r92), Ok(r93), Ok(r94)) = (
+    if let (
+        Ok(r3),
+        Ok(r44),
+        Ok(r4e),
+        Ok(r8e),
+        Ok(r8f),
+        Ok(r90),
+        Ok(r91),
+        Ok(r92),
+        Ok(r93),
+        Ok(r94),
+    ) = (
         RadioReg::try_from(0x03),
         RadioReg::try_from(0x44),
         RadioReg::try_from(0x4E),
@@ -905,11 +916,7 @@ fn classify_d11_frame(buf: &[u8]) -> (bool, u8, u8, bool) {
             let ver = fc & 0x3;
             let ftype = ((fc >> 2) & 0x3) as u8;
             let subtype = ((fc >> 4) & 0xF) as u8;
-            if ver == 0
-                && ftype == 0
-                && subtype == 8
-                && buf[off + 4..off + 10] == [0xFF; 6]
-            {
+            if ver == 0 && ftype == 0 && subtype == 8 && buf[off + 4..off + 10] == [0xFF; 6] {
                 return (true, ftype, subtype, !fcs_err);
             }
         }
@@ -963,12 +970,13 @@ pub fn capture_rx_and_report(mut core: D11Core<Suspended>) -> Result<D11Core<Sus
         }
         rx_ring.post_rx_desc(i);
     }
-    let rx_ch = unsafe { rx_dis.enable_rx(D11_RX_RING_ADDR as u32, D11_RX_OFFSET) }.map_err(|_| {
-        rep.state = U32::new(0xE201);
-        rep.err_code = U32::new(PhyError::DmaError as u32);
-        publish_rx_report(&rep);
-        PhyError::DmaError
-    })?;
+    let rx_ch =
+        unsafe { rx_dis.enable_rx(D11_RX_RING_ADDR as u32, D11_RX_OFFSET) }.map_err(|_| {
+            rep.state = U32::new(0xE201);
+            rep.err_code = U32::new(PhyError::DmaError as u32);
+            publish_rx_report(&rep);
+            PhyError::DmaError
+        })?;
     unsafe {
         rx_ch.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
     }

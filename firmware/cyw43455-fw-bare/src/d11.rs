@@ -225,7 +225,10 @@ fn take_staged_image(tpl_offset: u32) -> Result<StagedImage<'static>, D11Error> 
     {
         return Err(D11Error::BadStage);
     }
-    if tpl_offset.checked_add(tpl_len as u32).is_none_or(|e| e > MAX_TPL_END) {
+    if tpl_offset
+        .checked_add(tpl_len as u32)
+        .is_none_or(|e| e > MAX_TPL_END)
+    {
         return Err(D11Error::BadStage);
     }
 
@@ -578,7 +581,8 @@ fn reset_and_power_phy() {
     D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, step2);
     let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
 
-    let phy_ctl_bits = (D11Ioctl::PHYRESET::SET + D11Ioctl::PHYCLOCKEN::SET + D11Ioctl::FGC::SET).value;
+    let phy_ctl_bits =
+        (D11Ioctl::PHYRESET::SET + D11Ioctl::PHYCLOCKEN::SET + D11Ioctl::FGC::SET).value;
     let cur3 = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
     D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, cur3 & !phy_ctl_bits);
     let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
@@ -609,10 +613,9 @@ impl D11Core<Reset> {
             let st = D11.read32(D11_BASE + d11::CLK_CTL_ST_OFFSET);
             if (st & avail) == avail {
                 // Enable IHR + WAKE and hold PSM at PC 0 (matching stock coreinit 0x0400_0404).
-                let mc = (MacControl::IHR_EN::SET
-                    + MacControl::WAKE::SET
-                    + MacControl::PSM_JMP_0::SET)
-                    .value;
+                let mc =
+                    (MacControl::IHR_EN::SET + MacControl::WAKE::SET + MacControl::PSM_JMP_0::SET)
+                        .value;
                 D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
                 return Ok(D11Core {
                     _state: PhantomData,
@@ -728,7 +731,10 @@ impl D11Core<Loaded> {
     /// Releases the D11 PSM matching stock `0x0004_A7AC`, reads `M_UCODE_DBGST` before
     /// initvals overwrite it, clears AMT slots 0..63 (`0x0004_8334`), and applies the
     /// validated `InitTable` (`0x0004_881C`). Returns `(core, dbgst_pre, iv_applied)`.
-    fn start_psm(self, initvals: &InitTable<'_>) -> Result<(D11Core<Suspended>, u16, u32), D11Error> {
+    fn start_psm(
+        self,
+        initvals: &InitTable<'_>,
+    ) -> Result<(D11Core<Suspended>, u16, u32), D11Error> {
         D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
         let mc = (MacControl::IHR_EN::SET
             + MacControl::WAKE::SET
@@ -914,8 +920,8 @@ impl D11Core<Suspended> {
 
         // Exact FIFO config table from stock DAT_001c15d8 (0x1F9576) and order DAT_001c15d4 (0x1F22A4).
         const FIFO_CFG: [u16; 14] = [
-            0x0001, 0x0080, 0x0080, 0x0101, 0x0000, 0x0010, 0x0020, 0x0020, 0x0010, 0x0008,
-            0x0002, 0x0060, 0x0000, 0x000A,
+            0x0001, 0x0080, 0x0080, 0x0101, 0x0000, 0x0010, 0x0020, 0x0020, 0x0010, 0x0008, 0x0002,
+            0x0060, 0x0000, 0x000A,
         ];
         const FIFO_ORDER: [u16; 9] = [7, 0, 1, 2, 3, 4, 5, 6, 8];
         for &idx in &FIFO_ORDER {

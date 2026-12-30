@@ -70,8 +70,7 @@ pub mod sdiodev {
     /// Firmware must NEVER write-1-to-clear these bits.
     pub const I_HMB_SW_MASK: u32 = 0x0000_00F0;
     /// DMA error bits (`I_PC | I_PD | I_DE | I_RU | I_RO | I_XU`).
-    pub const I_ERRORS: u32 =
-        (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
+    pub const I_ERRORS: u32 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
     /// Device-owned bits safe for firmware to W1C-acknowledge (`I_RI | I_XI | I_ERRORS`).
     pub const I_DEVICE_DMA_ACK: u32 = (1 << 16) | (1 << 24) | I_ERRORS;
 }

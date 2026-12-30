@@ -19,9 +19,10 @@ enum Command {
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut it = args.into_iter().skip(1);
-    let sub = it
-        .next()
-        .ok_or_else(|| "usage: cyw43455-tool <inspect|extract> <fw.bin> [--rom <rom.bin>] [--out <dir>]".to_string())?;
+    let sub = it.next().ok_or_else(|| {
+        "usage: cyw43455-tool <inspect|extract> <fw.bin> [--rom <rom.bin>] [--out <dir>]"
+            .to_string()
+    })?;
     let fw = PathBuf::from(it.next().ok_or_else(|| "missing <fw.bin>".to_string())?);
     let mut rom = None;
     let mut out = None;
@@ -30,12 +31,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         match arg.as_str() {
             "--rom" => {
                 rom = Some(PathBuf::from(
-                    it.next().ok_or_else(|| "missing value for --rom".to_string())?,
+                    it.next()
+                        .ok_or_else(|| "missing value for --rom".to_string())?,
                 ));
             }
             "--out" => {
                 out = Some(PathBuf::from(
-                    it.next().ok_or_else(|| "missing value for --out".to_string())?,
+                    it.next()
+                        .ok_or_else(|| "missing value for --out".to_string())?,
                 ));
             }
             other => return Err(format!("unexpected argument: {other}")),
@@ -62,14 +65,26 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
     match cmd {
         Command::Inspect { fw, rom } => {
             let fw_bytes = fs::read(&fw).map_err(|e| format!("read {}: {e}", fw.display()))?;
-            let image = FirmwareImage::parse(&fw_bytes, map).map_err(|e| format!("parse fw: {e:?}"))?;
-            let fps = image.flash_patches().map_err(|e| format!("flash patches: {e:?}"))?;
+            let image =
+                FirmwareImage::parse(&fw_bytes, map).map_err(|e| format!("parse fw: {e:?}"))?;
+            let fps = image
+                .flash_patches()
+                .map_err(|e| format!("flash patches: {e:?}"))?;
             let ucode = image.ucode().map_err(|e| format!("ucode: {e:?}"))?;
             let insns = ucode.insns().map_err(|e| format!("ucode insns: {e:?}"))?;
 
             println!("profile:       {}", map.name);
-            println!("ram range:     {:?}..+{:#x} ({} bytes loaded)", map.ram_start, map.ram_size, fw_bytes.len());
-            println!("patch window:  {:?}..+{:#x}", map.patch_start(), map.patch_size);
+            println!(
+                "ram range:     {:?}..+{:#x} ({} bytes loaded)",
+                map.ram_start,
+                map.ram_size,
+                fw_bytes.len()
+            );
+            println!(
+                "patch window:  {:?}..+{:#x}",
+                map.patch_start(),
+                map.patch_size
+            );
             println!("flash patches: {} entries", fps.len());
             for (i, fp) in fps.iter().take(5).enumerate() {
                 println!(
@@ -90,7 +105,10 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
                 "template ram:  {:?}..+{:#x} ({} bytes)",
                 map.template_ram_start,
                 map.template_ram_size,
-                image.template_ram().map_err(|e| format!("template ram: {e:?}"))?.len()
+                image
+                    .template_ram()
+                    .map_err(|e| format!("template ram: {e:?}"))?
+                    .len()
             );
             if let Some(banner) = image.version_banner() {
                 println!("banner:        {banner}");
@@ -108,16 +126,23 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
                 let applied = mask_rom
                     .write_patched(&image, &mut patched)
                     .map_err(|e| format!("patch rom: {e:?}"))?;
-                println!("rom:           {:?}..+{:#x}, applied {applied} flash patches", map.rom_start, map.rom_size);
+                println!(
+                    "rom:           {:?}..+{:#x}, applied {applied} flash patches",
+                    map.rom_start, map.rom_size
+                );
             }
             Ok(())
         }
         Command::Extract { fw, out, rom } => {
             let fw_bytes = fs::read(&fw).map_err(|e| format!("read {}: {e}", fw.display()))?;
-            let image = FirmwareImage::parse(&fw_bytes, map).map_err(|e| format!("parse fw: {e:?}"))?;
+            let image =
+                FirmwareImage::parse(&fw_bytes, map).map_err(|e| format!("parse fw: {e:?}"))?;
             fs::create_dir_all(&out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
 
-            write_file(&out.join("ucode.bin"), image.ucode().map_err(|e| format!("{e:?}"))?.as_bytes())?;
+            write_file(
+                &out.join("ucode.bin"),
+                image.ucode().map_err(|e| format!("{e:?}"))?.as_bytes(),
+            )?;
             write_file(
                 &out.join("templateram.bin"),
                 image.template_ram().map_err(|e| format!("{e:?}"))?,
@@ -143,7 +168,9 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
                 let ram_start = map.ram_start.0 as usize;
                 complete[ram_start..ram_start + fw_bytes.len()].copy_from_slice(&fw_bytes);
                 write_file(&out.join("complete.bin"), &complete)?;
-                println!("extracted ucode.bin, templateram.bin, rom_patched.bin ({applied} patches), complete.bin ({total} bytes)");
+                println!(
+                    "extracted ucode.bin, templateram.bin, rom_patched.bin ({applied} patches), complete.bin ({total} bytes)"
+                );
             } else {
                 println!("extracted ucode.bin, templateram.bin");
             }
