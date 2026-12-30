@@ -124,24 +124,28 @@ pub fn read_cpsr() -> u32 {
 
 /// Tells the host that we crashed and why. `brcmfmac` then saves our memory and reloads us.
 fn crash(reason: fmt::Arguments<'_>, trap: Option<Trap>) -> ! {
-    static CRASHED: AtomicBool = AtomicBool::new(false);
-    // Reporting may crash as well. Do that only once.
-    if !CRASHED.load(Ordering::Relaxed) {
-        CRASHED.store(true, Ordering::Relaxed);
-        crate::log!("{reason}");
-        if let Some(trap) = trap {
-            console::publish_trap(trap);
+    crate::log!("{reason}");
+    if let Some(trap) = trap {
+        console::publish_trap(trap);
+    }
+    host::tell_host(sdiodev::HMB_DATA_FIRMWARE_HALTED);
+    host::wait_for_reset()
+}
+
+/// Reporting a crash may crash as well. This stops there, so that the first one stays on record.
+fn stop_if_crashing() {
+    static CRASHING: AtomicBool = AtomicBool::new(false);
+    if CRASHING.load(Ordering::Relaxed) {
+        loop {
+            core::hint::spin_loop();
         }
-        host::tell_host(sdiodev::HMB_DATA_FIRMWARE_HALTED);
-        host::wait_for_reset();
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    CRASHING.store(true, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
+    stop_if_crashing();
     let tel = telemetry_ptr();
     let is_thumb = (spsr & (1 << 5)) != 0;
     let pc = match kind {
@@ -176,6 +180,7 @@ pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
 }
 
 pub fn halt_code(code: u32, line: u32) -> ! {
+    stop_if_crashing();
     let tel = telemetry_ptr();
     unsafe {
         ptr::write_volatile(&raw mut (*tel).exc_kind, U32::new(code));
@@ -195,6 +200,7 @@ macro_rules! halt_always {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    stop_if_crashing();
     let tel = telemetry_ptr();
     unsafe {
         ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_PANIC));

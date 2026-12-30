@@ -51,6 +51,8 @@ pub struct Trap {
     pub current_pc: u32,
 }
 
+/// Memory the host reads. It gets wrong bytes if it starts at an unaligned address.
+#[repr(C, align(4))]
 struct Memory<T>(UnsafeCell<T>);
 
 // One core, and nothing here runs from an interrupt.

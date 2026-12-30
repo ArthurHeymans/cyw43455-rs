@@ -207,9 +207,9 @@ impl Scan {
             Ok(()) => reported.insert(beacon),
             // The next beacon gets another chance.
             Err(SendError::Full) => {}
+            // A probe response of the same access point may be shorter.
             Err(SendError::BadLength) => {
                 log!("scan: beacon of {:02x?} is too long", beacon.bssid);
-                reported.insert(beacon);
             }
         }
     }
