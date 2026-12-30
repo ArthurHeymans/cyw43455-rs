@@ -934,7 +934,24 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
             Op::Radio(reg, value) => phy.write_radio(reg, value),
         }
     }
-    for &(table, offset, values) in phy_setup::RECEIVE_TABLES_2G {
+    const TRANSMIT_GAIN: u16 = 0x20;
+    for (step, &[first, second]) in (0..).zip(&phy_setup::TRANSMIT_GAINS) {
+        phy.write_table_u48(
+            TRANSMIT_GAIN,
+            step,
+            first,
+            second,
+            phy_setup::TRANSMIT_GAIN_LAST_WORD,
+        );
+    }
+    // Power offsets of the modulations.
+    const POWER_OFFSETS: u16 = 0x21;
+    phy.write_table_zero(POWER_OFFSETS, 24, 32);
+    phy.write_table_u32(POWER_OFFSETS, 17, &[2]);
+    for &(table, offset, values) in phy_setup::RECEIVE_TABLES_2G
+        .iter()
+        .chain(phy_setup::TRANSMIT_TABLES_2G)
+    {
         phy.write_table_u16(table, offset, values);
     }
 }
