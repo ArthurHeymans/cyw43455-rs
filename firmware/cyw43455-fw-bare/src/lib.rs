@@ -11,6 +11,7 @@ pub mod d11_queue;
 pub mod dma64;
 pub mod erom;
 pub mod exception;
+pub mod halt;
 pub mod host;
 pub mod mac;
 pub mod mmio;

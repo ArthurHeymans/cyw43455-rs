@@ -26,6 +26,8 @@ use cyw43455_fw::tx::{FrameId, Qos, TxFrame, TxOutcome};
 use heapless::{Deque, Vec};
 
 /// Counts milliseconds. Must be read at least every 26 s.
+///
+/// The cycle counter stops while the CPU is halted, see [`Self::skip`].
 pub struct Clock {
     cycles: u32,
     now: Millis,
@@ -39,6 +41,11 @@ impl Clock {
             cycles: read_pmccntr(),
             now: 0,
         }
+    }
+
+    /// Adds time that the cycle counter missed, up to 26 s.
+    pub fn skip(&mut self, us: u32) {
+        self.cycles = self.cycles.wrapping_sub(us.wrapping_mul(CYCLES_PER_US));
     }
 
     pub fn now(&mut self) -> Millis {
@@ -717,6 +724,20 @@ impl Mac {
         self.scan.as_ref().is_some_and(|scan| !scan.at_home)
     }
 
+    /// Whether there is nothing to do until a beacon is due or the host wants something.
+    pub fn is_quiet(&self) -> bool {
+        self.notices.is_empty()
+            && !self.sessions.is_waiting()
+            && self.radio.as_ref().is_some_and(Radio::is_quiet)
+    }
+
+    /// Clears what ends a halt of the CPU.
+    pub fn acknowledge(&mut self) {
+        if let Some(radio) = &mut self.radio {
+            radio.acknowledge();
+        }
+    }
+
     /// How many frames [`Self::transmit`] can take. Without a link it drops them.
     pub fn room(&mut self) -> usize {
         match (&self.link, &mut self.radio) {
@@ -740,9 +761,16 @@ impl Mac {
         Ok(())
     }
 
-    /// Does what is due now.
-    pub fn poll(&mut self, now: Millis, host: &mut HostLink, control: &Control) {
+    /// Call this at the start of each round. Much time may have passed since the last one.
+    pub fn set_time(&mut self, now: Millis) {
         self.now = now;
+        if self.radio.as_ref().is_some_and(Radio::is_idle) {
+            self.progress = now;
+        }
+    }
+
+    /// Does what is due now.
+    pub fn poll(&mut self, host: &mut HostLink, control: &Control) {
         if let Some(radio) = &mut self.radio {
             radio.keep_receiver_going();
         }
@@ -750,7 +778,7 @@ impl Mac {
         self.receive(host, control);
         self.take_tx_statuses();
         if !self.is_away() {
-            let actions = self.station.poll(now);
+            let actions = self.station.poll(self.now);
             self.perform(actions);
             self.poll_link(host);
             self.poll_power();

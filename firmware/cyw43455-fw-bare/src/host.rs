@@ -43,6 +43,7 @@ pub fn wait_for_reset() -> ! {
     SDIODEV
         .reg(sdiodev::CORECONTROL)
         .modify(sdiodev::CoreControl::F2_READY::CLEAR);
+    SDIODEV.reg(sdiodev::INTMASK).set(0);
     unsafe { stop_sdio_queues() };
     loop {
         core::hint::spin_loop();
@@ -141,7 +142,10 @@ impl HostLink {
     /// # Safety
     /// Takes the SDIO core and its queues. Call only once.
     pub unsafe fn start() -> Result<Self, DmaError> {
-        SDIODEV.reg(sdiodev::INTMASK).set(0);
+        SDIODEV.reg(sdiodev::RX_INTERRUPT).set(1 << 24);
+        SDIODEV
+            .reg(sdiodev::INTMASK)
+            .set(sdiodev::I_RX | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
         SDIODEV
             .reg(sdiodev::INTSTATUS)
             .set(sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
@@ -173,10 +177,24 @@ impl HostLink {
     /// Whether the host has closed the frame channel, which it does before it stops us.
     pub fn has_left(&mut self) -> bool {
         // The interrupt status also tells if it opened and closed since we last looked.
-        let status = SDIODEV.reg(sdiodev::INTSTATUS).get();
+        let status = SDIODEV.reg(sdiodev::INTSTATUS);
+        let changed = status.get() & sdiodev::I_F2_CHANGED;
+        if changed != 0 {
+            status.set(changed);
+        }
         let open = is_open();
-        self.opened |= open || status & sdiodev::I_F2_CHANGED != 0;
+        self.opened |= open || changed != 0;
         self.opened && !open
+    }
+
+    /// Whether there is nothing to do until the host does something.
+    pub fn is_quiet(&self) -> bool {
+        self.to_host.is_idle() && !self.to_host.has_collected() && self.from_host.is_empty()
+    }
+
+    /// Forgets that frames arrived. The other interrupts are acknowledged where they are handled.
+    pub fn acknowledge(&mut self) {
+        SDIODEV.reg(sdiodev::INTSTATUS).set(sdiodev::I_RX);
     }
 
     /// Handles a few frames from the host, and lets it send as many as there is `room` for.

@@ -42,8 +42,8 @@ impl Schedule {
     /// `group_period` is every how many beacons there are frames for everyone. We wake up for
     /// those. `None` if we would sleep for too long.
     pub fn new(interval: u16, group_period: u8, sent_us: u64, heard: Millis) -> Option<Self> {
-        /// So that we may miss one.
-        const LONGEST_US: u64 = LINK_TIMEOUT_MS as u64 * 1000 / 2;
+        /// So that we may miss one, although our clocks are not exact.
+        const LONGEST_US: u64 = LINK_TIMEOUT_MS as u64 * 1000 / 2 - 100_000;
         let sleep_us = u64::from(interval) * u64::from(group_period) * Self::UNIT_US;
         ((1..=LONGEST_US).contains(&sleep_us) && u16::from(group_period) <= LISTEN_INTERVAL)
             .then_some(Self {

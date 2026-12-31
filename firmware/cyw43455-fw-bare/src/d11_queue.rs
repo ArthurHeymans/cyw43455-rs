@@ -93,6 +93,10 @@ impl RxQueue {
         &self.channel
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.ring.received_len(self.next).is_none()
+    }
+
     /// Calls `f` with each received frame and recycles its buffer. Handles at most one ring of
     /// buffers, so that a busy channel cannot hold up everything else.
     pub fn drain(&mut self, mut f: impl FnMut(RawFrame)) {

@@ -767,6 +767,11 @@ impl<const N: usize> ToHost<N> {
         Ok(())
     }
 
+    /// Whether frames wait in the bundle.
+    pub fn has_collected(&self) -> bool {
+        !self.bundle.is_empty()
+    }
+
     /// Adds a frame to the bundle. Returns whether that is full now.
     pub fn collect(
         &mut self,
@@ -913,6 +918,12 @@ impl FromHost {
         unsafe {
             self.channel.write_ptr(ptr_off);
         }
+    }
+
+    /// Whether nothing from the host is left, not even an incomplete frame.
+    pub fn is_empty(&self) -> bool {
+        self.arrived.is_none()
+            && self.ring.idx_from_curr(self.channel.curr_desc_offset()) == Some(self.first)
     }
 
     /// Whether the host sent a bundle that is not used up.
