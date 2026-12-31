@@ -4,6 +4,7 @@ members = [
     "crates/cyw43455-fw",
     "crates/cyw43455-regs",
     "crates/cyw43455-tool",
+    "xtask",
 ]
 exclude = [
     "firmware/cyw43455-fw-stub",
