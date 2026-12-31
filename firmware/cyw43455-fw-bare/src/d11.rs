@@ -1049,7 +1049,13 @@ impl D11Core<Suspended> {
             let (s6, s9, u4, s10, s11) = if idx == 7 {
                 (0x54u16, 0x50u16, 0x54u16, 0x54u16, 0x54u16)
             } else {
-                let word = FIFO_CFG[(idx as usize) + 5];
+                // Stock reserves room for all of these. We leave them empty, which lets the data
+                // queue hold two aggregates.
+                const UNUSED: [u16; 4] = [0, 2, 4, 5];
+                let word = match UNUSED.contains(&idx) {
+                    true => 1,
+                    false => FIFO_CFG[(idx as usize) + 5],
+                };
                 let (s10, s11) = if idx == 6 || idx == 8 {
                     let s = word << 1;
                     D11.write16(D11_BASE + d11::TXFIFO_EXTRA_OFFSET, s);

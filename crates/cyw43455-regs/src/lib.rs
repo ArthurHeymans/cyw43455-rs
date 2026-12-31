@@ -298,6 +298,8 @@ register_bitfields! [u32,
         SE OFFSET(1) NUMBITS(1) [],
         LE OFFSET(2) NUMBITS(1) [],
         FL OFFSET(4) NUMBITS(1) [],
+        /// How many reads may be on the way at once: 1, 2, 4 or 8.
+        MR OFFSET(6) NUMBITS(2) [ One = 0, Two = 1, Four = 2, Eight = 3 ],
         PD OFFSET(11) NUMBITS(1) [],
         AE OFFSET(16) NUMBITS(2) [],
         BL OFFSET(18) NUMBITS(3) [

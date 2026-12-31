@@ -191,7 +191,13 @@ impl<D: TxDirection> Channel<D, Disabled> {
                 Burst::Bytes32 => D64TxCtrl::BL::Burst32,
                 Burst::Bytes64 => D64TxCtrl::BL::Burst64,
             };
-            let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + burst).value;
+            // The MAC empties its buffer with each aggregate, and must have it full again for the
+            // next one.
+            let reads = match D::BURST {
+                Burst::Bytes32 => D64TxCtrl::MR::Two,
+                Burst::Bytes64 => D64TxCtrl::MR::One,
+            };
+            let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + burst + reads).value;
             win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
         }
         wait_state::<D>(D64Status0::STATE::Value::Idle)?;

@@ -49,7 +49,7 @@ TCP over 2.4 GHz to an 802.11n access point in the same room, in Mbit/s, on the 
 
 | | receive | send | ping, 50% / 90% |
 |---|---|---|---|
-| this firmware | 43 | 43 | 3.0 / 5 ms |
+| this firmware | 43 | 46 | 3.0 / 5 ms |
 | stock 7.45.265 | 44 | 57 | 3.0 / 4.5 ms |
 
 ## Bridging
