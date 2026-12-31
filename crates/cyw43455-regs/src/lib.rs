@@ -180,6 +180,8 @@ pub mod chipcommon {
     /// Counts the slow clock, which never stops.
     pub const PMU_TIMER: BarReg<u32> = BarReg::new(0x614);
     pub const MAX_RES_MASK: BarReg<u32> = BarReg::new(0x61C);
+    /// Asks for clocks for some time, or until it is cleared.
+    pub const RES_REQUEST_TIMER: BarReg<u32> = BarReg::new(0x644);
     pub const RES_TABLE_SEL: BarReg<u32> = BarReg::new(0x620);
     pub const RES_DEP_MASK: BarReg<u32> = BarReg::new(0x624);
     pub const RES_UPDN_TIMER: BarReg<u32> = BarReg::new(0x628);
