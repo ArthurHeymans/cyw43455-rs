@@ -59,7 +59,10 @@ An access point only delivers frames for the address that joined it. As a bridge
 ```sh
 iw dev wlan0 set 4addr on
 ip link set wlan0 master br0
+wpa_supplicant -i wlan0 -b br0 -c wpa_supplicant.conf
 ```
+
+Tested with OpenWrt (`hostapd`, `ath12k`): a device behind the bridge gets its own DHCP lease, others reach it under its own address, and TCP runs as fast as without the bridge. New keys every 15 seconds cost one ping each.
 
 ## License
 
