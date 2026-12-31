@@ -9,6 +9,7 @@ use crate::dma64::RingMemory;
 use crate::phy::{self, PhyError};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Series;
@@ -53,10 +54,11 @@ struct Queues {
 /// Too large for the stack, where each change of the channel would move them.
 struct QueuesPlace(UnsafeCell<MaybeUninit<Queues>>);
 
-// Only `Radio::start` hands it out, once.
+// Guarded by `QUEUES_TAKEN` so `Radio::start` hands it out at most once.
 unsafe impl Sync for QueuesPlace {}
 
 static QUEUES: QueuesPlace = QueuesPlace(UnsafeCell::new(MaybeUninit::uninit()));
+static QUEUES_TAKEN: AtomicBool = AtomicBool::new(false);
 
 pub struct Radio {
     core: D11Core<RxEnabled>,
@@ -72,12 +74,19 @@ impl Radio {
         spectrum: Spectrum,
         addresses: Addresses,
     ) -> Result<Self, PhyError> {
+        // One core, and nothing here runs from an interrupt. Plain load/store avoids
+        // `ldrexb`/`strexb` on Shareable RAM (matching `reorder::Pool` and `dma64::take_joined`).
+        assert!(
+            !QUEUES_TAKEN.load(Ordering::Relaxed),
+            "Radio::start called more than once"
+        );
+        QUEUES_TAKEN.store(true, Ordering::Relaxed);
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         Self::prepare(&mut core, spectrum, addresses)?;
-        // Like the queues, which can only be started once.
+        // Checked above: `QUEUES` is only handed out once.
         let place = unsafe { &mut *QUEUES.0.get() };
         Ok(Self {
             core: core.enable_rx(),

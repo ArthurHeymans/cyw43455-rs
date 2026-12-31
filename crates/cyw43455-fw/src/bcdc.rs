@@ -1,8 +1,21 @@
 //! BCDC, the command and data framing `brcmfmac` speaks inside SDPCM frames.
 
 use core::fmt;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+register_bitfields! [u32,
+    CommandLen [
+        OUT OFFSET(0) NUMBITS(16) [],
+    ],
+    CommandFlags [
+        ERROR OFFSET(0) NUMBITS(1) [],
+        SET OFFSET(1) NUMBITS(1) [],
+        /// Request ID and interface index, which a reply repeats.
+        ECHO OFFSET(12) NUMBITS(20) [],
+    ],
+];
 
 /// Result codes `brcmfmac` knows (`BCME_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,11 +44,6 @@ struct CommandHeader {
     flags: U32,
     status: U32,
 }
-
-const FLAG_ERROR: u32 = 1 << 0;
-const FLAG_SET: u32 = 1 << 1;
-/// Request ID and interface index, which a reply repeats.
-const FLAG_ECHO_MASK: u32 = 0xFFFF_F000;
 
 const GET_VARIABLE: u32 = 262;
 const SET_VARIABLE: u32 = 263;
@@ -77,11 +85,14 @@ pub fn reply(
 ) -> Result<usize, Malformed> {
     let (header, payload) = CommandHeader::read_from_prefix(request).map_err(|_| Malformed)?;
     // The frame may be padded. A GET may also ask for more than it sends.
-    let wanted = (header.len.get() & 0xFFFF) as usize;
+    let wanted = LocalRegisterCopy::<u32, CommandLen::Register>::new(header.len.get())
+        .read(CommandLen::OUT) as usize;
     let payload = &payload[..payload.len().min(wanted)];
-    let direction = match header.flags.get() & FLAG_SET {
-        0 => Direction::Get,
-        _ => Direction::Set,
+    let req_flags = LocalRegisterCopy::<u32, CommandFlags::Register>::new(header.flags.get());
+    let direction = if req_flags.is_set(CommandFlags::SET) {
+        Direction::Set
+    } else {
+        Direction::Get
     };
     let (target, argument) = match header.command.get() {
         GET_VARIABLE | SET_VARIABLE => {
@@ -111,11 +122,12 @@ pub fn reply(
             Direction::Set => &mut [],
         },
     );
-    let echo = header.flags.get() & FLAG_ECHO_MASK;
+    let reply_flags = CommandFlags::ECHO.val(req_flags.read(CommandFlags::ECHO))
+        + CommandFlags::ERROR.val(u32::from(result.is_err()));
     *reply_header = CommandHeader {
         command: header.command,
         len: U32::new(if result.is_ok() { len as u32 } else { 0 }),
-        flags: U32::new(echo | if result.is_err() { FLAG_ERROR } else { 0 }),
+        flags: U32::new(reply_flags.value),
         status: U32::new(result.err().map_or(0, |error| error as i32 as u32)),
     };
     Ok(size_of::<CommandHeader>() + len)

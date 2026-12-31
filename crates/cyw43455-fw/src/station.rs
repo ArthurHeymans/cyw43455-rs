@@ -11,7 +11,7 @@ use crate::rate::{Rate, Rates};
 use crate::scan::{Channel, ChannelSet};
 use crate::spectrum::{Spectrum, Width};
 use heapless::Vec;
-use zerocopy::little_endian::U32;
+use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 /// A network name.
@@ -46,12 +46,12 @@ impl JoinRequest {
     pub fn parse(argument: &[u8]) -> Option<Self> {
         let (params, rest) = JoinParams::ref_from_prefix(argument).ok()?;
         let count = usize::try_from(params.channel_count.get()).ok()?;
+        let avail = count.min(rest.len() / size_of::<U16>());
+        let (listed, _) = <[U16]>::ref_from_prefix_with_elems(rest, avail).ok()?;
         let mut channels = ChannelSet::default();
-        rest.as_chunks()
-            .0
+        listed
             .iter()
-            .take(count)
-            .filter_map(|chanspec| Channel::from_chanspec(u16::from_le_bytes(*chanspec)))
+            .filter_map(|chanspec| Channel::from_chanspec(chanspec.get()))
             .for_each(|channel| channels.insert(channel));
         let ssid = params
             .ssid

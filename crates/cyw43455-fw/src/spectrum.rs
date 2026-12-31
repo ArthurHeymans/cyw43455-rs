@@ -1,6 +1,7 @@
 //! How much of the spectrum a link uses.
 
 use crate::scan::{Band, Channel};
+use cyw43455_regs::Chanspec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
@@ -75,12 +76,13 @@ impl Spectrum {
 
     /// As the host and the microcode encode it.
     pub const fn chanspec(self) -> u16 {
-        const BAND_5G: u16 = 0xC000;
-        const WIDTH_80_MHZ: u16 = 0x2000;
         match self.width {
             Width::Mhz20 => self.primary.chanspec(),
             Width::Mhz80 => {
-                BAND_5G | WIDTH_80_MHZ | (self.position() as u16) << 8 | self.center() as u16
+                Chanspec::BAND::Band5G.value
+                    | Chanspec::BANDWIDTH::Bw80.value
+                    | (self.position() as u16) << Chanspec::SIDEBAND.shift
+                    | self.center() as u16
             }
         }
     }

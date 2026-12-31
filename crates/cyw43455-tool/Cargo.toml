@@ -5,4 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
 cyw43455-fw.workspace = true
+
+[lints]
+workspace = true

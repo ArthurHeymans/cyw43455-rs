@@ -1,76 +1,294 @@
-//! Bounds- and alignment-checked register window (mirroring `xradio-open-firmware`).
+//! Barrier-aware MMIO accessors, `tock-registers`-compatible register handles,
+//! and shared-RAM helpers (modeled on `fstart/crates/core/src/mmio.rs`).
 //!
-//! Safe `write32` is reserved for control registers that cannot redirect DMA, alter
-//! memory access, or trigger bus masters. DMA ring base addresses, lengths, and
-//! trigger (`PTR`/`CONTROL`) writes must go through `unsafe fn write_dma32`.
+//! Writes: `dmb sy -> write_volatile -> dmb sy`; reads: `read_volatile -> dmb sy`.
+//! DMA-triggering registers (`DmaBarReg` / `MmioDmaRegister`) keep writes `unsafe`.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the barrier-aware accessors everything else uses"
+)]
 
 use core::arch::asm;
+use core::marker::PhantomData;
+use core::ptr;
 
-/// Data memory barrier without `nomem`, so the compiler cannot reorder normal
-/// descriptor/buffer writes past a DMA trigger or buffer reads before `STATUS0`.
-#[inline]
+use cyw43455_regs::{BarReg, DmaBarReg, MmioPrimitive, sdio};
+use tock_registers::fields::FieldValue;
+use tock_registers::{DataType, Read, Register, RegisterLongName, UIntLike, Write};
+
+/// Full-system data memory barrier (`dmb sy`) without `nomem`, so the compiler
+/// cannot reorder normal memory accesses past MMIO or DMA boundaries.
+#[inline(always)]
 pub fn dmb() {
-    unsafe { asm!("dmb sy", options(nostack, preserves_flags)) };
+    #[cfg(target_arch = "arm")]
+    // SAFETY: `dmb sy` is a full-system data memory barrier with no side effects.
+    unsafe {
+        asm!("dmb sy", options(nostack, preserves_flags));
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// A range of device registers accessed by absolute address.
-#[derive(Clone, Copy)]
-pub struct RegisterWindow {
-    start: usize,
-    end: usize,
+/// Marker pairing a primitive width `T` with a `tock-registers` bitfield `R`.
+pub struct RegData<T: UIntLike, R: RegisterLongName>(PhantomData<(T, R)>);
+
+impl<T: UIntLike, R: RegisterLongName> DataType for RegData<T, R> {
+    type Value = T;
+    type LongName = R;
 }
 
-impl RegisterWindow {
+/// Typed, barrier-aware handle to a single mapped MMIO register.
+pub struct MmioRegister<T: UIntLike, R: RegisterLongName = ()> {
+    address: usize,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: UIntLike, R: RegisterLongName> Clone for MmioRegister<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Copy for MmioRegister<T, R> {}
+
+impl<T: UIntLike, R: RegisterLongName> MmioRegister<T, R> {
     /// # Safety
-    /// `start..start + len` must be a permanently mapped MMIO range mapped as Device.
-    pub const unsafe fn new(start: usize, len: usize) -> Self {
+    /// `address` must be a permanently mapped, naturally aligned MMIO register of width `T`.
+    pub const unsafe fn new(address: usize) -> Self {
         Self {
-            start,
-            end: start + len,
+            address,
+            _reg: PhantomData,
+        }
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Register for MmioRegister<T, R> {
+    type DataType = RegData<T, R>;
+}
+
+impl<T: UIntLike, R: RegisterLongName> Read for MmioRegister<T, R> {
+    #[inline(always)]
+    fn get(self) -> T {
+        // SAFETY: constructor guarantees a valid, mapped, aligned MMIO register.
+        let val = unsafe { ptr::read_volatile(self.address as *const T) };
+        dmb();
+        val
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Write for MmioRegister<T, R> {
+    #[inline(always)]
+    fn set(self, value: T) {
+        dmb();
+        // SAFETY: constructor guarantees a valid, mapped, aligned MMIO register.
+        unsafe { ptr::write_volatile(self.address as *mut T, value) };
+        dmb();
+    }
+}
+
+/// Typed, barrier-aware handle to a DMA-triggering MMIO register (`ADDRLOW`,
+/// `ADDRHIGH`, `CONTROL`, `PTR`). Reads are safe; writes remain `unsafe`.
+pub struct MmioDmaRegister<T: UIntLike, R: RegisterLongName = ()> {
+    address: usize,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: UIntLike, R: RegisterLongName> Clone for MmioDmaRegister<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Copy for MmioDmaRegister<T, R> {}
+
+impl<T: UIntLike, R: RegisterLongName> MmioDmaRegister<T, R> {
+    /// # Safety
+    /// `address` must be a permanently mapped, naturally aligned MMIO register of width `T`.
+    pub const unsafe fn new(address: usize) -> Self {
+        Self {
+            address,
+            _reg: PhantomData,
         }
     }
 
-    fn checked<T>(&self, address: usize) -> *mut T {
-        let width = size_of::<T>();
-        if address < self.start || address > self.end - width || !address.is_multiple_of(width) {
-            crate::halt_always!(0xE001);
-        }
-        address as *mut T
-    }
-
-    #[inline]
-    pub fn read16(&self, address: usize) -> u16 {
-        unsafe { self.checked::<u16>(address).read_volatile() }
-    }
-
-    /// Writes a non-DMA 16-bit control/data register.
-    #[inline]
-    pub fn write16(&self, address: usize, value: u16) {
-        unsafe { self.checked::<u16>(address).write_volatile(value) }
-    }
-
-    #[inline]
-    pub fn read32(&self, address: usize) -> u32 {
-        unsafe { self.checked::<u32>(address).read_volatile() }
-    }
-
-    /// Writes a non-DMA control/status register.
-    #[inline]
-    pub fn write32(&self, address: usize, value: u32) {
-        unsafe { self.checked::<u32>(address).write_volatile(value) }
-    }
-
-    /// Writes a DMA address, length, control, or doorbell (`PTR`) register.
+    /// Writes a raw value to a DMA register.
     ///
     /// # Safety
-    /// Caller must ensure any descriptor ring and packet buffers referenced by the
-    /// hardware are valid, properly aligned, and published with `dmb()`.
-    #[inline]
-    pub unsafe fn write_dma32(&self, address: usize, value: u32) {
-        unsafe { self.checked::<u32>(address).write_volatile(value) }
+    /// Caller must ensure any descriptor ring and packet buffers referenced by
+    /// hardware are valid, aligned, and initialized.
+    #[inline(always)]
+    pub unsafe fn set(self, value: T) {
+        dmb();
+        unsafe { ptr::write_volatile(self.address as *mut T, value) };
+        dmb();
+    }
+
+    /// Writes a typed `tock-registers` field value to a DMA register.
+    ///
+    /// # Safety
+    /// Caller must ensure any descriptor ring and packet buffers referenced by
+    /// hardware are valid, aligned, and initialized.
+    #[inline(always)]
+    pub unsafe fn write(self, field: FieldValue<T, R>) {
+        unsafe { self.set(field.value) };
     }
 }
 
-pub static CHIPCOMMON: RegisterWindow = unsafe { RegisterWindow::new(0x1800_0000, 0x1000) };
-pub static SDIODEV: RegisterWindow = unsafe { RegisterWindow::new(0x1800_4000, 0x1000) };
-pub static EROM: RegisterWindow = unsafe { RegisterWindow::new(0x1810_A000, 0x1000) };
+impl<T: UIntLike, R: RegisterLongName> Register for MmioDmaRegister<T, R> {
+    type DataType = RegData<T, R>;
+}
+
+impl<T: UIntLike, R: RegisterLongName> Read for MmioDmaRegister<T, R> {
+    #[inline(always)]
+    fn get(self) -> T {
+        let val = unsafe { ptr::read_volatile(self.address as *const T) };
+        dmb();
+        val
+    }
+}
+
+/// Bounded MMIO register window `[base, base + size)`.
+#[derive(Clone, Copy)]
+pub struct MmioWindow {
+    base: usize,
+    size: u32,
+}
+
+impl MmioWindow {
+    /// # Safety
+    /// `[base, base + size)` must be a permanently mapped Device MMIO range.
+    #[must_use]
+    pub const unsafe fn new(base: usize, size: u32) -> Self {
+        assert!(base != 0, "MMIO window base must be non-null");
+        assert!(size != 0, "MMIO window size must be non-zero");
+        assert!(
+            base.checked_add(size as usize - 1).is_some(),
+            "MMIO window overflows address space"
+        );
+        Self { base, size }
+    }
+
+    #[must_use]
+    pub const fn base(self) -> usize {
+        self.base
+    }
+
+    #[must_use]
+    pub const fn subwindow(self, offset: u32, size: u32) -> Self {
+        assert!(size != 0, "MMIO subwindow size must be non-zero");
+        let end = offset
+            .checked_add(size)
+            .expect("MMIO subwindow offset overflow");
+        assert!(end <= self.size, "MMIO subwindow exceeds parent bounds");
+        Self {
+            base: self.base + offset as usize,
+            size,
+        }
+    }
+
+    #[inline]
+    fn register_address(self, offset: u32, width: u32) -> usize {
+        let Some(end) = offset.checked_add(width) else {
+            crate::halt_always!(0xE001);
+        };
+        if width == 0 || end > self.size {
+            crate::halt_always!(0xE001);
+        }
+        let addr = self.base + offset as usize;
+        if !addr.is_multiple_of(width as usize) {
+            crate::halt_always!(0xE001);
+        }
+        addr
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn reg<T: MmioPrimitive, R: RegisterLongName>(
+        self,
+        reg: BarReg<T, R>,
+    ) -> MmioRegister<T, R> {
+        let addr = self.register_address(reg.offset(), T::WIDTH);
+        // SAFETY: window bounds and natural alignment verified above.
+        unsafe { MmioRegister::new(addr) }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn dma_reg<T: MmioPrimitive, R: RegisterLongName>(
+        self,
+        reg: DmaBarReg<T, R>,
+    ) -> MmioDmaRegister<T, R> {
+        let addr = self.register_address(reg.offset(), T::WIDTH);
+        // SAFETY: window bounds and natural alignment verified above.
+        unsafe { MmioDmaRegister::new(addr) }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn read32(self, offset: u32) -> u32 {
+        let addr = self.register_address(offset, 4);
+        // SAFETY: window bounds and natural alignment verified above.
+        unsafe { MmioRegister::<u32>::new(addr) }.get()
+    }
+
+    /// Raw 16-bit write by untyped offset (for validated initval tables).
+    ///
+    /// # Safety
+    /// `offset` must not target a DMA control, address, or doorbell register.
+    #[inline]
+    pub unsafe fn write16(self, offset: u32, value: u16) {
+        let addr = self.register_address(offset, 2);
+        // SAFETY: window bounds and alignment verified above; caller upholds DMA contract.
+        unsafe { MmioRegister::<u16>::new(addr) }.set(value);
+    }
+
+    /// Raw 32-bit write by untyped offset (for validated initval tables).
+    ///
+    /// # Safety
+    /// `offset` must not target a DMA control, address, or doorbell register.
+    #[inline]
+    pub unsafe fn write32(self, offset: u32, value: u32) {
+        let addr = self.register_address(offset, 4);
+        // SAFETY: window bounds and alignment verified above; caller upholds DMA contract.
+        unsafe { MmioRegister::<u32>::new(addr) }.set(value);
+    }
+}
+
+/// Volatile read from host- or DMA-shared normal TCM SRAM (no MMIO device fence;
+/// callers issue `dmb()` at publish/consume boundaries).
+///
+/// # Safety
+/// `ptr` must be valid for reads, properly aligned, and initialized.
+#[inline(always)]
+pub unsafe fn shared_read<T: Copy>(ptr: *const T) -> T {
+    unsafe { ptr::read_volatile(ptr) }
+}
+
+/// Volatile write to host- or DMA-shared normal TCM SRAM (no MMIO device fence;
+/// callers issue `dmb()` at publish/consume boundaries).
+///
+/// # Safety
+/// `ptr` must be valid for writes and properly aligned.
+#[inline(always)]
+pub unsafe fn shared_write<T: Copy>(ptr: *mut T, value: T) {
+    unsafe { ptr::write_volatile(ptr, value) };
+}
+
+/// Volatile write to host-visible shared RAM bracketed by `dmb()` so earlier
+/// payload writes are visible before the published flag/index/state word.
+///
+/// # Safety
+/// `ptr` must be valid for writes and properly aligned.
+#[inline(always)]
+pub unsafe fn shared_publish<T: Copy>(ptr: *mut T, value: T) {
+    dmb();
+    unsafe { ptr::write_volatile(ptr, value) };
+    dmb();
+}
+
+pub static CHIPCOMMON: MmioWindow =
+    unsafe { MmioWindow::new(sdio::CHIPCOMMON_BASE as usize, 0x1000) };
+pub static SDIODEV: MmioWindow = unsafe { MmioWindow::new(sdio::SDIODEV_BASE as usize, 0x1000) };
+pub static EROM: MmioWindow = unsafe { MmioWindow::new(sdio::EROM_BASE as usize, 0x1000) };

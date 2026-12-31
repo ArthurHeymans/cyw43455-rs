@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 tock-registers.workspace = true
+
+[lints]
+workspace = true

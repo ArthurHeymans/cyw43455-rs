@@ -15,7 +15,25 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+# A suppression is `#[expect(lint, reason = "...")]`: it states why, and
+# fails once the code no longer needs it, so stale ones cannot spread.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 cyw43455-fw = { path = "crates/cyw43455-fw" }
 tock-registers = "0.12"
 zerocopy = { version = "0.8", features = ["derive"] }

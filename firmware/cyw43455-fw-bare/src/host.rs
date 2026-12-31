@@ -5,29 +5,30 @@ use crate::dma64::{
     ToHost, start_sdio_queues, stop_sdio_queues,
 };
 use crate::mmio::{SDIODEV, dmb};
-use crate::sdio::{CORECONTROL_F2_READY, RX_STATUS_OFFSET, SDIO_BASE};
+use crate::sdio::RX_STATUS_OFFSET;
 use crate::{console, halt_always, log};
 use cyw43455_fw::bcdc::{self, Command, CommandError, DataHeader};
 use cyw43455_fw::dot11::EthernetHeader;
 use cyw43455_fw::sdpcm::{self, Channel, SDPCM_HDR_LEN};
 use cyw43455_regs::sdiodev;
+use tock_registers::{Read, Write};
 use zerocopy::IntoBytes;
 
 /// Leaves a message in the mailbox. The host picks it up from its interrupt handler.
 pub fn tell_host(message: u32) {
     // It may refer to memory we just wrote.
     dmb();
-    SDIODEV.write32(SDIO_BASE + sdiodev::TOHOSTMAILBOXDATA_OFFSET, message);
-    SDIODEV.write32(
-        SDIO_BASE + sdiodev::TOHOSTMAILBOX_OFFSET,
-        sdiodev::HMB_HOST_INT,
-    );
+    SDIODEV.reg(sdiodev::TOHOSTMAILBOXDATA).set(message);
+    SDIODEV
+        .reg(sdiodev::TOHOSTMAILBOX)
+        .write(sdiodev::ToHostMailbox::HOST_INT::SET);
 }
 
 /// Whether the host has the frame channel (SDIO function 2) open.
 fn is_open() -> bool {
-    let status = SDIODEV.read32(SDIO_BASE + sdiodev::CORESTATUS_OFFSET);
-    status & sdiodev::CORESTATUS_F2_ENABLED != 0
+    SDIODEV
+        .reg(sdiodev::CORESTATUS)
+        .is_set(sdiodev::CoreStatus::F2_ENABLED)
 }
 
 /// Waits until the host closes the frame channel, then for it to reset us.
@@ -39,11 +40,9 @@ pub fn wait_for_reset() -> ! {
     while is_open() {
         core::hint::spin_loop();
     }
-    let control = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
-    SDIODEV.write32(
-        SDIO_BASE + sdiodev::CORECONTROL_OFFSET,
-        control & !CORECONTROL_F2_READY,
-    );
+    SDIODEV
+        .reg(sdiodev::CORECONTROL)
+        .modify(sdiodev::CoreControl::F2_READY::CLEAR);
     unsafe { stop_sdio_queues() };
     loop {
         core::hint::spin_loop();
@@ -142,18 +141,17 @@ impl HostLink {
     /// # Safety
     /// Takes the SDIO core and its queues. Call only once.
     pub unsafe fn start() -> Result<Self, DmaError> {
-        let write = |offset, value| SDIODEV.write32(SDIO_BASE + offset, value);
-        write(sdiodev::INTMASK_OFFSET, 0);
-        write(
-            sdiodev::INTSTATUS_OFFSET,
-            sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED,
-        );
+        SDIODEV.reg(sdiodev::INTMASK).set(0);
+        SDIODEV
+            .reg(sdiodev::INTSTATUS)
+            .set(sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
         // Before anything that can fail, so that the host can read why.
         console::publish();
         let (to_host, from_host) =
             unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY) }?;
-        let control = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
-        write(sdiodev::CORECONTROL_OFFSET, control | CORECONTROL_F2_READY);
+        SDIODEV
+            .reg(sdiodev::CORECONTROL)
+            .modify(sdiodev::CoreControl::F2_READY::SET);
         tell_host(
             sdiodev::HMB_DATA_DEVICE_READY
                 | sdiodev::HMB_DATA_FIRMWARE_READY
@@ -175,7 +173,7 @@ impl HostLink {
     /// Whether the host has closed the frame channel, which it does before it stops us.
     pub fn has_left(&mut self) -> bool {
         // The interrupt status also tells if it opened and closed since we last looked.
-        let status = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
+        let status = SDIODEV.reg(sdiodev::INTSTATUS).get();
         let open = is_open();
         self.opened |= open || status & sdiodev::I_F2_CHANGED != 0;
         self.opened && !open
@@ -193,11 +191,10 @@ impl HostLink {
     }
 
     fn poll_once(&mut self, handler: &mut impl Handler, room: usize) {
-        let status = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
-        SDIODEV.write32(
-            SDIO_BASE + sdiodev::INTSTATUS_OFFSET,
-            status & (sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK),
-        );
+        let status = SDIODEV.reg(sdiodev::INTSTATUS).get();
+        SDIODEV
+            .reg(sdiodev::INTSTATUS)
+            .set(status & (sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK));
         if status & sdiodev::I_SMB_NAK != 0 {
             self.recover_failed_read();
         }
@@ -346,9 +343,8 @@ impl HostLink {
     /// Tells the host that there is something to read, with our latest credit in it.
     fn tell_about_frames(&mut self) {
         self.announced = self.numbering.credit;
-        SDIODEV.write32(
-            SDIO_BASE + sdiodev::TOHOSTMAILBOX_OFFSET,
-            sdiodev::HMB_FRAME_IND,
-        );
+        SDIODEV
+            .reg(sdiodev::TOHOSTMAILBOX)
+            .write(sdiodev::ToHostMailbox::FRAME_IND::SET);
     }
 }

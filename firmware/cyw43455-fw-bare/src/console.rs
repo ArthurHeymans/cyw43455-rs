@@ -4,15 +4,16 @@
 //! debug=0x100000` prints the log to the kernel log.
 
 use crate::boot::read_pmccntr;
-use crate::mmio::dmb;
+use crate::mmio::{shared_publish, shared_read, shared_write};
 use core::cell::UnsafeCell;
 use core::fmt;
-use core::ptr;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 const LAST_WORD_OF_RAM: usize = 0x0025_FFFC;
 const LOG_LEN: usize = 2048;
 
 /// `sdpcm_shared_le`
+#[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct Shared {
     flags: u32,
@@ -27,6 +28,7 @@ struct Shared {
 }
 
 /// `rte_console`, without the input line behind it.
+#[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct Console {
     input: u32,
@@ -38,7 +40,7 @@ struct Console {
 }
 
 /// `brcmf_trap_info`
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 pub struct Trap {
     pub kind: u32,
@@ -95,12 +97,11 @@ pub fn publish() {
     let (shared, console) = (SHARED.0.get(), CONSOLE.0.get());
     // Volatile, because only the host reads these.
     unsafe {
-        ptr::write_volatile(&raw mut (*console).log, LOG.0.get() as u32);
-        ptr::write_volatile(&raw mut (*console).log_len, LOG_LEN as u32);
-        ptr::write_volatile(&raw mut (*shared).console, console as u32);
-        ptr::write_volatile(&raw mut (*shared).flags, VERSION);
-        dmb();
-        ptr::write_volatile(LAST_WORD_OF_RAM as *mut u32, shared as u32);
+        shared_write(&raw mut (*console).log, LOG.0.get() as u32);
+        shared_write(&raw mut (*console).log_len, LOG_LEN as u32);
+        shared_write(&raw mut (*shared).console, console as u32);
+        shared_write(&raw mut (*shared).flags, VERSION);
+        shared_publish(LAST_WORD_OF_RAM as *mut u32, shared as u32);
     }
 }
 
@@ -109,10 +110,9 @@ pub fn publish_trap(trap: Trap) {
     const HAS_TRAP: u32 = 0x400;
     let shared = SHARED.0.get();
     unsafe {
-        ptr::write_volatile(TRAP.0.get(), trap);
-        ptr::write_volatile(&raw mut (*shared).trap, TRAP.0.get() as u32);
-        dmb();
-        ptr::write_volatile(&raw mut (*shared).flags, VERSION | HAS_TRAP);
+        shared_write(TRAP.0.get(), trap);
+        shared_write(&raw mut (*shared).trap, TRAP.0.get() as u32);
+        shared_publish(&raw mut (*shared).flags, VERSION | HAS_TRAP);
     }
 }
 
@@ -121,13 +121,12 @@ struct Writer;
 impl fmt::Write for Writer {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let console = CONSOLE.0.get();
-        let mut index = unsafe { ptr::read_volatile(&raw const (*console).log_index) } as usize;
+        let mut index = unsafe { shared_read(&raw const (*console).log_index) } as usize;
         for &byte in text.as_bytes() {
-            unsafe { ptr::write_volatile(LOG.0.get().cast::<u8>().add(index), byte) };
+            unsafe { shared_write(LOG.0.get().cast::<u8>().add(index), byte) };
             index = (index + 1) % LOG_LEN;
         }
-        dmb();
-        unsafe { ptr::write_volatile(&raw mut (*console).log_index, index as u32) };
+        unsafe { shared_publish(&raw mut (*console).log_index, index as u32) };
         Ok(())
     }
 }

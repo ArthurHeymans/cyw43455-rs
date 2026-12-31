@@ -2,11 +2,9 @@
 
 use crate::d11::{D11Rx, D11Tx};
 use crate::dma64::{
-    BUF_SIZE, Channel, Disabled, DmaError, Enabled, FrameRing, FrameRingMemory, Ring, RingMemory,
-    STATUS_LEN,
+    Channel, Disabled, DmaError, Enabled, FrameRing, FrameRingMemory, Ring, RingMemory, STATUS_LEN,
 };
 use crate::mmio::dmb;
-use core::slice;
 use cyw43455_fw::keys::Seal;
 use cyw43455_fw::rate::Series;
 use cyw43455_fw::tx::{FrameId, TxFrame, TxStatus};
@@ -36,28 +34,32 @@ pub struct Received<'a> {
 impl<'a> RawFrame<'a> {
     /// `None` if the check sequence was wrong or the frame is cut short.
     pub fn intact(self) -> Option<Received<'a>> {
+        use cyw43455_regs::d11::RxStatusFlags;
+        use tock_registers::LocalRegisterCopy;
+
         const RSSI: usize = 9;
         const RX_STATUS_1: usize = 16;
-        const FCS_ERROR: u8 = 1 << 0;
-        /// Two bytes in front of the PLCP header align the payload. Frames whose header is not a
-        /// multiple of four long, such as QoS data, come without.
-        const PADDED: u8 = 1 << 2;
         const PADDING_LEN: usize = 2;
         const PLCP_LEN: usize = 6;
-        const DECRYPTED: u8 = 1 << 3;
-        const DECRYPT_ERROR: u8 = 1 << 4;
         const FCS_LEN: usize = 4;
 
-        let status = self.status[RX_STATUS_1];
-        let padding = if status & PADDED != 0 { PADDING_LEN } else { 0 };
+        let flags = LocalRegisterCopy::<u8, RxStatusFlags::Register>::new(self.status[RX_STATUS_1]);
+        let padding = if flags.is_set(RxStatusFlags::PADDED) {
+            PADDING_LEN
+        } else {
+            0
+        };
         let end = self.data.len().checked_sub(FCS_LEN)?;
         let frame = self.data.get_mut(padding + PLCP_LEN..end)?;
-        (status & FCS_ERROR == 0).then_some(Received {
+        (!flags.is_set(RxStatusFlags::FCS_ERROR)).then_some(Received {
             frame,
             rssi: i16::from(self.status[RSSI] as i8),
-            seal: match status & (DECRYPTED | DECRYPT_ERROR) {
-                DECRYPTED => Seal::Opened,
-                _ => Seal::Broken,
+            seal: if flags.is_set(RxStatusFlags::DECRYPTED)
+                && !flags.is_set(RxStatusFlags::DECRYPT_ERROR)
+            {
+                Seal::Opened
+            } else {
+                Seal::Broken
             },
         })
     }
@@ -215,8 +217,8 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
         // Order buffer writes after observing that the hardware is done with the buffer.
         dmb();
         let id = FrameId::new(D::FIFO, self.sequence);
-        let buf = self.ring.buf_addr(self.next) as *mut u8;
-        let buf = unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) };
+        // SAFETY: `self.room() > 0` guarantees descriptor `self.next` is not posted to DMA.
+        let buf = unsafe { self.ring.buffer_mut(self.next) };
         let lead = frame.lead();
         let len = frame
             .write_to(id, &mut buf[lead..])
