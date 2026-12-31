@@ -17,8 +17,9 @@ pub mod telemetry;
 pub mod tx;
 
 use core::fmt;
+use d11_report::{UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC, UCODE_STAGE_MAX_BYTES, UcodeStageHeader};
 use zerocopy::little_endian::{U32, U64};
-use zerocopy::{FromBytes, Immutable, KnownLayout};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -248,6 +249,64 @@ impl<'a> FirmwareImage<'a> {
         self.range(self.map.initvals_start, self.map.initvals_size as usize)
     }
 
+    /// Validates `program` and the stock microcode parts and returns a
+    /// `StagedImage` ready to write into a caller-owned buffer.
+    pub fn stage(&self, program: &'a [u8]) -> Result<StagedImage<'a>, Error> {
+        let stage = self
+            .map
+            .ram_offset(RamAddr(UCODE_STAGE_ADDR))
+            .ok_or(Error::OutOfBounds)?;
+        if program.len() > stage {
+            return Err(Error::ImageTooLarge {
+                actual: program.len(),
+                max: stage,
+            });
+        }
+        let parts = [
+            self.ucode()?.as_bytes(),
+            self.template_ram()?,
+            self.initvals()?,
+        ];
+        let payload_len = parts
+            .iter()
+            .try_fold(core::mem::size_of::<UcodeStageHeader>(), |acc, part| {
+                acc.checked_add(part.len())
+            })
+            .ok_or(Error::OutOfBounds)?;
+        if payload_len > UCODE_STAGE_MAX_BYTES {
+            return Err(Error::ImageTooLarge {
+                actual: payload_len,
+                max: UCODE_STAGE_MAX_BYTES,
+            });
+        }
+        let total = stage.checked_add(payload_len).ok_or(Error::OutOfBounds)?;
+        if total > self.map.ram_size as usize {
+            return Err(Error::ImageTooLarge {
+                actual: total,
+                max: self.map.ram_size as usize,
+            });
+        }
+        let [ucode_len, tpl_len, initvals_len] = [
+            u32::try_from(parts[0].len()).map_err(|_| Error::OutOfBounds)?,
+            u32::try_from(parts[1].len()).map_err(|_| Error::OutOfBounds)?,
+            u32::try_from(parts[2].len()).map_err(|_| Error::OutOfBounds)?,
+        ]
+        .map(U32::new);
+        let header = UcodeStageHeader {
+            magic: UCODE_STAGE_MAGIC,
+            ucode_len,
+            tpl_len,
+            initvals_len,
+        };
+        Ok(StagedImage {
+            program,
+            stage,
+            header,
+            parts,
+            total,
+        })
+    }
+
     /// Extracts the trailing firmware identification string if present.
     pub fn version_banner(&self) -> Option<&'a str> {
         let marker = b"43455c0-roml/";
@@ -266,6 +325,38 @@ impl<'a> FirmwareImage<'a> {
         let rest = &tail[start..];
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         core::str::from_utf8(&rest[..end]).ok()
+    }
+}
+
+pub struct StagedImage<'a> {
+    program: &'a [u8],
+    stage: usize,
+    header: UcodeStageHeader,
+    parts: [&'a [u8]; 3],
+    total: usize,
+}
+
+impl StagedImage<'_> {
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn write_into(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < self.total {
+            return Err(Error::OutOfBounds);
+        }
+        out[..self.program.len()].copy_from_slice(self.program);
+        out[self.program.len()..self.stage].fill(0);
+        let mut cursor = self.stage;
+        for chunk in core::iter::once(self.header.as_bytes()).chain(self.parts) {
+            out[cursor..cursor + chunk.len()].copy_from_slice(chunk);
+            cursor += chunk.len();
+        }
+        Ok(self.total)
     }
 }
 
