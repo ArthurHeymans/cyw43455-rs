@@ -11,6 +11,7 @@ pub mod pll;
 pub mod power;
 pub mod predistortion;
 pub mod rate;
+pub mod reorder;
 pub mod scan;
 pub mod sdpcm;
 pub mod spectrum;

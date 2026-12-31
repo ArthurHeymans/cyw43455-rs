@@ -13,7 +13,7 @@ use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
 use cyw43455_fw_bare::radio::{Addresses, Radio};
-use cyw43455_fw_bare::reorder::Pool;
+use cyw43455_fw_bare::reorder::take_sessions;
 use cyw43455_fw_bare::{boot, d11, halt_always, log};
 use zerocopy::little_endian::U32;
 
@@ -114,14 +114,14 @@ fn start() -> &'static mut System {
     };
     log!("cyw43455-rs {}", env!("CARGO_PKG_VERSION"));
 
-    let Some(pool) = Pool::take() else {
+    let Some(sessions) = take_sessions() else {
         halt_always!(0xD004)
     };
     let firmware = Firmware {
         control: Control::new(revision()),
-        mac: Mac::new(start_radio(), NO_ADDRESS, pool),
+        mac: Mac::new(start_radio(), NO_ADDRESS, sessions),
     };
-    // `Pool::take` works only once, so this does not run again.
+    // `take_sessions` works only once, so this does not run again.
     unsafe { &mut *SYSTEM.0.get() }.write(System {
         host,
         firmware,
