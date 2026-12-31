@@ -67,8 +67,10 @@ const MAX_RESOURCES: u32 = 0x7FFF_FFFF;
 /// Resources kept on: everything the HT clock needs.
 const HT_RESOURCES: u32 = 0x3FCA_3FF7;
 
-/// Resources kept on while the radio sleeps. A core that asks for its clock still gets it.
-const SLEEP_RESOURCES: u32 = 1;
+/// Resources kept on while the radio sleeps, besides what they depend on. A core that asks for a
+/// clock still gets it. This is the smallest set we found from which the host can wake the chip up
+/// after a cold start. Stock uses `1`, but it prepares something for that which we do not know.
+const SLEEP_RESOURCES: u32 = 0x000A_3FF7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtClockTimeout;
