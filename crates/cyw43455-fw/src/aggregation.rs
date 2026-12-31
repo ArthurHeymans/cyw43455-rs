@@ -96,19 +96,23 @@ impl Reorder {
             .then(|| distance(self.window - 1, sequence))
     }
 
+    /// Whether a frame is new, but not the next one. First make room as for [`Self::place`].
+    pub const fn must_wait(&self, sequence: u16) -> bool {
+        let ahead = distance(self.next, sequence);
+        ahead > 0 && ahead < self.window && self.kept & 1 << slot(sequence) == 0
+    }
+
     /// Decides about a frame. First make room with [`Self::give_up_before`] and
     /// [`Self::start_for`].
     pub fn place(&mut self, sequence: u16) -> Place {
-        match distance(self.next, sequence) {
-            0 => {
-                self.next = (self.next + 1) % SEQUENCES;
-                Place::Now
-            }
-            ahead if ahead < self.window && self.kept & 1 << slot(sequence) == 0 => {
-                self.kept |= 1 << slot(sequence);
-                Place::Slot(slot(sequence))
-            }
-            _ => Place::Repeated,
+        if sequence == self.next {
+            self.next = (self.next + 1) % SEQUENCES;
+            Place::Now
+        } else if self.must_wait(sequence) {
+            self.kept |= 1 << slot(sequence);
+            Place::Slot(slot(sequence))
+        } else {
+            Place::Repeated
         }
     }
 }

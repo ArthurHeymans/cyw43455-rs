@@ -7,7 +7,7 @@ use crate::dma64::SendError;
 use crate::host::{HostLink, NoRoom};
 use crate::log;
 use crate::radio::{Addresses, Radio};
-use crate::reorder::{Pool, Session};
+use crate::reorder::Sessions;
 use cyw43455_fw::aggregation::{SEQUENCES, WINDOW};
 use cyw43455_fw::bcdc::CommandError;
 use cyw43455_fw::control::{Control, Request};
@@ -139,8 +139,6 @@ struct Link {
     rate: RateControl,
     /// Last frame received in each QoS stream and without QoS, to drop repetitions.
     seen: [Option<u16>; 17],
-    /// Aggregates from the access point.
-    receiving: Option<Session>,
     /// Aggregates to the access point.
     sending: Sending,
     /// Number of the next QoS data frame.
@@ -154,7 +152,7 @@ const STREAM: u8 = 0;
 struct Delivery<'a> {
     station: MacAddr,
     host: &'a mut HostLink,
-    pool: &'a mut Pool,
+    sessions: &'a mut Sessions,
     now: Millis,
 }
 
@@ -179,7 +177,6 @@ impl Link {
             port: Port::new(secured, role, sent),
             rate: RateControl::new(ap.rates),
             seen: [None; 17],
-            receiving: None,
             sending: Sending::Single,
             sequence: 0,
         }
@@ -203,25 +200,21 @@ impl Link {
             deliver(port, frame, seal, to.station, to.host);
             return true;
         }
-        if let Some(session) = &mut self.receiving
-            && !is_group
-            && stream == Some(session.stream)
-        {
-            session.receive(
-                sequence >> 4,
-                frame,
-                seal,
-                to.pool,
-                to.now,
-                |frame, seal| {
+        if let Some(stream) = stream.filter(|_| !is_group)
+            && to
+                .sessions
+                .receive(stream, sequence >> 4, frame, seal, to.now, |frame, seal| {
                     deliver(port, frame, seal, to.station, to.host);
-                },
-            );
+                })
+        {
             return true;
         }
-        let seen = &mut self.seen[stream.map_or(16, usize::from)];
-        if header.flags & flags::RETRY == 0 || *seen != Some(sequence) {
-            *seen = Some(sequence);
+        // Nobody acknowledges frames to everyone, so they are not repeated.
+        let is_new = is_group || {
+            let last = self.seen[stream.map_or(16, usize::from)].replace(sequence);
+            header.flags & flags::RETRY == 0 || last != Some(sequence)
+        };
+        if is_new {
             deliver(port, frame, seal, to.station, to.host);
         }
         true
@@ -233,17 +226,19 @@ impl Link {
     /// protected management frames. A forged one costs us frames, but lets none in.
     fn skip(&mut self, request: &BlockAckRequest, to: Delivery) {
         let port = &mut self.port;
-        if let Some(session) = &mut self.receiving
-            && session.stream == request.stream
-        {
-            session.give_up_before(request.start, to.pool, to.now, |frame, seal| {
+        to.sessions
+            .skip(request.stream, request.start, to.now, |frame, seal| {
                 deliver(port, frame, seal, to.station, to.host);
             });
-        }
     }
 
     /// Handles a frame about aggregates. Returns the answer to send.
-    fn negotiate(&mut self, frame: BlockAck, now: Millis) -> Option<BlockAck> {
+    fn negotiate(
+        &mut self,
+        frame: BlockAck,
+        sessions: &mut Sessions,
+        now: Millis,
+    ) -> Option<BlockAck> {
         match frame {
             BlockAck::Request {
                 token,
@@ -254,20 +249,21 @@ impl Link {
                 const REFUSED: u16 = 37;
                 /// What stock agrees to.
                 const RECEIVE_WINDOW: u16 = 32;
-                let is_ours = self.ap.rates.has_aggregates() && stream == STREAM;
-                let window = match window {
+                let wanted = match window {
                     0 => RECEIVE_WINDOW,
                     window => window.min(RECEIVE_WINDOW),
                 };
-                let is_known = |session: &Session| session.is_from(stream, token, start);
-                if is_ours && !self.receiving.as_ref().is_some_and(is_known) {
-                    self.receiving = Some(Session::new(stream, token, start, window));
-                }
+                let agreed = self
+                    .ap
+                    .rates
+                    .has_aggregates()
+                    .then(|| sessions.start(stream, token, start, wanted, now))
+                    .flatten();
                 Some(BlockAck::Response {
                     token,
-                    status: if is_ours { 0 } else { REFUSED },
+                    status: if agreed.is_some() { 0 } else { REFUSED },
                     stream,
-                    window,
+                    window: agreed.unwrap_or(wanted),
                 })
             }
             // The token of a request counts how often we asked.
@@ -285,14 +281,21 @@ impl Link {
                 None
             }
             BlockAck::End {
-                stream: STREAM,
-                from_sender,
+                stream,
+                from_sender: true,
             } => {
-                match from_sender {
-                    true => self.receiving = None,
-                    // It may agree again later.
-                    false => self.sending = Sending::Asked(0, now),
+                if let Some(last) = sessions.end(stream, now) {
+                    // It may come again on its own.
+                    self.seen[usize::from(stream)] = Some(last << 4);
                 }
+                None
+            }
+            BlockAck::End {
+                stream: STREAM,
+                from_sender: false,
+            } => {
+                // It may agree again later.
+                self.sending = Sending::Asked(0, now);
                 None
             }
             _ => None,
@@ -383,8 +386,8 @@ pub struct Mac {
     link: Option<Link>,
     /// Number of the last encrypted frame on an earlier link.
     last_sent: u64,
-    /// For frames that arrive out of order.
-    pool: Pool,
+    /// Aggregates from the access point.
+    sessions: Sessions,
     scan: Option<Scan>,
     notices: Deque<Notice, 8>,
     /// When a frame was last done, or there was none to send.
@@ -393,7 +396,7 @@ pub struct Mac {
 }
 
 impl Mac {
-    pub fn new(radio: Option<Radio>, station: MacAddr, pool: Pool) -> Self {
+    pub fn new(radio: Option<Radio>, station: MacAddr, sessions: Sessions) -> Self {
         Self {
             radio,
             station: Station::new(station),
@@ -401,7 +404,7 @@ impl Mac {
             scan: None,
             link: None,
             last_sent: 0,
-            pool,
+            sessions,
             notices: Deque::new(),
             progress: 0,
             now: 0,
@@ -554,6 +557,7 @@ impl Mac {
                     log!("station: {report:02x?}");
                     match (report, self.station.link()) {
                         (Report::LinkUp(_), Some(&ap)) => {
+                            self.sessions.clear();
                             let secured = self.station.is_secured();
                             self.link = Some(Link::new(ap, secured, self.role, self.last_sent));
                             self.greet_as_bridge();
@@ -597,8 +601,8 @@ impl Mac {
                 }
             );
             // Only frames with that key wait for others.
-            if let (true, Some(session)) = (is_pairwise, &mut link.receiving) {
-                session.forget(&mut self.pool, self.now);
+            if is_pairwise {
+                self.sessions.forget(self.now);
             }
             // Stops the receiver and drops what came in with the old key.
             self.tune(self.station.spectrum());
@@ -779,11 +783,9 @@ impl Mac {
     fn poll_link(&mut self, host: &mut HostLink) {
         let station = self.station.address();
         let Some(link) = &mut self.link else { return };
-        if let Some(session) = &mut link.receiving {
-            session.poll(&mut self.pool, self.now, |frame, seal| {
-                deliver(&mut link.port, frame, seal, station, host);
-            });
-        }
+        self.sessions.poll(self.now, |frame, seal| {
+            deliver(&mut link.port, frame, seal, station, host);
+        });
         if let Some(request) = link.ask_to_aggregate(self.now) {
             self.send_block_ack(request);
         }
@@ -803,7 +805,7 @@ impl Mac {
             let channel = radio.channel();
             let (station, link, scan) = (&mut self.station, &mut self.link, &mut self.scan);
             let now = self.now;
-            let pool = &mut self.pool;
+            let sessions = &mut self.sessions;
             let mut actions = Actions::new();
             let mut answer = None;
             let had_frame = radio.receive(|Received { frame, rssi, seal }| {
@@ -816,7 +818,7 @@ impl Mac {
                         let to = Delivery {
                             station: address,
                             host,
-                            pool,
+                            sessions,
                             now,
                         };
                         link.skip(&request, to);
@@ -830,7 +832,7 @@ impl Mac {
                     let to = Delivery {
                         station: address,
                         host,
-                        pool,
+                        sessions,
                         now,
                     };
                     if let Some(link) = link.as_mut()
@@ -849,7 +851,7 @@ impl Mac {
                         .as_mut()
                         .filter(|link| header.transmitter == link.ap.bssid)
                         .filter(|_| header.receiver == address)
-                        .and_then(|link| link.negotiate(frame, now));
+                        .and_then(|link| link.negotiate(frame, sessions, now));
                     return;
                 }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {

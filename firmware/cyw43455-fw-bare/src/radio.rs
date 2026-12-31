@@ -79,7 +79,7 @@ impl Radio {
         addresses: Addresses,
     ) -> Result<Self, PhyError> {
         // One core, and nothing here runs from an interrupt. Plain load/store avoids
-        // `ldrexb`/`strexb` on Shareable RAM (matching `reorder::Pool` and `dma64::take_joined`).
+        // `ldrexb`/`strexb` on Shareable RAM (matching `reorder::take_sessions` and `dma64::take_joined`).
         assert!(
             !QUEUES_TAKEN.load(Ordering::Relaxed),
             "Radio::start called more than once"
