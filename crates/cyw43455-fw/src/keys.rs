@@ -67,6 +67,13 @@ impl GroupIndex {
 pub struct GroupIndex(u8);
 
 impl Slot {
+    pub const ALL: [Self; 4] = [
+        Self::Pairwise,
+        Self::Group(GroupIndex(1)),
+        Self::Group(GroupIndex(2)),
+        Self::Group(GroupIndex(3)),
+    ];
+
     /// WPA2 only has the pairwise key at index 0. The host removes keys by index alone.
     fn from_index(index: u32) -> Option<Self> {
         match index {
@@ -123,10 +130,8 @@ const EXTENDED: u8 = 1 << 5;
 struct Key {
     bytes: [u8; 16],
     /// Removed keys stay until the link ends, so that their counters survive if the host
-    /// installs them again: a repeated frame number gives the data away.
+    /// installs them again: a repeated frame would pass.
     in_use: bool,
-    /// Number of the last frame sent. Never used twice with a key.
-    sent: u64,
     /// Number of the last frame received in each stream.
     received: [u64; STREAMS],
 }
@@ -136,27 +141,13 @@ impl Key {
         Self {
             bytes,
             in_use: true,
-            sent: 0,
             received: [received; STREAMS],
         }
     }
 
-    /// The header for the next frame. `None` once all numbers are used up.
-    fn next_header(&mut self) -> Option<[u8; CCMP_HEADER_LEN]> {
-        const LAST_NUMBER: u64 = (1 << 48) - 1;
-        if self.sent == LAST_NUMBER {
-            return None;
-        }
-        self.sent += 1;
-        let [n0, n1, n2, n3, n4, n5, ..] = self.sent.to_le_bytes();
-        // Pairwise keys have index 0.
-        Some([n0, n1, 0, EXTENDED, n2, n3, n4, n5])
-    }
-
     /// Whether a frame with this header is newer than the last one of its stream.
     fn accept(&mut self, stream: Option<u8>, ccmp: [u8; CCMP_HEADER_LEN]) -> bool {
-        let [n0, n1, _, _, n2, n3, n4, n5] = ccmp;
-        let number = u64::from_le_bytes([n0, n1, n2, n3, n4, n5, 0, 0]);
+        let number = frame_number(ccmp);
         let last = &mut self.received[stream_slot(stream)];
         let is_new = number > *last;
         if is_new {
@@ -164,6 +155,11 @@ impl Key {
         }
         is_new
     }
+}
+
+fn frame_number(ccmp: [u8; CCMP_HEADER_LEN]) -> u64 {
+    let [n0, n1, _, _, n2, n3, n4, n5] = ccmp;
+    u64::from_le_bytes([n0, n1, n2, n3, n4, n5, 0, 0])
 }
 
 /// How to send a frame.
@@ -187,6 +183,9 @@ pub enum Seal {
 pub struct Port {
     pub role: Role,
     secured: bool,
+    /// Number of the last encrypted frame sent. It goes on when the key changes: a queued frame
+    /// may only get encrypted after that, and a repeated number gives the data away.
+    sent: u64,
     pairwise: Option<Key>,
     group: [Option<Key>; 3],
     /// Whether the last frame of the key exchange came encrypted. We answer the same way: if the
@@ -195,10 +194,12 @@ pub struct Port {
 }
 
 impl Port {
-    pub fn new(secured: bool, role: Role) -> Self {
+    /// `sent` is where [`Self::last_sent`] of the link before got to.
+    pub fn new(secured: bool, role: Role, sent: u64) -> Self {
         Self {
             role,
             secured,
+            sent,
             pairwise: None,
             group: [const { None }; 3],
             exchange_sealed: false,
@@ -212,21 +213,50 @@ impl Port {
         }
     }
 
-    /// Notes a change of the keys. The caller also has to tell the hardware.
-    pub fn apply(&mut self, command: &KeyCommand) {
+    /// Whether a received frame is surely from the access point and new, so that its sequence
+    /// number counts. Anyone can send other frames in its name, or repeat an old one with another
+    /// sequence number, which the encryption does not cover.
+    pub fn trusts(&self, header: &Header, body: &mut [u8], seal: Seal) -> bool {
+        !self.secured || self.is_new(header, body, seal).unwrap_or(false)
+    }
+
+    fn is_new(&self, header: &Header, body: &mut [u8], seal: Seal) -> Option<bool> {
+        let Data { stream, body, .. } = Data::parse(header, body)?;
+        let ccmp = body.first_chunk()?;
+        let key = match Slot::from_index(u32::from(ccmp[3] >> 6))? {
+            Slot::Pairwise => &self.pairwise,
+            Slot::Group(GroupIndex(index)) => &self.group[usize::from(index) - 1],
+        };
+        let is_opened = header.flags & flags::PROTECTED != 0 && seal == Seal::Opened;
+        let last = key.as_ref()?.received[stream_slot(stream)];
+        Some(is_opened && frame_number(*ccmp) > last)
+    }
+
+    pub fn last_sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// Notes a change of the keys. The caller also has to tell the hardware. Returns whether a
+    /// key took the place of another. Frames received before that must not pass any more, or
+    /// their numbers would count for the new key.
+    pub fn apply(&mut self, command: &KeyCommand) -> bool {
         match *command {
             KeyCommand::Install {
                 slot,
                 key,
                 received,
             } => match self.key(slot) {
-                Some(old) if old.bytes == key => old.in_use = true,
-                old => *old = Some(Key::new(key, received)),
+                Some(old) if old.bytes == key => {
+                    old.in_use = true;
+                    false
+                }
+                old => old.replace(Key::new(key, received)).is_some(),
             },
             KeyCommand::Remove(slot) => {
                 if let Some(key) = self.key(slot) {
                     key.in_use = false;
                 }
+                false
             }
         }
     }
@@ -242,11 +272,15 @@ impl Port {
         if !self.secured || is_plain {
             return Some(Envelope::Plain);
         }
-        self.pairwise
-            .as_mut()
-            .filter(|key| key.in_use)?
-            .next_header()
-            .map(Envelope::Sealed)
+        self.pairwise.as_ref().filter(|key| key.in_use)?;
+        const LAST_NUMBER: u64 = (1 << 48) - 1;
+        if self.sent == LAST_NUMBER {
+            return None;
+        }
+        self.sent += 1;
+        let [n0, n1, n2, n3, n4, n5, ..] = self.sent.to_le_bytes();
+        // Pairwise keys have index 0.
+        Some(Envelope::Sealed([n0, n1, 0, EXTENDED, n2, n3, n4, n5]))
     }
 
     /// Turns the body of a received data frame into an Ethernet frame. `None` if it must not
@@ -274,7 +308,10 @@ impl Port {
         if self.secured && !sealed && (!is_exchange || is_group(header.receiver)) {
             return None;
         }
-        if !dot11::fits_role(header, kind, self.role) {
+        // Even a bridge does not pass on the key exchange of others.
+        if !dot11::fits_role(header, kind, self.role)
+            || (is_exchange && destination != header.receiver)
+        {
             return None;
         }
         if is_exchange {
@@ -316,7 +353,9 @@ impl Port {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::prelude::rust_2024::*;
 
     const IP: [u8; 2] = [0x08, 0x00];
     const FROM_AP: Header = Header {
@@ -343,7 +382,7 @@ mod tests {
 
     #[test]
     fn never_repeats_a_frame_number() {
-        let mut port = Port::new(true, Role::Station);
+        let mut port = Port::new(true, Role::Station, 0);
         let number = |port: &mut Port| match port.envelope(IP) {
             Some(Envelope::Sealed(header)) => Some(header[0]),
             _ => None,
@@ -357,12 +396,20 @@ mod tests {
         assert_eq!(number(&mut port), None);
         port.apply(&install());
         assert_eq!(number(&mut port), Some(3));
+        // The queue may still have frames for the old key.
+        let other = KeyCommand::Install {
+            slot: Slot::Pairwise,
+            key: [8; 16],
+            received: 0,
+        };
+        assert!(port.apply(&other));
+        assert_eq!(number(&mut port), Some(4));
     }
 
     /// Message 3 of 4 again, after we installed the key: our answer to the first got lost.
     #[test]
     fn answers_the_key_exchange_as_it_came() {
-        let mut port = Port::new(true, Role::Station);
+        let mut port = Port::new(true, Role::Station, 0);
         let open = |port: &mut Port, kind| {
             port.open(&FROM_AP, &mut plain(kind), Seal::Broken)
                 .is_some()
@@ -377,14 +424,31 @@ mod tests {
         assert_eq!(port.envelope(dot11::EAPOL), Some(Envelope::Plain));
 
         assert_eq!(
-            Port::new(false, Role::Station).envelope(IP),
+            Port::new(false, Role::Station, 0).envelope(IP),
             Some(Envelope::Plain)
         );
     }
 
+    /// The third address names the destination then, and only the receiver was checked.
+    #[test]
+    fn a_bridge_keeps_the_key_exchange_to_itself() {
+        let mut port = Port::new(true, Role::Bridge, 0);
+        let mut open = |third| {
+            let header = Header {
+                flags: flags::FROM_NETWORK | flags::TO_NETWORK,
+                third,
+                ..FROM_AP
+            };
+            let mut body = [&[4; 6][..], &plain(dot11::EAPOL)].concat();
+            port.open(&header, &mut body, Seal::Broken).is_some()
+        };
+        assert!(!open([9; 6]));
+        assert!(open(FROM_AP.receiver));
+    }
+
     #[test]
     fn only_passes_new_frames_with_a_good_seal() {
-        let mut port = Port::new(true, Role::Station);
+        let mut port = Port::new(true, Role::Station, 0);
         port.apply(&install());
         let header = Header {
             flags: FROM_AP.flags | flags::PROTECTED,
@@ -397,8 +461,11 @@ mod tests {
             body
         };
         let mut open = |number, seal| {
-            port.open(&header, &mut sealed(number), seal)
-                .map(|(_, payload)| payload.len())
+            let is_trusted = port.trusts(&header, &mut sealed(number), seal);
+            let mut body = sealed(number);
+            let passed = port.open(&header, &mut body, seal);
+            assert_eq!(is_trusted, passed.is_some());
+            passed.map(|(_, payload)| payload.len())
         };
         assert_eq!(open(5, Seal::Broken), None);
         assert_eq!(open(5, Seal::Opened), Some(1));

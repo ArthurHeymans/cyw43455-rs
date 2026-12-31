@@ -111,9 +111,13 @@ impl RxQueue {
         if let Some(data) = data.get_mut(..len) {
             f(RawFrame { status, data });
         }
-        self.ring.post(self.next);
-        unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
-        self.next = (self.next + 1) % RX_LEN;
+        // The microcode drops longer frames. If one gets here anyway, what follows is its data and
+        // must not be taken for the status of another frame.
+        for _ in 0..FrameRing::<RX_LEN>::groups(len) {
+            self.ring.post(self.next);
+            unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
+            self.next = (self.next + 1) % RX_LEN;
+        }
         true
     }
 }
@@ -135,8 +139,8 @@ pub struct TxQueue<D: D11Tx, const N: usize> {
     sequence: u16,
     /// Oldest first.
     in_flight: Deque<InFlight, N>,
-    /// Whether new frames wait in the ring until [`Self::release`].
-    held: bool,
+    /// If new frames wait in the ring until [`Self::release`]: how many do.
+    held: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +166,7 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
             next: 0,
             sequence: 0,
             in_flight: Deque::new(),
-            held: false,
+            held: None,
         })
     }
 
@@ -178,16 +182,27 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
 
     /// Keeps frames queued from now on in the ring.
     pub fn hold(&mut self) {
-        self.held = true;
+        self.held.get_or_insert(0);
     }
 
     pub fn is_held(&self) -> bool {
-        self.held
+        self.held.is_some()
+    }
+
+    /// Takes the frames held back out of the queue. New ones still wait.
+    pub fn cancel_held(&mut self) {
+        let Some(held) = &mut self.held else { return };
+        for _ in 0..core::mem::take(held) {
+            // They are the last ones, and the hardware does not know about them.
+            self.in_flight.pop_back();
+            self.next = (self.next + N - 1) % N;
+            self.sequence = self.sequence.wrapping_sub(1);
+        }
     }
 
     /// Sends the frames held back.
     pub fn release(&mut self) {
-        self.held = false;
+        self.held = None;
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
     }
 
@@ -212,8 +227,9 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
         });
         self.ring.post_tx_desc(self.next, len);
         self.next = (self.next + 1) % N;
-        if !self.held {
-            unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
+        match &mut self.held {
+            Some(held) => *held += 1,
+            None => unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) },
         }
         Ok(())
     }

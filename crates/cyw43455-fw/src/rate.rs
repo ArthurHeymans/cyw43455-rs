@@ -219,11 +219,14 @@ impl Record {
 
     /// What the rate delivers, in frames per second.
     fn goodput(&self) -> u32 {
+        self.goodput_with(self.success.unwrap_or(0))
+    }
+
+    fn goodput_with(&self, success: Share) -> u32 {
         const FRAME_BITS: u32 = 1500 * 8;
         /// Waiting for the medium, preamble and ACK.
         const OVERHEAD_US: u32 = 150;
         let airtime_us = OVERHEAD_US + 2 * FRAME_BITS / u32::from(self.rate.units_of_500_kbps());
-        let success = self.success.unwrap_or(0);
         // Hardly ever working rates only waste time.
         if success < ALL / 10 {
             return 0;
@@ -284,14 +287,21 @@ impl RateControl {
         if !self.frames.is_multiple_of(Self::FRAMES_PER_SAMPLE) {
             return [best, fallback, slowest];
         }
-        // Try something else now and then, but not what could not beat the best anyway.
-        self.next_sample = (self.next_sample + 1) % self.records.len();
-        let sample = self
-            .next_sample
-            .max(self.best + 1)
-            .min(self.records.len() - 1);
-        // Two steps up at most, or a bad link would lose too many frames to hopeless rates.
-        let sample = self.records[sample.min(self.best + 2).min(self.records.len() - 1)].rate;
+        // Try another rate now and then: one that would beat the best if it always worked. Two
+        // steps up at most, or a bad link would lose too many frames to hopeless rates.
+        let count = self.records.len();
+        let target = self.records[self.best].goodput();
+        let is_worth_it = |&n: &usize| {
+            n != self.best && n <= self.best + 2 && self.records[n].goodput_with(ALL) > target
+        };
+        let sample = (1..=count)
+            .map(|step| (self.next_sample + step) % count)
+            .find(is_worth_it);
+        let Some(sample) = sample else {
+            return [best, fallback, slowest];
+        };
+        self.next_sample = sample;
+        let sample = self.records[sample].rate;
         [sample, best.min(sample), fallback.min(sample)]
     }
 
@@ -364,13 +374,23 @@ mod tests {
     fn finds_the_fastest_rate_that_works() {
         let rates = Rates::from_elements(OFDM_ONLY).unwrap();
         let mut control = RateControl::new(rates);
-        // Collisions happen at any rate and are no reason to slow down.
-        assert_eq!(run(&mut control, |_| 85).0, Rate::Ofdm54);
+        // Collisions happen at any rate and are no reason to slow down. The two fastest rates
+        // deliver almost the same then.
+        assert!(run(&mut control, |_| 85).0 >= Rate::Ofdm48);
         let weak = |rate| if rate <= Rate::Ofdm24 { 95 } else { 5 };
         let (best, lost) = run(&mut control, weak);
         assert_eq!(best, Rate::Ofdm24);
         assert!(lost < 5, "{lost}");
         assert_eq!(run(&mut control, |_| 95).0, Rate::Ofdm54);
+    }
+
+    #[test]
+    fn notices_that_a_slower_rate_got_better() {
+        let mut control = RateControl::new(Rates::from_elements(OFDM_ONLY).unwrap());
+        let before = |rate| if rate == Rate::Ofdm48 { 50 } else { 98 };
+        assert_eq!(run(&mut control, before).0, Rate::Ofdm54);
+        let after = |rate| if rate == Rate::Ofdm54 { 75 } else { 100 };
+        assert_eq!(run(&mut control, after).0, Rate::Ofdm48);
     }
 
     #[test]

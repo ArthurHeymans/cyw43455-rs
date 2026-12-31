@@ -16,7 +16,7 @@ use cyw43455_fw::dot11::{
     flags,
 };
 use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
-use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal};
+use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal, Slot};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
 use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
@@ -172,10 +172,10 @@ fn deliver(port: &mut Port, frame: &mut [u8], seal: Seal, station: MacAddr, host
 }
 
 impl Link {
-    fn new(ap: AccessPoint, secured: bool, role: Role) -> Self {
+    fn new(ap: AccessPoint, secured: bool, role: Role, sent: u64) -> Self {
         Self {
             ap,
-            port: Port::new(secured, role),
+            port: Port::new(secured, role, sent),
             rate: RateControl::new(ap.rates),
             seen: [None; 17],
             receiving: None,
@@ -195,6 +195,13 @@ impl Link {
             .and_then(|body| dot11::qos_stream(header, body));
         let sequence = header.sequence.get();
         let port = &mut self.port;
+        let is_trusted =
+            dot11::split(frame).is_some_and(|(header, body)| port.trusts(&header, body, seal));
+        if !is_trusted {
+            // Part of the key exchange, if anything.
+            deliver(port, frame, seal, to.station, to.host);
+            return true;
+        }
         if let Some(session) = &mut self.receiving
             && !is_group
             && stream == Some(session.stream)
@@ -220,6 +227,9 @@ impl Link {
     }
 
     /// Handles the access point's wish to forget about frames it gave up.
+    ///
+    /// Nothing protects this request, nor those that start and end a session: that would take
+    /// protected management frames. A forged one costs us frames, but lets none in.
     fn skip(&mut self, request: &BlockAckRequest, to: Delivery) {
         let port = &mut self.port;
         if let Some(session) = &mut self.receiving
@@ -232,7 +242,7 @@ impl Link {
     }
 
     /// Handles a frame about aggregates. Returns the answer to send.
-    fn negotiate(&mut self, frame: BlockAck) -> Option<BlockAck> {
+    fn negotiate(&mut self, frame: BlockAck, now: Millis) -> Option<BlockAck> {
         match frame {
             BlockAck::Request {
                 token,
@@ -244,25 +254,28 @@ impl Link {
                 /// What stock agrees to.
                 const RECEIVE_WINDOW: u16 = 32;
                 let is_ours = self.ap.rates.ht.is_some() && stream == STREAM;
-                if is_ours {
-                    self.receiving = Some(Session::new(stream, start));
+                let window = match window {
+                    0 => RECEIVE_WINDOW,
+                    window => window.min(RECEIVE_WINDOW),
+                };
+                let is_known = |session: &Session| session.is_from(stream, token, start);
+                if is_ours && !self.receiving.as_ref().is_some_and(is_known) {
+                    self.receiving = Some(Session::new(stream, token, start, window));
                 }
                 Some(BlockAck::Response {
                     token,
                     status: if is_ours { 0 } else { REFUSED },
                     stream,
-                    window: match window {
-                        0 => RECEIVE_WINDOW,
-                        window => window.min(RECEIVE_WINDOW),
-                    },
+                    window,
                 })
             }
+            // The token of a request counts how often we asked.
             BlockAck::Response {
+                token,
                 status,
                 stream: STREAM,
                 window,
-                ..
-            } => {
+            } if matches!(self.sending, Sending::Asked(tries, _) if tries == token) => {
                 self.sending = match status == 0 && window >= WINDOW {
                     true => Sending::Agreed,
                     false => Sending::Refused,
@@ -276,7 +289,8 @@ impl Link {
             } => {
                 match from_sender {
                     true => self.receiving = None,
-                    false => self.sending = Sending::Refused,
+                    // It may agree again later.
+                    false => self.sending = Sending::Asked(0, now),
                 }
                 None
             }
@@ -366,6 +380,8 @@ pub struct Mac {
     station: Station,
     role: Role,
     link: Option<Link>,
+    /// Number of the last encrypted frame on an earlier link.
+    last_sent: u64,
     /// For frames that arrive out of order.
     pool: Pool,
     scan: Option<Scan>,
@@ -383,6 +399,7 @@ impl Mac {
             role: Role::default(),
             scan: None,
             link: None,
+            last_sent: 0,
             pool,
             notices: Deque::new(),
             progress: 0,
@@ -425,11 +442,8 @@ impl Mac {
             }
             Request::ChangeKey(key) => {
                 log!("station: {key:?}");
-                match &mut self.link {
-                    Some(link) => {
-                        link.port.apply(&key);
-                        self.load_key(&key);
-                    }
+                match self.link {
+                    Some(_) => self.change_key(&key),
                     // The host also cleans up after a link that is gone.
                     None if matches!(key, KeyCommand::Remove(_)) => {}
                     None => return Err(CommandError::NotAssociated),
@@ -440,13 +454,14 @@ impl Mac {
                 if self.radio.is_none() {
                     return Err(CommandError::Failed);
                 }
+                self.end_link();
                 self.end_scan(EventStatus::Aborted);
-                self.link = None;
                 let actions = self.station.join(join, self.now);
                 self.perform(actions);
                 Ok(())
             }
             Request::Leave => {
+                self.end_link();
                 // To say goodbye on the right channel.
                 self.end_scan(EventStatus::Aborted);
                 let actions = self.station.leave();
@@ -540,11 +555,11 @@ impl Mac {
                     match (report, self.station.link()) {
                         (Report::LinkUp(_), Some(&ap)) => {
                             let secured = self.station.is_secured();
-                            self.link = Some(Link::new(ap, secured, self.role));
+                            self.link = Some(Link::new(ap, secured, self.role, self.last_sent));
                             self.greet_as_bridge();
                         }
                         (Report::Joined(_), _) => {}
-                        _ => self.link = None,
+                        _ => self.end_link(),
                     }
                     self.notify(Notice::Station(report));
                 }
@@ -552,13 +567,57 @@ impl Mac {
         }
     }
 
-    fn load_key(&mut self, command: &KeyCommand) {
-        let (slot, key) = match command {
-            KeyCommand::Install { slot, key, .. } => (*slot, Some(key)),
-            KeyCommand::Remove(slot) => (*slot, None),
+    fn change_key(&mut self, command: &KeyCommand) {
+        if matches!(command, KeyCommand::Install { .. }) {
+            // What is in the queue needs the old key, such as our answer in the key exchange.
+            if let Some(scan) = &mut self.scan
+                && !scan.at_home
+            {
+                scan.at_home = true;
+                scan.since = self.now;
+                self.go_home();
+            }
+            self.finish_sending();
+        }
+        let (Some(link), Some(radio)) = (&mut self.link, &mut self.radio) else {
+            return;
         };
-        if let (Some(link), Some(radio)) = (&self.link, &mut self.radio) {
-            radio.set_key(slot, link.ap.bssid, key);
+        let replaces = link.port.apply(command);
+        let bssid = link.ap.bssid;
+        match command {
+            KeyCommand::Install { slot, key, .. } => radio.set_key(*slot, bssid, key),
+            KeyCommand::Remove(slot) => radio.remove_key(*slot, bssid),
+        }
+        if replaces {
+            let is_pairwise = matches!(
+                command,
+                KeyCommand::Install {
+                    slot: Slot::Pairwise,
+                    ..
+                }
+            );
+            // Only frames with that key wait for others.
+            if let (true, Some(session)) = (is_pairwise, &mut link.receiving) {
+                session.forget(&mut self.pool, self.now);
+            }
+            // Stops the receiver and drops what came in with the old key.
+            self.tune(self.station.channel());
+        }
+    }
+
+    /// Stops passing data. What waits for our return to the access point is not sent any more.
+    fn end_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            self.last_sent = link.port.last_sent();
+            // Or repeated frames of this link would pass as part of the next one.
+            if let Some(radio) = &mut self.radio {
+                for slot in Slot::ALL {
+                    radio.remove_key(slot, link.ap.bssid);
+                }
+            }
+        }
+        if let Some(radio) = &mut self.radio {
+            radio.cancel_held();
         }
     }
 
@@ -790,7 +849,7 @@ impl Mac {
                         .as_mut()
                         .filter(|link| header.transmitter == link.ap.bssid)
                         .filter(|_| header.receiver == address)
-                        .and_then(|link| link.negotiate(frame));
+                        .and_then(|link| link.negotiate(frame, now));
                     return;
                 }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {

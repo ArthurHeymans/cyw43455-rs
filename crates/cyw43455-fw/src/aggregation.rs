@@ -27,6 +27,8 @@ pub enum Place {
 pub struct Reorder {
     /// The first frame that is missing.
     next: u16,
+    /// How many frames the sender may have on the way.
+    window: u16,
     /// One bit per occupied slot. A frame goes to the slot of its sequence number modulo
     /// [`WINDOW`].
     kept: u64,
@@ -37,9 +39,11 @@ const fn slot(sequence: u16) -> usize {
 }
 
 impl Reorder {
-    pub const fn new(start: u16) -> Self {
+    /// `window` is what we agreed to, at most [`WINDOW`].
+    pub fn new(start: u16, window: u16) -> Self {
         Self {
             next: start % SEQUENCES,
+            window: window.clamp(1, WINDOW),
             kept: 0,
         }
     }
@@ -83,9 +87,13 @@ impl Reorder {
             .find(|&sequence| self.kept & 1 << slot(sequence) != 0)
     }
 
-    /// The first number the window may start with so that `sequence` fits.
-    pub const fn start_for(sequence: u16) -> u16 {
-        distance(WINDOW - 1, sequence)
+    /// Where the window must start before `sequence` has a place, if it has to move for that: the
+    /// sender has given up what is before.
+    pub fn start_for(&self, sequence: u16) -> Option<u16> {
+        let ahead = distance(self.next, sequence);
+        (self.window..0x800)
+            .contains(&ahead)
+            .then(|| distance(self.window - 1, sequence))
     }
 
     /// Decides about a frame. First make room with [`Self::give_up_before`] and
@@ -96,7 +104,7 @@ impl Reorder {
                 self.next = (self.next + 1) % SEQUENCES;
                 Place::Now
             }
-            1..WINDOW if self.kept & 1 << slot(sequence) == 0 => {
+            ahead if ahead < self.window && self.kept & 1 << slot(sequence) == 0 => {
                 self.kept |= 1 << slot(sequence);
                 Place::Slot(slot(sequence))
             }
@@ -115,8 +123,8 @@ mod tests {
     fn pass(window: &mut Reorder, slots: &mut [u16; 64], arriving: &[u16]) -> Vec<u16> {
         let mut out = Vec::new();
         for &sequence in arriving {
-            if distance(window.next, sequence) < 0x800 {
-                while let Some(slot) = window.give_up_before(Reorder::start_for(sequence)) {
+            if let Some(start) = window.start_for(sequence) {
+                while let Some(slot) = window.give_up_before(start) {
                     out.push(slots[slot]);
                 }
             }
@@ -135,18 +143,20 @@ mod tests {
     #[test]
     fn restores_the_order() {
         // Across the end of the numbers, with a repetition.
+        const AGREED: u16 = 32;
         let mut slots = [0; 64];
-        let mut window = Reorder::new(4094);
+        let mut window = Reorder::new(4094, AGREED);
         assert_eq!(
             pass(&mut window, &mut slots, &[4094, 0, 1, 0, 4095, 2, 4095]),
             [4094, 4095, 0, 1, 2]
         );
         assert!(!window.is_waiting());
 
-        // 3 never comes. A frame at the end of the window pushes it out.
+        // 3 never comes. The first frame past the agreed window pushes it out.
         assert_eq!(pass(&mut window, &mut slots, &[4, 5]), []);
         assert_eq!(window.first_kept(), Some(4));
-        assert_eq!(pass(&mut window, &mut slots, &[3 + WINDOW]), [4, 5]);
+        assert_eq!(pass(&mut window, &mut slots, &[2 + AGREED]), []);
+        assert_eq!(pass(&mut window, &mut slots, &[3 + AGREED]), [4, 5]);
         assert_eq!(pass(&mut window, &mut slots, &[3]), []);
     }
 }

@@ -1,13 +1,14 @@
 //! Keeps received frames until the ones before them have arrived.
 
+use crate::dma64::FRAME_DATA_LEN;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use cyw43455_fw::aggregation::{Place, Reorder, WINDOW, distance};
+use cyw43455_fw::aggregation::{Place, Reorder, WINDOW};
 use cyw43455_fw::keys::Seal;
 use cyw43455_fw::station::Millis;
 
-/// The longest data frame, with headers and check value.
-const FRAME_LEN: usize = 1600;
+/// Any frame we can receive.
+const FRAME_LEN: usize = FRAME_DATA_LEN;
 
 #[derive(Clone, Copy)]
 struct Kept {
@@ -43,6 +44,8 @@ impl Pool {
 /// An agreement that the access point may send aggregates in a QoS stream.
 pub struct Session {
     pub stream: u8,
+    /// The request it came from: its token and first sequence number.
+    request: (u8, u16),
     window: Reorder,
     kept: [Kept; WINDOW as usize],
     /// Since when a frame has been missing.
@@ -50,16 +53,23 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(stream: u8, start: u16) -> Self {
+    pub fn new(stream: u8, token: u8, start: u16, window: u16) -> Self {
         Self {
             stream,
-            window: Reorder::new(start),
+            request: (token, start),
+            window: Reorder::new(start, window),
             kept: [Kept {
                 len: 0,
                 seal: Seal::Broken,
             }; WINDOW as usize],
             since: 0,
         }
+    }
+
+    /// Whether the access point only repeats the request for this session, because our answer
+    /// got lost.
+    pub fn is_from(&self, stream: u8, token: u8, start: u16) -> bool {
+        (self.stream, self.request) == (stream, (token, start))
     }
 
     /// Passes on what is in order now.
@@ -96,9 +106,8 @@ impl Session {
         now: Millis,
         mut pass: impl FnMut(&mut [u8], Seal),
     ) {
-        let is_beyond = matches!(distance(self.window.next(), sequence), WINDOW..0x800);
-        if is_beyond {
-            self.give_up_before(Reorder::start_for(sequence), pool, now, &mut pass);
+        if let Some(start) = self.window.start_for(sequence) {
+            self.give_up_before(start, pool, now, &mut pass);
         }
         if !self.window.is_waiting() {
             self.since = now;
@@ -106,13 +115,20 @@ impl Session {
         match self.window.place(sequence) {
             Place::Now => pass(frame, seal),
             Place::Slot(slot) => {
-                let len = frame.len().min(FRAME_LEN);
-                pool.0[slot][..len].copy_from_slice(&frame[..len]);
+                let len = frame.len();
+                pool.0[slot][..len].copy_from_slice(frame);
                 self.kept[slot] = Kept { len, seal };
             }
             Place::Repeated => {}
         }
         self.release(pool, now, pass);
+    }
+
+    /// Drops the frames that wait.
+    pub fn forget(&mut self, pool: &mut Pool, now: Millis) {
+        while let Some(first) = self.window.first_kept() {
+            self.give_up_before(first, pool, now, |_, _| {});
+        }
     }
 
     /// Gives up on a frame that takes too long.

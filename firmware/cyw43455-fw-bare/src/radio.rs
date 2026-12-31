@@ -61,9 +61,9 @@ impl Radio {
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
-        let core = Self::listen(core, channel, addresses)?;
+        Self::prepare(&mut core, channel, addresses)?;
         Ok(Self {
-            core,
+            core: core.enable_rx(),
             rx,
             urgent,
             data,
@@ -72,37 +72,45 @@ impl Radio {
         })
     }
 
-    fn listen(
-        mut core: D11Core<Suspended>,
+    fn prepare(
+        core: &mut D11Core<Suspended>,
         channel: Channel,
         addresses: Addresses,
-    ) -> Result<D11Core<RxEnabled>, PhyError> {
+    ) -> Result<(), PhyError> {
         phy::tune(&mut core.phy(), channel)?;
         core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, channel.chanspec());
         core.set_station_address(addresses.station);
         core.set_access_point(addresses.access_point);
         core.set_access_timing(true);
         core.answer_at_basic_rates();
-        Ok(core.enable_rx())
+        Ok(())
     }
 
     /// Moves to another channel. What was received before is dropped.
     pub fn tune(mut self, channel: Channel, addresses: Addresses) -> Result<Self, PhyError> {
-        let core = self
+        let mut core = self
             .core
             .disable_rx()
             .map_err(|_| PhyError::MacSuspendTimeout)?;
+        Self::prepare(&mut core, channel, addresses)?;
+        // By now the last frame has arrived in memory.
         self.rx.drain(|_| {});
         Ok(Self {
-            core: Self::listen(core, channel, addresses)?,
+            core: core.enable_rx(),
             channel,
+            listening: Listening::Normal,
             ..self
         })
     }
 
-    /// Loads a key into the hardware, or removes it.
-    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: Option<&[u8; 16]>) {
+    /// Loads a key into the hardware.
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
         self.core.set_key(slot, peer, key);
+    }
+
+    /// Stops using a key for received frames.
+    pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) {
+        self.core.remove_key(slot, peer);
     }
 
     /// Changes whose frames to receive, on the channel we are on.
@@ -152,8 +160,9 @@ impl Radio {
         self.urgent.is_idle() && self.data.is_idle()
     }
 
-    /// Keeps data frames queued from now on until [`Self::release`].
+    /// Keeps frames queued from now on until [`Self::release`].
     pub fn hold(&mut self) {
+        self.urgent.hold();
         self.data.hold();
     }
 
@@ -161,8 +170,15 @@ impl Radio {
         self.data.is_held()
     }
 
+    /// Takes the frames held back out of the queues.
+    pub fn cancel_held(&mut self) {
+        self.urgent.cancel_held();
+        self.data.cancel_held();
+    }
+
     /// Sends the frames held back.
     pub fn release(&mut self) {
+        self.urgent.release();
         self.data.release();
     }
 

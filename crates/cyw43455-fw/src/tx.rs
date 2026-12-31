@@ -538,6 +538,7 @@ mod tests {
             ),
         ] {
             let status = TxStatus::from_package(words);
+            assert_eq!(u32::from(status.frame_id.0), words[0] >> 16);
             assert_eq!(status.frames, frames);
             assert_eq!(status.outcome, outcome);
             assert_eq!(status.attempts(series), attempts);

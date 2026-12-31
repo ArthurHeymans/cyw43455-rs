@@ -405,6 +405,8 @@ impl<const N: usize> Ring<N> {
         }
         let c2 = (BUF_SIZE as u32) & D64DescCtrl2::BC.mask;
         unsafe {
+            // A stale length must never be read.
+            ptr::write_volatile(self.buf_addr(idx) as *mut u32, 0);
             self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
         }
     }
@@ -444,14 +446,15 @@ const FRAME_LEN: usize = 492 * 3 + 240;
 /// The room for a frame after its status.
 pub const FRAME_DATA_LEN: usize = FRAME_LEN - STATUS_LEN;
 
-/// What the hardware writes for each frame.
-#[repr(C, align(4))]
+/// What the hardware writes for each frame. It writes in bursts of 32 bytes: with this alignment,
+/// the part of the status that we use arrives in one go.
+#[repr(C, align(64))]
 struct FrameBuffer {
     status: [u8; STATUS_LEN],
     data: [u8; FRAME_DATA_LEN],
 }
 
-const _: () = assert!(size_of::<FrameBuffer>() == FRAME_LEN);
+const _: () = assert!(size_of::<FrameBuffer>() >= FRAME_LEN);
 
 #[repr(C, align(4096))]
 struct FrameRingLayout<const N: usize> {
@@ -516,6 +519,12 @@ impl<const N: usize> FrameRing<N> {
         let len = unsafe { ptr::read_volatile(self.buffer(index).cast::<u16>()) };
         dmb();
         (len != 0).then_some(usize::from(len))
+    }
+
+    /// How many groups of descriptors a frame took. The hardware goes on with the next group if
+    /// one is not enough, and fills that with data from its start.
+    pub fn groups(len: usize) -> usize {
+        (STATUS_LEN + len).div_ceil(FRAME_LEN)
     }
 
     /// The status and the data of a frame.
