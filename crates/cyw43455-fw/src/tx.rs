@@ -190,14 +190,9 @@ fn phy_control(rate: Rate, spectrum: Spectrum) -> [U16; 3] {
         Rate::Dsss1 => [0x0044, 0x0008, 0],
         Rate::Ht(mcs, _) => [0x0046, primary, u16::from(mcs.number())],
         Rate::Vht80(mcs, _) => {
-            // The amplifier distorts at full power, and dense schemes do not survive that. In
-            // half dB, from the share of frames that arrived. Stock needs only 1 dB for scheme 9:
-            // it measures the distortion and corrects it.
-            let less_power = match mcs.number() {
-                9 => 12,
-                8 => 4,
-                _ => 0,
-            };
+            // In half dB, from stock. That is enough because the distortion of the amplifier is
+            // corrected (see `predistortion`).
+            let less_power = if mcs.number() == 9 { 2 } else { 0 };
             [
                 WHOLE_80_MHZ | 0x0047,
                 less_power << 3,
@@ -563,6 +558,7 @@ mod tests {
 
         let (ours, stock) = (&ours.rate_info[0], &stock.rate_info[0]);
         assert_eq!(ours.phy_tx_control_word0, stock.phy_tx_control_word0);
+        assert_eq!(ours.phy_tx_control_word1, stock.phy_tx_control_word1);
         assert_eq!(ours.phy_tx_control_word2, stock.phy_tx_control_word2);
         assert_eq!(ours.tx_rate, stock.tx_rate);
         // The hardware fills in the length.

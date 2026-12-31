@@ -958,7 +958,7 @@ const POWER_CURVE: u16 = 0x40;
 /// Table with the power offsets of the modulations.
 const POWER_OFFSETS: u16 = 0x21;
 
-fn write_registers(phy: &mut Phy<'_>, ops: &[Op]) {
+pub(crate) fn write_registers(phy: &mut Phy<'_>, ops: &[Op]) {
     for op in ops {
         match *op {
             Op::Phy(reg, value) => phy.write_phy(reg, value),
@@ -1194,7 +1194,7 @@ pub fn capture_rx_and_report(
 }
 
 /// Resets the baseband state machines (`0x001D_61C8`).
-fn reset_baseband(phy: &mut Phy<'_>) {
+pub(crate) fn reset_baseband(phy: &mut Phy<'_>) {
     const BB_CONFIG: PhyReg = PhyReg::new(0x001);
     const FIFO_CONTROL: PhyReg = PhyReg::new(0x19E);
     phy.force_clock(true);
@@ -1211,7 +1211,7 @@ fn reset_baseband(phy: &mut Phy<'_>) {
 }
 
 /// Connects or isolates the receive path (`0x001D_8490`).
-fn set_rx_isolated(phy: &mut Phy<'_>, band: Band, isolated: bool) {
+pub(crate) fn set_rx_isolated(phy: &mut Phy<'_>, band: Band, isolated: bool) {
     let pick = |on: u16, off: u16| if isolated { on } else { off };
     // Bit 0 looks for 802.11b, which only exists at 2.4 GHz.
     let detectors = match band {
