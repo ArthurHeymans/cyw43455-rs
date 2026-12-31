@@ -1022,6 +1022,16 @@ fn apply_width(phy: &mut Phy<'_>, width: Width) {
     reset_baseband(phy);
 }
 
+/// Sets how long the first step from receiving to transmitting takes (`0x001D_73CC`).
+fn set_transmit_delay(phy: &mut Phy<'_>, spectrum: Spectrum) {
+    let delay = match (spectrum.primary().band(), spectrum.width()) {
+        (Band::Ghz2, _) => 0x5A,
+        (Band::Ghz5, Width::Mhz20) => 0x3C,
+        (Band::Ghz5, Width::Mhz80) => 0x08,
+    };
+    phy.write_table_u16(0x07, 0x070, &[delay]);
+}
+
 /// Matches the baseband clock to the channel (`0x001D_2954`).
 fn set_resampler(phy: &mut Phy<'_>, spectrum: Spectrum, freq_mhz: u16) {
     let clock: u64 = match (spectrum.primary().band(), spectrum.width()) {
@@ -1052,6 +1062,7 @@ pub fn tune(core: &mut D11Core<Suspended>, spectrum: Spectrum) -> Result<(), Phy
     apply_width(phy, spectrum.width());
     phy.write_table_u16(POWER_CURVE, 0, &power::table(channel));
     set_resampler(phy, spectrum, freq_mhz);
+    set_transmit_delay(phy, spectrum);
     calibrate_rx_dc_offset(phy, channel.band());
     Ok(())
 }
