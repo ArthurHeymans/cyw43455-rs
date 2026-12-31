@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust components and ARM target
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add thumbv7r-none-eabi
+      - name: Check formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path firmware/cyw43455-fw-bare/Cargo.toml -- --check
+          cargo fmt --manifest-path firmware/cyw43455-fw-stub/Cargo.toml -- --check
+      - name: Clippy (host workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (host workspace)
+        run: cargo test --workspace
+      - name: Clippy (ARM firmware)
+        run: |
+          cargo clippy --manifest-path firmware/cyw43455-fw-bare/Cargo.toml --target thumbv7r-none-eabi -- -D warnings
+          cargo clippy --manifest-path firmware/cyw43455-fw-stub/Cargo.toml --target thumbv7r-none-eabi -- -D warnings
+      - name: Build flat firmware binary
+        run: cargo xtask firmware
