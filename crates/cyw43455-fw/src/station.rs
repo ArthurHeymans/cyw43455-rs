@@ -413,6 +413,7 @@ impl Station {
             };
             let is_wanted = request.bssid.is_none_or(|bssid| bssid == beacon.bssid)
                 && beacon.is_on(*channel)
+                && !beacon.is_leaving_channel()
                 && beacon.ssid() == request.ssid.as_slice()
                 && self.has_wanted_security(&beacon);
             let rates = Rates::from_elements(beacon.elements, channel.band());
@@ -439,6 +440,15 @@ impl Station {
             return Actions::new();
         }
         match (&mut self.state, frame) {
+            // We must not send here any longer, and may not send on the new channel before we
+            // hear the access point there. The host looks for it.
+            (State::Linked(..), Management::Beacon(beacon)) if beacon.is_leaving_channel() => {
+                self.state = State::Idle;
+                actions([Action::Report(Report::LinkDown(ap.bssid))])
+            }
+            (_, Management::Beacon(beacon)) if beacon.is_leaving_channel() => {
+                self.fail(JoinError::NotFound)
+            }
             (State::Linked(_, heard), Management::Beacon(_)) => {
                 *heard = now;
                 self.details.rssi = rssi;
@@ -482,8 +492,7 @@ impl Station {
         }
     }
 
-    /// Notes that the access point is there. Call it for data frames, and after the radio was on
-    /// another channel: silence then is no loss.
+    /// Notes that the access point is there. Call it for data frames.
     pub fn heard(&mut self, now: Millis) {
         if let State::Linked(_, heard) = &mut self.state {
             *heard = now;
@@ -628,6 +637,27 @@ mod tests {
         assert_eq!(
             station.details().unwrap().response_elements,
             ASSOCIATION[30..]
+        );
+    }
+
+    #[test]
+    fn stays_away_from_a_channel_that_the_access_point_leaves() {
+        /// Stop sending, channel 100, in five beacons.
+        const ANNOUNCEMENT: [u8; 5] = [element::CHANNEL_SWITCH, 3, 1, 100, 5];
+        let mut leaving = Vec::<u8, 512>::from_slice(BEACON).unwrap();
+        leaving.extend_from_slice(&ANNOUNCEMENT).unwrap();
+        let mut station = linked();
+        assert_eq!(
+            hear(&mut station, &leaving, 10),
+            [Action::Report(Report::LinkDown(AP))]
+        );
+        assert!(station.link().is_none());
+        assert_eq!(hear(&mut joining(), &leaving, 10), []);
+        let mut station = joining();
+        hear(&mut station, BEACON, 10);
+        assert_eq!(
+            hear(&mut station, &leaving, 20),
+            failed(JoinError::NotFound)
         );
     }
 

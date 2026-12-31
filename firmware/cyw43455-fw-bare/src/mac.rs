@@ -517,7 +517,6 @@ impl Mac {
         if let Some(radio) = &mut self.radio {
             radio.release();
         }
-        self.station.heard(self.now);
         self.progress = self.now;
     }
 

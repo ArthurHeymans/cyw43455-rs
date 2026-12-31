@@ -290,8 +290,10 @@ pub mod element {
     pub const SSID: u8 = 0;
     pub const RATES: u8 = 1;
     pub const DS_PARAMETER: u8 = 3;
+    pub const CHANNEL_SWITCH: u8 = 37;
     pub const HT_CAPABILITIES: u8 = 45;
     pub const EXTENDED_RATES: u8 = 50;
+    pub const EXTENDED_CHANNEL_SWITCH: u8 = 60;
     /// Its first byte is the primary channel. At 5 GHz, only this element has it.
     pub const HT_OPERATION: u8 = 61;
     pub const VENDOR: u8 = 221;
@@ -323,6 +325,13 @@ impl<'a> Beacon<'a> {
             .into_iter()
             .filter_map(|id| find_element(self.elements, id)?.first())
             .all(|&number| number == channel.number())
+    }
+
+    /// Whether the access point announces that it moves to another channel.
+    pub fn is_leaving_channel(&self) -> bool {
+        [element::CHANNEL_SWITCH, element::EXTENDED_CHANNEL_SWITCH]
+            .into_iter()
+            .any(|id| find_element(self.elements, id).is_some())
     }
 
     /// Whether the access point knows QoS.
