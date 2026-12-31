@@ -4,20 +4,22 @@ use crate::boot::read_pmccntr;
 use crate::d11::{
     BestEffort, CYCLES_PER_US, D11Core, D11Error, D11Tx, RxEnabled, Suspended, Voice,
 };
-use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
+use crate::d11_queue::{InFlight, Received, RxQueue, TxQueue, TxQueueError};
 use crate::dma64::RingMemory;
 use crate::log;
 use crate::phy::{self, PhyError};
+use crate::pmu;
 use crate::predistortion;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
-use cyw43455_fw::rate::Series;
+use cyw43455_fw::power_save::Schedule;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::spectrum::{Spectrum, Width};
-use cyw43455_fw::tx::{TxFrame, TxStatus};
+use cyw43455_fw::station::Millis;
+use cyw43455_fw::tx::{FrameId, TxFrame, TxStatus};
 
 const URGENT_LEN: usize = 8;
 /// Two full aggregates.
@@ -69,6 +71,16 @@ pub struct Radio {
     listening: Listening,
     /// Where the corrections in the PHY are from.
     corrected: Option<Spectrum>,
+    rest: Rest,
+}
+
+/// Whether the radio sleeps between beacons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+    Awake,
+    /// Our frames say that we sleep, but we do not yet.
+    Announced,
+    Asleep,
 }
 
 impl Radio {
@@ -98,6 +110,7 @@ impl Radio {
             spectrum,
             listening: Listening::Normal,
             corrected: None,
+            rest: Rest::Awake,
         })
     }
 
@@ -115,7 +128,8 @@ impl Radio {
     }
 
     /// Moves to another channel. What was received before is dropped.
-    pub fn tune(self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
+    pub fn tune(mut self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
+        self.wake();
         let mut core = self
             .core
             .disable_rx()
@@ -146,18 +160,54 @@ impl Radio {
         })
     }
 
+    /// Queues a frame that tells the access point that we sleep. Any other frame takes that back.
+    pub fn announce_sleep(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
+        self.wake();
+        self.rest = Rest::Announced;
+        self.core.announce_sleep();
+        self.queues.urgent.send(frame, false)
+    }
+
+    /// Sleeps between beacons until there is something to do. Stays awake unless the last frame
+    /// announced that, see [`Self::is_awake`].
+    pub fn sleep(&mut self, schedule: Schedule, now: Millis) {
+        if self.rest == Rest::Announced && self.is_idle() {
+            self.rest = Rest::Asleep;
+            self.core.sleep(schedule, now);
+            pmu::set_sleeping(true);
+        }
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.rest == Rest::Awake
+    }
+
+    pub fn wake(&mut self) {
+        if self.rest == Rest::Awake {
+            return;
+        }
+        pmu::set_sleeping(false);
+        if !self.core.wake() {
+            log!("radio: does not wake up");
+        }
+        self.rest = Rest::Awake;
+    }
+
     /// Loads a key into the hardware.
     pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
+        self.wake();
         self.core.set_key(slot, peer, key);
     }
 
     /// Stops using a key for received frames.
     pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) {
+        self.wake();
         self.core.remove_key(slot, peer);
     }
 
     /// Changes whose frames to receive, on the channel we are on.
     pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
+        self.wake();
         self.core.set_access_point(bssid);
     }
 
@@ -186,6 +236,9 @@ impl Radio {
     pub fn keep_receiver_going(&mut self) {
         /// Longer than what comes before the start of a frame is recognized.
         const LIMIT: u32 = 150 * CYCLES_PER_US;
+        if self.rest == Rest::Asleep {
+            return;
+        }
         let now = read_pmccntr();
         self.listening = match (self.core.hears_only_energy(), &self.listening) {
             (false, _) => Listening::Normal,
@@ -231,23 +284,25 @@ impl Radio {
     }
 
     /// Queues a frame ahead of data.
-    pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
+    pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
+        self.wake();
         self.queues.urgent.send(frame, false)
     }
 
-    pub fn send_data(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
+    pub fn send_data(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
+        self.wake();
         self.queues.data.send(frame, true)
     }
 
-    /// The next frame that is done, and its rates if it carried data.
-    pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<Series>)>, D11Error> {
+    /// The next status of a frame that is done, with the frame if we waited for it.
+    pub fn take_tx_status(&mut self) -> Result<Option<(TxStatus, Option<InFlight>)>, D11Error> {
         let status = self.core.take_tx_status()?;
         Ok(status.map(|status| {
-            let series = match status.frame_id.is_on(BestEffort::FIFO) {
+            let frame = match status.frame_id.is_on(BestEffort::FIFO) {
                 true => self.queues.data.complete(&status),
                 false => self.queues.urgent.complete(&status),
             };
-            (status, series)
+            (status, frame)
         }))
     }
 }

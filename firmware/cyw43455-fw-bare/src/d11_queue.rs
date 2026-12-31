@@ -126,10 +126,10 @@ impl RxQueue {
 
 /// A frame that has no TX status yet.
 #[derive(Clone, Copy)]
-struct InFlight {
-    id: FrameId,
+pub struct InFlight {
+    pub id: FrameId,
     /// The rates of a frame that carries data.
-    series: Option<Series>,
+    pub series: Option<Series>,
 }
 
 /// One of the MAC's transmit queues, with `N` buffers.
@@ -210,7 +210,7 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
 
     /// Queues a frame. Data frames, for which `is_data` is set, report their rates when they
     /// are done.
-    pub fn send(&mut self, frame: &TxFrame, is_data: bool) -> Result<(), TxQueueError> {
+    pub fn send(&mut self, frame: &TxFrame, is_data: bool) -> Result<FrameId, TxQueueError> {
         if self.room() == 0 {
             return Err(TxQueueError::Full);
         }
@@ -235,18 +235,18 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
             Some(held) => *held += 1,
             None => unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) },
         }
-        Ok(())
+        Ok(id)
     }
 
-    /// Notes that frames are done, together with older ones whose status got lost. Returns their
-    /// rates if they carried data.
-    pub fn complete(&mut self, status: &TxStatus) -> Option<Series> {
+    /// Notes that frames are done, together with older ones whose status got lost. Returns the
+    /// first one, or `None` if we do not wait for it.
+    pub fn complete(&mut self, status: &TxStatus) -> Option<InFlight> {
         let is_first = |frame: &InFlight| frame.id == status.frame_id;
-        let first = self.in_flight.iter().position(is_first)?;
-        let series = self.in_flight.iter().nth(first)?.series;
-        for _ in 0..first + status.frames {
+        let at = self.in_flight.iter().position(is_first)?;
+        let first = self.in_flight.iter().nth(at).copied();
+        for _ in 0..at + status.frames {
             self.in_flight.pop_front();
         }
-        series
+        first
     }
 }

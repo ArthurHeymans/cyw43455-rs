@@ -20,6 +20,11 @@ pub type Ssid = Vec<u8, 32>;
 /// Milliseconds since some point. Wraps.
 pub type Millis = u32;
 
+/// How long a link lives without a sign of the access point.
+pub const LINK_TIMEOUT_MS: Millis = 5000;
+/// How many beacons we may sleep through. The access point keeps frames for that long.
+pub const LISTEN_INTERVAL: u16 = 10;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinRequest {
     pub ssid: Ssid,
@@ -77,6 +82,8 @@ pub struct AccessPoint {
     pub rates: Rates,
     /// Whether to send QoS data. 802.11n needs it.
     pub qos: bool,
+    /// Our number there, once linked.
+    pub id: u16,
     capability: u16,
 }
 
@@ -252,7 +259,6 @@ fn wide(channel: Channel, rates: Rates, elements: &[u8]) -> Option<(Spectrum, Ra
 impl Station {
     /// Longer than the usual 102 ms between beacons.
     const FIND_DWELL_MS: Millis = 250;
-    const LINK_TIMEOUT_MS: Millis = 5000;
 
     pub fn new(address: MacAddr) -> Self {
         Self {
@@ -388,8 +394,6 @@ impl Station {
         const NETWORK: u16 = 1 << 0;
         const PRIVACY: u16 = 1 << 4;
         const SHORT_SLOT: u16 = 1 << 10;
-        /// How many beacons we may sleep through.
-        const LISTEN_INTERVAL: u16 = 10;
         let capability = NETWORK | SHORT_SLOT | ap.capability & PRIVACY;
         let body = [capability, LISTEN_INTERVAL]
             .into_iter()
@@ -485,6 +489,7 @@ impl Station {
                 spectrum,
                 rates,
                 qos,
+                id: 0,
                 capability: beacon.capability,
             };
             return self.begin(&beacon, ap, rssi, now);
@@ -541,7 +546,14 @@ impl Station {
                 self.state = State::Associating(ap, Attempt::first(now));
                 actions([self.association(&ap)])
             }
-            (State::Associating(..), Management::Association { status, elements }) => {
+            (
+                State::Associating(..),
+                Management::Association {
+                    status,
+                    id,
+                    elements,
+                },
+            ) => {
                 if status != 0 {
                     return self.fail(JoinError::Refused);
                 }
@@ -561,7 +573,7 @@ impl Station {
                     self.state = State::Associating(narrow, Attempt::first(now));
                     return actions([self.association(&narrow)]);
                 }
-                self.state = State::Linked(ap, now);
+                self.state = State::Linked(AccessPoint { id, ..ap }, now);
                 let reports = [Report::LinkUp(ap.bssid), Report::Joined(ap.bssid)];
                 match ap.spectrum.width() {
                     Width::Mhz20 => actions(reports.map(Action::Report)),
@@ -614,7 +626,7 @@ impl Station {
                 *attempt = next;
                 actions([self.association(&ap)])
             }
-            State::Linked(ap, heard) if now.wrapping_sub(*heard) >= Self::LINK_TIMEOUT_MS => {
+            State::Linked(ap, heard) if now.wrapping_sub(*heard) >= LINK_TIMEOUT_MS => {
                 let ap = *ap;
                 self.state = State::Idle;
                 actions([

@@ -17,11 +17,12 @@ use cyw43455_fw::dot11::{
 };
 use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
 use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal, Slot};
+use cyw43455_fw::power_save::{PowerSave, Schedule, Step};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
 use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
-use cyw43455_fw::tx::{Qos, TxFrame, TxOutcome};
+use cyw43455_fw::tx::{FrameId, Qos, TxFrame, TxOutcome};
 use heapless::{Deque, Vec};
 
 /// Counts milliseconds. Must be read at least every 26 s.
@@ -143,6 +144,7 @@ struct Link {
     sending: Sending,
     /// Number of the next QoS data frame.
     sequence: u16,
+    power: PowerSave,
 }
 
 /// The QoS stream for everything we send: best effort.
@@ -171,7 +173,7 @@ fn deliver(port: &mut Port, frame: &mut [u8], seal: Seal, station: MacAddr, host
 }
 
 impl Link {
-    fn new(ap: AccessPoint, secured: bool, role: Role, sent: u64) -> Self {
+    fn new(ap: AccessPoint, secured: bool, role: Role, sent: u64, now: Millis) -> Self {
         Self {
             ap,
             port: Port::new(secured, role, sent),
@@ -179,6 +181,7 @@ impl Link {
             seen: [None; 17],
             sending: Sending::Single,
             sequence: 0,
+            power: PowerSave::new(now),
         }
     }
 
@@ -330,7 +333,7 @@ impl Link {
         ethernet: &[u8],
         station: MacAddr,
         radio: &mut Radio,
-    ) -> Option<Result<(), TxQueueError>> {
+    ) -> Option<Result<FrameId, TxQueueError>> {
         let Outgoing {
             mut header,
             fourth,
@@ -390,12 +393,18 @@ pub struct Mac {
     sessions: Sessions,
     scan: Option<Scan>,
     notices: Deque<Notice, 8>,
+    /// What the host wants: whether to sleep, and after how long without traffic.
+    saves_power: bool,
+    idle_time: Millis,
     /// When a frame was last done, or there was none to send.
     progress: Millis,
     now: Millis,
 }
 
 impl Mac {
+    /// Until the host says something else. From stock.
+    const IDLE_TIME_MS: Millis = 200;
+
     pub fn new(radio: Option<Radio>, station: MacAddr, sessions: Sessions) -> Self {
         Self {
             radio,
@@ -406,6 +415,8 @@ impl Mac {
             last_sent: 0,
             sessions,
             notices: Deque::new(),
+            saves_power: false,
+            idle_time: Self::IDLE_TIME_MS,
             progress: 0,
             now: 0,
         }
@@ -442,6 +453,14 @@ impl Mac {
                     link.port.role = role;
                 }
                 self.greet_as_bridge();
+                Ok(())
+            }
+            Request::SetPowerSave(on) => {
+                self.saves_power = on;
+                Ok(())
+            }
+            Request::SetIdleTime(ms) => {
+                self.idle_time = ms;
                 Ok(())
             }
             Request::ChangeKey(key) => {
@@ -559,7 +578,8 @@ impl Mac {
                         (Report::LinkUp(_), Some(&ap)) => {
                             self.sessions.clear();
                             let secured = self.station.is_secured();
-                            self.link = Some(Link::new(ap, secured, self.role, self.last_sent));
+                            self.link =
+                                Some(Link::new(ap, secured, self.role, self.last_sent, self.now));
                             self.greet_as_bridge();
                         }
                         (Report::Joined(_), _) => {}
@@ -713,6 +733,7 @@ impl Mac {
         if radio.room() == 0 {
             return Err(NoRoom);
         }
+        link.power.sent(self.now);
         if let Some(Err(error)) = link.send(ethernet, self.station.address(), radio) {
             log!("mac: dropped a frame: {error:?}");
         }
@@ -732,6 +753,7 @@ impl Mac {
             let actions = self.station.poll(now);
             self.perform(actions);
             self.poll_link(host);
+            self.poll_power();
         }
         self.poll_scan();
         self.check_sending();
@@ -759,6 +781,52 @@ impl Mac {
             qos: None,
         });
         log!("station: greet as a bridge: {sent:?}");
+    }
+
+    /// Sleeps if there is nothing to do, and tells the access point.
+    fn poll_power(&mut self) {
+        let Some(radio) = &mut self.radio else { return };
+        let Some(link) = &mut self.link else {
+            radio.wake();
+            return;
+        };
+        match (link.power.is_awake(), radio.is_awake()) {
+            (true, false) => radio.wake(),
+            // Such as a scan or a new key.
+            (false, true) => link.power.woke_up(self.now),
+            _ => {}
+        }
+        // The other stations behind a bridge do not expect to wait.
+        let allowed = self.saves_power
+            && self.scan.is_none()
+            && self.role == Role::Station
+            && link.port.is_open()
+            && dot11::STATION_IDS.contains(&link.ap.id);
+        let Some(step) = link.power.poll(allowed, self.idle_time, self.now) else {
+            return;
+        };
+        let frame = TxFrame {
+            header: Header::empty(self.station.address(), link.ap.bssid),
+            fourth: None,
+            body: &[],
+            rates: [link.ap.rates.basic; 3],
+            spectrum: link.ap.spectrum,
+            sealed: false,
+            qos: None,
+        };
+        match step {
+            // Frames in the queue would say something else.
+            Step::Announce if !radio.is_idle() => {}
+            Step::Announce => {
+                if let Ok(id) = radio.announce_sleep(&frame) {
+                    link.power.announced(id, self.now);
+                }
+            }
+            // If the queue is full, one of those frames says it.
+            Step::Return => {
+                let _ = radio.send_urgent(&frame);
+            }
+        }
     }
 
     /// Sends a frame about aggregates to the access point.
@@ -838,6 +906,10 @@ impl Mac {
                     if let Some(link) = link.as_mut()
                         && link.receive(&header, frame, seal, to)
                     {
+                        // The microcode wakes up for frames to everyone.
+                        if !dot11::is_group(header.receiver) {
+                            link.power.woke_up(now);
+                        }
                         data_frames += 1;
                         station.heard(now);
                     }
@@ -853,6 +925,16 @@ impl Mac {
                         .filter(|_| header.receiver == address)
                         .and_then(|link| link.negotiate(frame, sessions, now));
                     return;
+                }
+                if let (Some(link), Management::Beacon(beacon)) = (link.as_mut(), management)
+                    && header.transmitter == link.ap.bssid
+                    && channel == link.ap.spectrum.primary()
+                    && let Some(traffic) = beacon.traffic()
+                {
+                    let period = traffic.group_period;
+                    let schedule = Schedule::new(beacon.interval, period, beacon.timestamp, now);
+                    let waiting = traffic.is_waiting_for(link.ap.id);
+                    link.power.beacon(schedule, waiting, now);
                 }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {
                     scan.report(&beacon, channel, rssi, host, station.address());
@@ -873,13 +955,20 @@ impl Mac {
         for _ in 0..FRAMES_PER_POLL {
             let Some(radio) = &mut self.radio else { return };
             match radio.take_tx_status() {
-                Ok(Some((status, series))) => {
+                Ok(Some((status, frame))) => {
                     self.progress = self.now;
-                    if let (Some(link), Some(series), TxOutcome::Acked | TxOutcome::NotAcked) =
-                        (&mut self.link, series, status.outcome)
+                    let (Some(link), Some(frame)) = (&mut self.link, frame) else {
+                        continue;
+                    };
+                    if let (Some(series), TxOutcome::Acked | TxOutcome::NotAcked) =
+                        (frame.series, status.outcome)
                     {
                         let attempts = status.attempts(series);
                         link.rate.report(series, attempts, self.now);
+                    }
+                    let heard = status.outcome == TxOutcome::Acked;
+                    if let Some(schedule) = link.power.completed(frame.id, heard, self.now) {
+                        radio.sleep(schedule, self.now);
                     }
                 }
                 Ok(None) => return,
