@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag matches Cargo.toml versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          for manifest in Cargo.toml firmware/cyw43455-fw-bare/Cargo.toml firmware/cyw43455-fw-stub/Cargo.toml; do
+            ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -n1)"
+            if [ "$tag_version" != "$ver" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match $manifest version $ver" >&2
+              exit 1
+            fi
+          done
+      - name: Install ARM target
+        run: rustup target add thumbv7r-none-eabi
+      - name: Build release artifacts
+        run: |
+          cargo xtask firmware
+          cargo build --release -p cyw43455-tool
+          mkdir -p target/release-artifacts
+          cp target/images/cyw43455-fw-bare.bin target/release-artifacts/cyw43455-fw-bare.bin
+          cp target/release/cyw43455-tool target/release-artifacts/cyw43455-tool-x86_64-unknown-linux-gnu
+          cp tools/linux/brcmfmac-4addr.patch target/release-artifacts/brcmfmac-4addr.patch
+          (cd target/release-artifacts && sha256sum cyw43455-fw-bare.bin cyw43455-tool-x86_64-unknown-linux-gnu brcmfmac-4addr.patch > SHA256SUMS)
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cyw43455-rs-${{ github.sha }}
+          path: target/release-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" target/release-artifacts/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" target/release-artifacts/* \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi
