@@ -3,12 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cyw43455_fw::d11_report::{
-    UCODE_STAGE_ADDR, UCODE_STAGE_MAGIC, UCODE_STAGE_MAX_BYTES, UcodeStageHeader,
-};
 use cyw43455_fw::{BCM43455C0_7_45_265, FirmwareImage, MaskRom, MemoryMap};
-use zerocopy::IntoBytes;
-use zerocopy::little_endian::U32;
 
 enum Command {
     Inspect {
@@ -162,7 +157,15 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
             let fw_bytes = read(&fw)?;
             let stock =
                 FirmwareImage::parse(&fw_bytes, map).map_err(|e| format!("parse fw: {e:?}"))?;
-            write_file(&out, &build_image(&read(&program)?, &stock, map)?)
+            let prog = read(&program)?;
+            let staged = stock
+                .stage(&prog)
+                .map_err(|e| format!("stage image: {e:?}"))?;
+            let mut image = vec![0u8; staged.len()];
+            staged
+                .write_into(&mut image)
+                .map_err(|e| format!("write staged image: {e:?}"))?;
+            write_file(&out, &image)
         }
         Command::Extract { fw, out, rom } => {
             let fw_bytes = fs::read(&fw).map_err(|e| format!("read {}: {e}", fw.display()))?;
@@ -208,36 +211,6 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// Puts our program and the staged microcode at their load addresses.
-fn build_image(program: &[u8], stock: &FirmwareImage, map: &MemoryMap) -> Result<Vec<u8>, String> {
-    let ucode = stock.ucode().map_err(|e| format!("ucode: {e:?}"))?;
-    let template_ram = stock
-        .template_ram()
-        .map_err(|e| format!("template ram: {e:?}"))?;
-    let initvals = stock.initvals().map_err(|e| format!("initvals: {e:?}"))?;
-    let parts = [ucode.as_bytes(), template_ram, initvals];
-    let [ucode_len, tpl_len, initvals_len] = parts.map(|part| U32::new(part.len() as u32));
-    let header = UcodeStageHeader {
-        magic: UCODE_STAGE_MAGIC,
-        ucode_len,
-        tpl_len,
-        initvals_len,
-    };
-
-    let stage = (UCODE_STAGE_ADDR - map.ram_start.0) as usize;
-    if program.len() > stage {
-        return Err(format!("program is too large: {} bytes", program.len()));
-    }
-    let mut image = program.to_vec();
-    image.resize(stage, 0);
-    image.extend_from_slice(header.as_bytes());
-    parts.iter().for_each(|part| image.extend_from_slice(part));
-    if image.len() - stage > UCODE_STAGE_MAX_BYTES {
-        return Err("microcode does not fit its staging area".to_string());
-    }
-    Ok(image)
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
