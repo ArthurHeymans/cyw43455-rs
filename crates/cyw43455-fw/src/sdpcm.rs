@@ -155,14 +155,18 @@ pub fn decode(frame: &[u8]) -> Result<Frame<'_>, Error> {
     })
 }
 
-/// Parses the first frame of what is left of a bundle. Also returns how much of the bundle it
-/// takes up.
-pub fn decode_bundled(bundle: &[u8]) -> Result<(Frame<'_>, usize), Error> {
+/// Parses the first frame of what is left of a bundle: `left` bytes, of which `bundle` has the
+/// first. Also returns how many of them the frame takes up.
+pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), Error> {
     const BUNDLED_HDR_LEN: usize = SDPCM_HDR_LEN + size_of::<BundleHeader>();
     let too_short = Error::TooShort {
         actual: bundle.len(),
     };
-    let (_, rest) = bundle.split_at_checked(SDPCM_HW_HDR_LEN).ok_or(too_short)?;
+    let (&[a, b, c, d], rest) = bundle.split_first_chunk().ok_or(too_short)?;
+    let (len, cksum) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    if cksum != !len {
+        return Err(Error::BadChecksum { len, cksum });
+    }
     let (header, software) = BundleHeader::ref_from_prefix(rest).map_err(|_| too_short)?;
     let &[seq, channel_flags, _, data_offset, _, max_seq, ..] = software else {
         return Err(too_short);
@@ -187,7 +191,17 @@ pub fn decode_bundled(bundle: &[u8]) -> Result<(Frame<'_>, usize), Error> {
         max_seq,
         payload,
     };
-    Ok((frame, hdr_len + usize::from(header.padding.get())))
+    let used = hdr_len + usize::from(header.padding.get());
+    // The first length is that of the whole bundle, those after it are of one frame.
+    let len = usize::from(len);
+    let is_last = header.is_last != 0;
+    if (len != left && len != hdr_len) || used > left || is_last != (used == left) {
+        return Err(Error::BadLength {
+            hdr_len: used,
+            buf_len: left,
+        });
+    }
+    Ok((frame, used))
 }
 
 /// Writes the header of a frame whose `payload_len` bytes already follow it. Returns the length
@@ -209,6 +223,36 @@ pub fn write_header(
         .write_to_prefix(header)
         .map_err(|_| too_small)?;
     Ok(needed)
+}
+
+/// Writes the frame that announces a bundle, whose parts have these lengths. Returns its length.
+pub fn write_list(frame: &mut [u8], seq: u8, max_seq: u8, lens: &[u16]) -> Result<usize, Error> {
+    /// This is a list, not a bundle.
+    const IS_LIST: u8 = 1 << 7;
+    let too_small = Error::BufferTooSmall {
+        needed: SDPCM_HDR_LEN + size_of_val(lens),
+        actual: frame.len(),
+    };
+    let (header, list) = frame
+        .split_at_mut_checked(SDPCM_HDR_LEN)
+        .filter(|(_, list)| list.len() >= size_of_val(lens))
+        .ok_or(too_small)?;
+    for (entry, len) in list.as_chunks_mut().0.iter_mut().zip(lens) {
+        *entry = len.to_le_bytes();
+    }
+    let len = write_header(header, seq, Channel::Glom, max_seq, size_of_val(lens))?;
+    if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(header) {
+        header.chan_flags |= IS_LIST;
+    }
+    Ok(len)
+}
+
+/// Sets what is only known when a finished frame goes out.
+pub fn set_order(frame: &mut [u8], seq: u8, max_seq: u8) {
+    if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(frame) {
+        header.seq = seq;
+        header.max_seq = max_seq;
+    }
 }
 
 /// Changes how far the receiver of a finished frame may send.

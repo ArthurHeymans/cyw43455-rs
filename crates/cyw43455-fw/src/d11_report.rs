@@ -7,7 +7,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// Lives above SDIO RX buffers (`0x0024_4000`) and below main stack (`0x0025_E000`).
 pub const UCODE_STAGE_ADDR: u32 = 0x0024_4000;
 pub const UCODE_STAGE_MAGIC: [u8; 8] = *b"CYWUCOD2";
-pub const UCODE_STAGE_MAX_BYTES: usize = 0x18000; // 96 KiB
+/// Up to the stack.
+pub const UCODE_STAGE_MAX_BYTES: usize = 0x15000;
 
 /// Address of `D11Report` in the telemetry page (immediately after `Telemetry`).
 pub const D11_REPORT_ADDR: u32 = 0x0025_F400;

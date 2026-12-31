@@ -15,7 +15,7 @@ use heapless::Deque;
 /// Receive buffers. More than an aggregate has frames.
 const RX_LEN: usize = 48;
 
-#[unsafe(link_section = ".buffers")]
+#[unsafe(link_section = ".late_buffers")]
 static RX_MEMORY: FrameRingMemory<RX_LEN> = FrameRingMemory::new();
 
 /// A received frame as the hardware leaves it.
@@ -216,8 +216,10 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
         dmb();
         let id = FrameId::new(D::FIFO, self.sequence);
         let buf = self.ring.buf_addr(self.next) as *mut u8;
+        let buf = unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) };
+        let lead = frame.lead();
         let len = frame
-            .write_to(id, unsafe { slice::from_raw_parts_mut(buf, BUF_SIZE) })
+            .write_to(id, &mut buf[lead..])
             .map_err(|_| TxQueueError::TooLong)?;
         self.sequence = self.sequence.wrapping_add(1);
         // There is room, as checked above.
@@ -225,7 +227,7 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
             id,
             series: is_data.then_some(frame.rates),
         });
-        self.ring.post_tx_desc(self.next, len);
+        self.ring.post_tx_part(self.next, lead, len, true, true);
         self.next = (self.next + 1) % N;
         match &mut self.held {
             Some(held) => *held += 1,

@@ -66,7 +66,9 @@
 #define TEL_OFF_RX_FRAMES   416u
 /* Frames the firmware can queue: its 16 descriptors, less the gap and the frame it keeps
  * in case the host could not read it. */
-#define TX_RING_FRAMES 14
+/* Answers that wait for the host at most (`ToHost::room` with 64 buffers) */
+#define TX_RING_FRAMES 45
+#define BURST_FRAMES 56
 #define TEL_OFF_TX_FRAMES   420u
 #define TEL_OFF_RX_ERRORS   424u
 #define TEL_OFF_EXC_SPSR    712u
@@ -880,12 +882,12 @@ static int run_f2_stress(struct load_ctx *ctx)
 	}
 	pr_info("cyw_load: TEST2 burst %d/%d PASS\n", i, TX_RING_FRAMES);
 
-	/* 2b) Burst of 28 frames (more than the ring holds) exercising TX backpressure.
-	 * Send all 28 without reading; firmware must fill the TX ring and
-	 * pause cleanly without dropping or overwriting, then drain all 28 in order. */
+	/* 2b) Burst of BURST_FRAMES frames (more than the ring holds) exercising TX backpressure.
+	 * Send all without reading; firmware must fill the TX ring and
+	 * pause cleanly without dropping or overwriting, then drain all in order. */
 	{
 		u32 base_tx = expected_tx;
-		for (i = 0; i < 28; i++) {
+		for (i = 0; i < BURST_FRAMES; i++) {
 			char msg[32];
 			int mlen = snprintf(msg, sizeof(msg), "bp-%02d-backpressure", i);
 			err = f2_send_sdpcm(ctx, tx, (u8)(i + 1), 2, (const u8 *)msg, mlen);
@@ -901,9 +903,19 @@ static int run_f2_stress(struct load_ctx *ctx)
 			       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES));
 			goto out_dis;
 		}
+		msleep(30);
+		err = bp_rw(ctx, false, TEL_BASE, ctx->tel1, TEL_SIZE);
+		if (err)
+			goto out_dis;
+		if (get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES) != base_tx + TX_RING_FRAMES) {
+			pr_err("cyw_load: queue did not stop when full (tx_cnt=%u)\n",
+			       get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES));
+			err = -EIO;
+			goto out_dis;
+		}
 		pr_info("cyw_load: TEST2b backpressure paused cleanly at tx_cnt=%u (base=%u, +%d)\n",
 			get_unaligned_le32(ctx->tel1 + TEL_OFF_TX_FRAMES), base_tx, TX_RING_FRAMES);
-		for (i = 0; i < 28; i++) {
+		for (i = 0; i < BURST_FRAMES; i++) {
 			char msg[32];
 			int mlen = snprintf(msg, sizeof(msg), "bp-%02d-backpressure", i);
 			u16 flen = (u16)(12 + mlen);
@@ -922,7 +934,7 @@ static int run_f2_stress(struct load_ctx *ctx)
 			}
 		}
 	}
-	pr_info("cyw_load: TEST2b burst-28 backpressure 28/28 PASS\n");
+	pr_info("cyw_load: TEST2b burst-%d backpressure PASS\n", BURST_FRAMES);
 
 	/* 3) Max single-descriptor payload (2028 B -> 2040 B SDPCM). */
 	for (i = 0; i < 2028; i++)

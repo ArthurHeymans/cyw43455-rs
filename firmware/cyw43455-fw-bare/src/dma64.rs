@@ -21,7 +21,7 @@ pub struct Dma64Desc {
 }
 
 /// Receive buffers for frames from the host.
-pub const RING_LEN: usize = 32;
+pub const RING_LEN: usize = 64;
 pub const BUF_SIZE: usize = 2048;
 
 const MAX_ZERO_LEN_RETRIES: u32 = 10_000;
@@ -82,10 +82,12 @@ pub struct Channel<D: Direction, S> {
     _state: PhantomData<S>,
 }
 
-/// A complete frame from the host, which starts with the oldest buffer and may fill several.
+/// What is left of a complete frame from the host. It starts in the oldest buffer and may go on in
+/// the next ones.
 struct Arrived {
-    /// With the status in front.
+    /// Where it ends, counted from the start of the oldest buffer.
     len: usize,
+    /// Where the unused part starts.
     used: usize,
 }
 
@@ -95,22 +97,20 @@ impl Arrived {
     }
 }
 
-/// What became of a received frame.
-pub enum Response {
-    /// The send buffer holds an answer of this length.
-    Reply(usize),
-    /// Handled, no answer.
-    Done,
-    /// Not handled. Offer the frame again next time.
-    Later,
+/// What was done with a frame from the host, or with one of a bundle.
+pub enum Taken {
+    /// It took up this much.
+    Bytes(usize),
+    /// Offer it again next time.
+    Nothing,
+    /// It makes no sense, so neither does what follows.
     Malformed,
 }
 
-pub enum RxOutcome {
-    Empty,
+pub enum Arrival {
+    None,
     Handled,
-    Sent,
-    RxError,
+    Bad,
     Stalled,
 }
 
@@ -318,7 +318,7 @@ struct RingLayout<const N: usize> {
     buffers: [[u8; BUF_SIZE]; N],
 }
 
-/// Memory for one [`Ring`]. Put it into the section `.buffers`, which is not cleared.
+/// Memory for one [`Ring`]. Put it into the section `.buffers`.
 pub struct RingMemory<const N: usize>(UnsafeCell<MaybeUninit<RingLayout<N>>>);
 
 // Only `Ring::new` hands out the memory, once.
@@ -341,12 +341,12 @@ impl<const N: usize> Default for RingMemory<N> {
 pub struct Ring<const N: usize> {
     desc_base: usize,
     buf_base: usize,
-    /// Buffer that belongs to descriptor 0.
-    first_buf: usize,
+    /// Which buffer belongs to which descriptor.
+    buffers: [u8; N],
 }
 
 impl<const N: usize> Ring<N> {
-    /// Takes `memory` and clears its descriptors.
+    /// Takes `memory` and clears it.
     ///
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
@@ -355,9 +355,10 @@ impl<const N: usize> Ring<N> {
         let ring = Self {
             desc_base: unsafe { &raw const (*layout).descriptors } as usize,
             buf_base: unsafe { &raw const (*layout).buffers } as usize,
-            first_buf: 0,
+            buffers: core::array::from_fn(|n| n as u8),
         };
-        ring.zero_descs();
+        // Also so that the buffers are initialized before anyone borrows them.
+        unsafe { ptr::write_bytes(memory.0.get(), 0, 1) };
         ring
     }
 
@@ -384,7 +385,7 @@ impl<const N: usize> Ring<N> {
 
     #[inline]
     pub fn buf_addr(&self, idx: usize) -> usize {
-        self.buf_base + ((idx + self.first_buf) % N) * BUF_SIZE
+        self.buf_base + usize::from(self.buffers[idx % N]) * BUF_SIZE
     }
 
     #[inline]
@@ -423,26 +424,32 @@ impl<const N: usize> Ring<N> {
         }
     }
 
-    /// Length of the frame last posted at `idx`, 0 if there was none.
-    pub fn posted_len(&self, idx: usize) -> usize {
-        let ctrl2 = unsafe { ptr::read_volatile(&raw const (*self.desc_ptr(idx)).ctrl2) };
-        (ctrl2 & D64DescCtrl2::BC.mask) as usize
+    fn read_desc(&self, idx: usize) -> Dma64Desc {
+        unsafe { ptr::read_volatile(self.desc_ptr(idx)) }
     }
 
     /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
     /// matching stock `dma_txfast` (`0x0019_D9C0`: `0xE000_0000`).
     pub fn post_tx_desc(&mut self, idx: usize, len: usize) {
-        assert!(len <= BUF_SIZE);
-        let mut c1 = D64DescCtrl1::SOF::SET.value
-            | D64DescCtrl1::EOF::SET.value
-            | D64DescCtrl1::IOC::SET.value;
-        if idx == N - 1 {
-            c1 |= D64DescCtrl1::EOT::SET.value;
+        self.post_tx_part(idx, 0, len, true, true);
+    }
+
+    /// Posts part of a TX frame: `len` bytes of the buffer from `offset`.
+    pub fn post_tx_part(&mut self, idx: usize, offset: usize, len: usize, first: bool, last: bool) {
+        assert!(offset + len <= BUF_SIZE);
+        let mut ctrl1 = 0;
+        if first {
+            ctrl1 |= D64DescCtrl1::SOF::SET.value;
         }
-        let c2 = (len as u32) & D64DescCtrl2::BC.mask;
-        unsafe {
-            self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
+        if last {
+            ctrl1 |= (D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value;
         }
+        if idx % N == N - 1 {
+            ctrl1 |= D64DescCtrl1::EOT::SET.value;
+        }
+        let ctrl2 = len as u32 & D64DescCtrl2::BC.mask;
+        let address = (self.buf_addr(idx) + offset) as u32;
+        unsafe { self.write_desc(idx, ctrl1, ctrl2, address) };
     }
 }
 
@@ -474,7 +481,7 @@ struct FrameRingLayout<const N: usize> {
     frames: [FrameBuffer; N],
 }
 
-/// Memory for one [`FrameRing`]. Put it into the section `.buffers`, which is not cleared.
+/// Memory for one [`FrameRing`].
 pub struct FrameRingMemory<const N: usize>(UnsafeCell<MaybeUninit<FrameRingLayout<N>>>);
 
 // Only `FrameRing::new` hands out the memory, once.
@@ -502,6 +509,8 @@ impl<const N: usize> FrameRing<N> {
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
     pub unsafe fn new(memory: &'static FrameRingMemory<N>) -> Self {
+        // So that the buffers are initialized before anyone borrows them.
+        unsafe { ptr::write_bytes(memory.0.get(), 0, 1) };
         let mut ring = Self(memory.0.get().cast());
         (0..N).for_each(|index| ring.post(index));
         ring
@@ -586,19 +595,100 @@ pub enum SendError {
     BadLength,
 }
 
-/// The two queues to and from the host. `N` is the number of send buffers.
-pub struct SdioDma<const N: usize> {
-    tx: Channel<Tx, Enabled>,
-    rx: Channel<Rx, Enabled>,
-    tx_ring: Ring<N>,
-    rx_ring: Ring<RING_LEN>,
-    tx_out: usize,
-    rx_in: usize,
-    rx_offset: usize,
+/// Most frames in a bundle for the host.
+pub const BUNDLE_LEN: usize = 16;
+
+/// Room in front of every frame of a bundle, which the first one needs.
+pub const BUNDLE_HEADROOM: usize = 12;
+
+/// `brcmfmac` on a Pi 5 asks for parts that are multiples of this.
+const BUNDLE_ALIGN: usize = 8;
+
+/// Frames for the host that wait to go out together. They are in the buffers behind the next one,
+/// which is for the list of their lengths.
+struct Bundle {
+    lens: [u16; BUNDLE_LEN],
+    count: usize,
+}
+
+/// Writes the headers of a bundle.
+pub trait Headers {
+    /// Finishes the header of a frame, in the order in which they go out.
+    fn frame(&mut self, frame: &mut [u8]);
+    /// Writes the frame that announces a bundle with parts of these lengths. Returns its length.
+    fn list(&mut self, frame: &mut [u8], lens: &[u16]) -> usize;
+    /// Writes what comes in front of the first frame of a bundle of `len` bytes.
+    fn bundle(&mut self, header: &mut [u8], len: usize);
+}
+
+/// The queue to the host. `N` is the number of buffers.
+pub struct ToHost<const N: usize> {
+    channel: Channel<Tx, Enabled>,
+    ring: Ring<N>,
+    /// The first free buffer.
+    next: usize,
+    bundle: Bundle,
+}
+
+/// The queue from the host.
+pub struct FromHost {
+    channel: Channel<Rx, Enabled>,
+    ring: Ring<RING_LEN>,
+    /// The oldest buffer.
+    first: usize,
+    /// Bytes of status in front of each frame.
+    offset: usize,
     arrived: Option<Arrived>,
-    /// For a part of a frame that continues in the first buffer.
-    joined: [u8; BUF_SIZE],
-    zero_len_retries: u32,
+    /// For a part of a frame that continues in the first buffer of the ring.
+    joined: &'static mut [u8; BUF_SIZE],
+    retries: u32,
+}
+
+/// Starts both queues. `offset` is the length of the status in front of each received frame.
+///
+/// # Safety
+/// Must only be called once (exclusive ownership of `XMT0`, `RCV0` and the memory).
+pub unsafe fn start_sdio_queues<const N: usize>(
+    offset: usize,
+    to_memory: &'static RingMemory<N>,
+    from_memory: &'static RingMemory<RING_LEN>,
+) -> Result<(ToHost<N>, FromHost), DmaError> {
+    static mut JOINED: [u8; BUF_SIZE] = [0; BUF_SIZE];
+    let joined = &raw mut JOINED;
+
+    let to_channel = unsafe { Channel::<Tx, Disabled>::reset_tx()? };
+    let from_channel = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
+    let to_ring = unsafe { Ring::new(to_memory) };
+    let mut from_ring = unsafe { Ring::new(from_memory) };
+    // Populate RX descriptors BEFORE enabling RE.
+    for i in 0..RING_LEN {
+        from_ring.post_rx_desc(i);
+    }
+    let from_channel = unsafe { from_channel.enable_rx(from_ring.address(), offset)? };
+    // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
+    unsafe { from_channel.write_ptr(from_ring.ptr_offset(RING_LEN - 1)) };
+    let to_channel = unsafe { to_channel.enable_tx(to_ring.address())? };
+    Ok((
+        ToHost {
+            channel: to_channel,
+            ring: to_ring,
+            next: 0,
+            bundle: Bundle {
+                lens: [0; BUNDLE_LEN],
+                count: 0,
+            },
+        },
+        FromHost {
+            channel: from_channel,
+            ring: from_ring,
+            first: 0,
+            offset,
+            arrived: None,
+            // Only this function names it, and it runs once.
+            joined: unsafe { &mut *joined },
+            retries: 0,
+        },
+    ))
 }
 
 /// Stops both queues.
@@ -611,153 +701,225 @@ pub unsafe fn stop_sdio_queues() {
     let _ = unsafe { Channel::<Tx, Disabled>::reset_tx() };
 }
 
-impl<const N: usize> SdioDma<N> {
-    /// Initializes SDIO F2 TX and RX DMA64 rings.
-    ///
-    /// # Safety
-    /// Must only be called once (exclusive ownership of `XMT0`, `RCV0` and the memory).
-    pub unsafe fn init(
-        rx_offset: usize,
-        tx_memory: &'static RingMemory<N>,
-        rx_memory: &'static RingMemory<RING_LEN>,
-    ) -> Result<Self, DmaError> {
-        let tx_dis = unsafe { Channel::<Tx, Disabled>::reset_tx()? };
-        let rx_dis = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
+impl<const N: usize> ToHost<N> {
+    pub fn statuses(&self) -> (u32, u32) {
+        (self.channel.status0(), self.channel.status1())
+    }
 
-        let tx_ring = unsafe { Ring::new(tx_memory) };
-        let mut rx_ring = unsafe { Ring::new(rx_memory) };
+    pub fn has_error(&self) -> bool {
+        self.channel.has_error()
+    }
 
-        // Populate RX descriptors BEFORE enabling RE.
-        for i in 0..RING_LEN {
-            rx_ring.post_rx_desc(i);
-        }
-
-        let rx = unsafe { rx_dis.enable_rx(rx_ring.address(), rx_offset)? };
-        // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
-        unsafe {
-            rx.write_ptr(rx_ring.ptr_offset(RING_LEN - 1));
-        }
-
-        let tx = unsafe { tx_dis.enable_tx(tx_ring.address())? };
-
-        Ok(Self {
-            tx,
-            rx,
-            tx_ring,
-            rx_ring,
-            tx_out: 0,
-            rx_in: 0,
-            rx_offset,
-            arrived: None,
-            joined: [0; BUF_SIZE],
-            zero_len_retries: 0,
+    /// How many frames can be queued.
+    pub fn room(&self) -> usize {
+        /// The gap, and what [`Self::replay`] may go back to: a bundle with its list.
+        const KEPT: usize = BUNDLE_LEN + 2;
+        let waiting = match self.bundle.count {
+            0 => 0,
+            count => count + 1,
+        };
+        self.unread().map_or(0, |(_, unread)| {
+            // One more for the list, if this starts a bundle.
+            (N - 1).saturating_sub(KEPT + unread + waiting)
         })
     }
 
-    pub fn statuses(&self) -> (u32, u32, u32, u32) {
-        (
-            self.rx.status0(),
-            self.rx.status1(),
-            self.tx.status0(),
-            self.tx.status1(),
-        )
+    fn has_room(&self) -> bool {
+        self.room() > 0
     }
 
-    pub fn has_dma_error(&self) -> bool {
-        self.rx.has_error() || self.tx.has_error()
-    }
-
-    /// How many frames can be queued. Besides the gap, the frame the host took last stays in
-    /// the ring, in case it could not read it.
-    pub fn tx_room(&self) -> usize {
-        self.tx_unread()
-            .map_or(0, |(_, unread)| (N - 2).saturating_sub(unread))
-    }
-
-    fn tx_has_space(&self) -> bool {
-        self.tx_room() > 0
+    /// Whether the host has nothing to read.
+    pub fn is_idle(&self) -> bool {
+        self.unread().is_some_and(|(_, unread)| unread == 0)
     }
 
     /// First frame the host has not taken, and how many there are. The hardware stays on a
     /// frame until the host has read or discarded it.
-    fn tx_unread(&self) -> Option<(usize, usize)> {
-        let first = self.tx_ring.idx_from_curr(self.tx.curr_desc_offset())?;
-        Some((first, (self.tx_out + N - first) % N))
+    fn unread(&self) -> Option<(usize, usize)> {
+        let first = self.ring.idx_from_curr(self.channel.curr_desc_offset())?;
+        Some((first, (self.next + N - first) % N))
     }
 
-    fn repost_rx(&mut self, idx: usize) {
-        let buf = self.rx_ring.buf_addr(idx) as *mut u8;
-        unsafe {
-            ptr::write_bytes(buf, 0, self.rx_offset.max(RX_HW_HDR_LEN));
-        }
-        self.rx_ring.post_rx_desc(idx);
-        self.rx_in = (idx + 1) % RING_LEN;
-        // Write PTR = idx (NOT idx + 1) so one gap descriptor always remains between
-        // hardware CURR and PTR (matching dma64_rxidle(): CURR == PTR means empty).
-        let ptr_off = self.rx_ring.ptr_offset(idx);
-        unsafe {
-            self.rx.write_ptr(ptr_off);
-        }
-    }
-
-    /// Sends a frame that `fill` writes into a free buffer, returning its length.
-    pub fn send(&mut self, fill: impl FnOnce(&mut [u8]) -> Option<usize>) -> Result<(), SendError> {
-        if !self.tx_has_space() {
+    /// Sends a frame that `fill` writes, after those that wait in a bundle.
+    pub fn send(
+        &mut self,
+        headers: &mut impl Headers,
+        fill: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<(), SendError> {
+        if !self.has_room() {
             return Err(SendError::Full);
         }
-        // Order buffer writes after observing that the hardware is done with the buffer.
-        dmb();
-        let buf = self.tx_ring.buf_addr(self.tx_out) as *mut u8;
-        let len = fill(unsafe { core::slice::from_raw_parts_mut(buf, BUF_SIZE) });
-        self.commit_tx(len.ok_or(SendError::BadLength)?)
-    }
-
-    /// Starts the send queue over with the frame the host took last, followed by those it has not
-    /// taken yet. `patch` can change each one first. Returns how many there are.
-    pub fn replay(&mut self, mut patch: impl FnMut(&mut [u8])) -> Result<usize, DmaError> {
-        let (unread, unread_count) = self.tx_unread().ok_or(DmaError::Timeout)?;
-        let taken = (unread + N - 1) % N;
-        // Before the first frame there is none to go back to.
-        let (first, count) = match self.tx_ring.posted_len(taken) {
-            0 => (unread, unread_count),
-            _ => (taken, unread_count + 1),
-        };
-        let mut lens = [0; N];
-        for (n, len) in lens[..count].iter_mut().enumerate() {
-            *len = self.tx_ring.posted_len(first + n);
-        }
-
-        let stopped = unsafe { Channel::<Tx, Disabled>::reset_tx() }?;
-        self.tx_ring.zero_descs();
-        // The hardware starts at descriptor 0 again, so that one gets the oldest frame's buffer.
-        self.tx_ring.first_buf = (self.tx_ring.first_buf + first) % N;
-        self.tx = unsafe { stopped.enable_tx(self.tx_ring.address()) }?;
-        for (n, &len) in lens[..count].iter().enumerate() {
-            let buf = self.tx_ring.buf_addr(n) as *mut u8;
-            patch(unsafe { core::slice::from_raw_parts_mut(buf, len) });
-            self.tx_ring.post_tx_desc(n, len);
-        }
-        self.tx_out = count;
-        unsafe { self.tx.write_ptr(self.tx_ring.ptr_offset(count)) };
-        Ok(count)
-    }
-
-    /// Sends `len` bytes of the buffer that was just filled.
-    fn commit_tx(&mut self, len: usize) -> Result<(), SendError> {
-        if !(1..=BUF_SIZE).contains(&len) {
-            return Err(SendError::BadLength);
-        }
-        self.tx_ring.post_tx_desc(self.tx_out, len);
-        self.tx_out = (self.tx_out + 1) % N;
-        unsafe { self.tx.write_ptr(self.tx_ring.ptr_offset(self.tx_out)) };
+        self.send_collected(headers);
+        let index = self.next;
+        let buffer = self.free_buffer(index);
+        let len = fill(buffer)
+            .filter(|len| (1..=BUF_SIZE).contains(len))
+            .ok_or(SendError::BadLength)?;
+        headers.frame(&mut buffer[..len]);
+        self.ring.post_tx_desc(index, len);
+        self.next = (index + 1) % N;
+        unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
         Ok(())
     }
 
+    /// Adds a frame to the bundle. Returns whether that is full now.
+    pub fn collect(
+        &mut self,
+        fill: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<bool, SendError> {
+        if !self.has_room() || self.bundle.count == BUNDLE_LEN {
+            return Err(SendError::Full);
+        }
+        let buffer = self.free_buffer(self.next + 1 + self.bundle.count);
+        // Room for the padding.
+        let room = BUF_SIZE - BUNDLE_ALIGN;
+        let len = fill(&mut buffer[BUNDLE_HEADROOM..room]).ok_or(SendError::BadLength)?;
+        self.bundle.lens[self.bundle.count] = len as u16;
+        self.bundle.count += 1;
+        Ok(self.bundle.count == BUNDLE_LEN)
+    }
+
+    /// Sends what waits. Returns whether there was something.
+    pub fn send_collected(&mut self, headers: &mut impl Headers) -> bool {
+        let count = core::mem::take(&mut self.bundle.count);
+        let list = self.next;
+        let mut lens = self.bundle.lens;
+        match count {
+            0 => return false,
+            1 => {
+                // Without a list. Its buffer changes places with that of the frame.
+                self.ring.buffers.swap(list, (list + 1) % N);
+                let len = usize::from(lens[0]);
+                headers.frame(&mut self.free_buffer(list)[BUNDLE_HEADROOM..][..len]);
+                self.ring
+                    .post_tx_part(list, BUNDLE_HEADROOM, len, true, true);
+                self.next = (list + 1) % N;
+            }
+            _ => {
+                lens[0] += BUNDLE_HEADROOM as u16;
+                for len in &mut lens[..count] {
+                    *len = len.next_multiple_of(BUNDLE_ALIGN as u16);
+                }
+                let total = lens[..count].iter().copied().map(usize::from).sum();
+                let len = headers.list(self.free_buffer(list), &lens[..count]);
+                self.ring.post_tx_desc(list, len);
+                for (n, &padded) in lens[..count].iter().enumerate() {
+                    let index = list + 1 + n;
+                    let len = usize::from(self.bundle.lens[n]);
+                    let (front, frame) = self.free_buffer(index).split_at_mut(BUNDLE_HEADROOM);
+                    let (frame, padding) = frame.split_at_mut(len);
+                    padding[..BUNDLE_ALIGN].fill(0);
+                    headers.frame(frame);
+                    let offset = if n == 0 {
+                        headers.bundle(front, total);
+                        0
+                    } else {
+                        BUNDLE_HEADROOM
+                    };
+                    self.ring
+                        .post_tx_part(index, offset, padded.into(), n == 0, n == count - 1);
+                }
+                self.next = (list + 1 + count) % N;
+            }
+        }
+        unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
+        true
+    }
+
+    /// The buffer of a descriptor that the hardware does not have.
+    fn free_buffer(&mut self, index: usize) -> &mut [u8] {
+        // Order buffer writes after observing that the hardware is done with the buffer.
+        dmb();
+        let buffer = self.ring.buf_addr(index) as *mut u8;
+        unsafe { core::slice::from_raw_parts_mut(buffer, BUF_SIZE) }
+    }
+
+    /// Starts the send queue over with the frame the host took last, followed by those it has not
+    /// taken yet. `patch` can change the start of each one first. Returns how many there are.
+    pub fn replay(&mut self, mut patch: impl FnMut(&mut [u8])) -> Result<usize, DmaError> {
+        let (unread, mut count) = self.unread().ok_or(DmaError::Timeout)?;
+        let starts = |descriptor: Dma64Desc| descriptor.ctrl1 & D64DescCtrl1::SOF::SET.value != 0;
+        let ends = |descriptor: Dma64Desc| descriptor.ctrl1 & D64DescCtrl1::EOF::SET.value != 0;
+        let mut first = unread;
+        // Back to the start of the last frame. In front of a bundle is its list.
+        for _ in 0..BUNDLE_LEN + 1 {
+            let before = self.ring.read_desc(first + N - 1);
+            // Before the first frame there is none to go back to.
+            if before.ctrl2 == 0 {
+                break;
+            }
+            first = (first + N - 1) % N;
+            count += 1;
+            if starts(before) && ends(before) {
+                break;
+            }
+        }
+        let empty = Dma64Desc {
+            ctrl1: 0,
+            ctrl2: 0,
+            addrlow: 0,
+            addrhigh: 0,
+        };
+        let mut queued = [empty; N];
+        for (n, descriptor) in queued[..count].iter_mut().enumerate() {
+            *descriptor = self.ring.read_desc(first + n);
+        }
+
+        let stopped = unsafe { Channel::<Tx, Disabled>::reset_tx() }?;
+        self.ring.zero_descs();
+        // The hardware starts at descriptor 0 again, so that one gets the oldest frame's buffer.
+        self.ring.buffers.rotate_left(first);
+        self.channel = unsafe { stopped.enable_tx(self.ring.address()) }?;
+        for (n, &descriptor) in queued[..count].iter().enumerate() {
+            let offset = descriptor.addrlow as usize - self.ring.buf_addr(n);
+            let len = (descriptor.ctrl2 & D64DescCtrl2::BC.mask) as usize;
+            if starts(descriptor) {
+                patch(&mut self.free_buffer(n)[offset..][..len]);
+            }
+            self.ring
+                .post_tx_part(n, offset, len, starts(descriptor), ends(descriptor));
+        }
+        self.next = count;
+        unsafe { self.channel.write_ptr(self.ring.ptr_offset(count)) };
+        Ok(count)
+    }
+}
+
+impl FromHost {
+    pub fn statuses(&self) -> (u32, u32) {
+        (self.channel.status0(), self.channel.status1())
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.channel.has_error()
+    }
+
+    /// Hands a buffer back to the hardware.
+    fn post(&mut self, idx: usize) {
+        let buf = self.ring.buf_addr(idx) as *mut u8;
+        unsafe {
+            ptr::write_bytes(buf, 0, self.offset.max(RX_HW_HDR_LEN));
+        }
+        self.ring.post_rx_desc(idx);
+        self.first = (idx + 1) % RING_LEN;
+        // Write PTR = idx (NOT idx + 1) so one gap descriptor always remains between
+        // hardware CURR and PTR (matching dma64_rxidle(): CURR == PTR means empty).
+        let ptr_off = self.ring.ptr_offset(idx);
+        unsafe {
+            self.channel.write_ptr(ptr_off);
+        }
+    }
+
+    /// Whether the host sent a bundle that is not used up.
+    pub fn has_more(&self) -> bool {
+        self.arrived.is_some()
+    }
+
     /// Whether the oldest frame from the host is complete.
-    fn next_arrived(&mut self) -> Result<Option<Arrived>, RxOutcome> {
-        let current = self.rx.curr_desc_offset();
-        let filled = match self.rx_ring.idx_from_curr(current) {
-            Some(current) => (current + RING_LEN - self.rx_in) % RING_LEN,
+    fn next_arrived(&mut self) -> Result<Option<Arrived>, Arrival> {
+        let current = self.channel.curr_desc_offset();
+        let filled = match self.ring.idx_from_curr(current) {
+            Some(current) => (current + RING_LEN - self.first) % RING_LEN,
             None => 0,
         };
         if filled == 0 {
@@ -766,90 +928,87 @@ impl<const N: usize> SdioDma<N> {
         // Order buffer reads strictly after observing updated STATUS0.
         dmb();
         // Length and flags in one read, so that they belong together.
-        let status = self.rx_ring.buf_addr(self.rx_in) as *const u32;
+        let status = self.ring.buf_addr(self.first) as *const u32;
         let status = unsafe { ptr::read_volatile(status) };
         let len = (status & 0xFFFF) as usize;
         if len == 0 {
-            self.zero_len_retries = self.zero_len_retries.saturating_add(1);
-            return match self.zero_len_retries {
-                MAX_ZERO_LEN_RETRIES.. => Err(RxOutcome::Stalled),
+            self.retries = self.retries.saturating_add(1);
+            return match self.retries {
+                MAX_ZERO_LEN_RETRIES.. => Err(Arrival::Stalled),
                 _ => Ok(None),
             };
         }
-        self.zero_len_retries = 0;
+        self.retries = 0;
         let arrived = Arrived {
-            len: self.rx_offset + len,
-            used: self.rx_offset,
+            len: self.offset + len,
+            used: self.offset,
         };
         if arrived.buffers() > filled {
             return Ok(None);
         }
         if (status >> 16) as u16 & RXF_ERR_MASK != 0 {
             self.release(&arrived);
-            return Err(RxOutcome::RxError);
+            return Err(Arrival::Bad);
         }
         Ok(Some(arrived))
     }
 
     fn release(&mut self, arrived: &Arrived) {
         for _ in 0..arrived.buffers() {
-            self.repost_rx(self.rx_in);
+            self.post(self.first);
         }
     }
 
     /// Offers `f` what is left of the oldest frame from the host, or its next [`BUF_SIZE`] bytes,
-    /// and room for an answer. `f` also returns how much it used.
-    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut [u8]) -> (Response, usize)) -> RxOutcome {
-        if !self.tx_has_space() {
-            return RxOutcome::Empty;
-        }
+    /// and tells it how much is left in all.
+    pub fn receive(&mut self, f: impl FnOnce(&[u8], usize) -> Taken) -> Arrival {
         let mut arrived = match self.arrived.take() {
             Some(arrived) => arrived,
             None => match self.next_arrived() {
                 Ok(Some(arrived)) => arrived,
-                Ok(None) => return RxOutcome::Empty,
+                Ok(None) => return Arrival::None,
                 Err(outcome) => return outcome,
             },
         };
-        let start = self.rx_in * BUF_SIZE + arrived.used;
+        let start = self.first * BUF_SIZE + arrived.used;
         let len = (arrived.len - arrived.used).min(BUF_SIZE);
         let until_end = (RING_LEN * BUF_SIZE).saturating_sub(start);
         // The buffers follow each other in memory, but the last one is followed by the first.
         let bytes = |start: usize, len: usize| unsafe {
-            let base = self.rx_ring.buf_addr(0) as *const u8;
+            let base = self.ring.buf_addr(0) as *const u8;
             core::slice::from_raw_parts(base.add(start), len)
         };
         let part = if len <= until_end {
             bytes(start, len)
-        } else if until_end == 0 {
-            bytes(start - RING_LEN * BUF_SIZE, len)
         } else {
             let (front, back) = self.joined[..len].split_at_mut(until_end);
             front.copy_from_slice(bytes(start, until_end));
             back.copy_from_slice(bytes(0, len - until_end));
             &self.joined[..len]
         };
-        let answer = unsafe {
-            let buffer = self.tx_ring.buf_addr(self.tx_out) as *mut u8;
-            core::slice::from_raw_parts_mut(buffer, BUF_SIZE)
+        let taken = f(part, arrived.len - arrived.used);
+        let arrival = match taken {
+            Taken::Bytes(_) => Arrival::Handled,
+            Taken::Nothing => Arrival::None,
+            Taken::Malformed => Arrival::Bad,
         };
-        let (response, used) = f(part, answer);
-        arrived.used += match response {
-            Response::Later => 0,
-            // Whatever follows cannot be found.
-            Response::Malformed => arrived.len,
-            Response::Reply(_) | Response::Done => used,
+        arrived.used += match taken {
+            Taken::Bytes(used) => used,
+            Taken::Nothing => 0,
+            Taken::Malformed => arrived.len,
         };
         if arrived.used < arrived.len {
+            // The host already gets credit for the frames that are done, so their buffers must be
+            // free again.
+            while arrived.used >= BUF_SIZE {
+                self.post(self.first);
+                arrived.used -= BUF_SIZE;
+                arrived.len -= BUF_SIZE;
+            }
             self.arrived = Some(arrived);
         } else {
             self.release(&arrived);
         }
-        match response {
-            Response::Reply(len) if self.commit_tx(len).is_ok() => RxOutcome::Sent,
-            Response::Done => RxOutcome::Handled,
-            Response::Later => RxOutcome::Empty,
-            Response::Reply(_) | Response::Malformed => RxOutcome::RxError,
-        }
+        arrival
     }
 }

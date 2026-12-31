@@ -398,6 +398,17 @@ impl TxFrame<'_> {
         header
     }
 
+    /// How many bytes to leave free in a buffer at a multiple of 4, so that copying the payload
+    /// moves whole words.
+    pub fn lead(&self) -> usize {
+        let Some((payload, start)) = self.body.split_last() else {
+            return 0;
+        };
+        let start: usize = start.iter().map(|part| part.len()).sum();
+        let offset = D11AC_FULL_TXH_LEN + self.header_len() + start;
+        (payload.as_ptr() as usize).wrapping_sub(offset) % 4
+    }
+
     /// Writes prefix, TX header and frame into `out` and returns the DMA length.
     pub fn write_to(&self, id: FrameId, out: &mut [u8]) -> Result<usize, FrameTooLong> {
         let body_len: usize = self.body.iter().map(|part| part.len()).sum();

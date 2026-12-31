@@ -1,6 +1,8 @@
 //! SDIO Device Core (`0x18004000`, `rev 21`) F2 echo service.
 
-use crate::dma64::{DmaError, RING_LEN, Response, RingMemory, RxOutcome, SdioDma};
+use crate::dma64::{
+    Arrival, DmaError, FromHost, Headers, RING_LEN, RingMemory, Taken, ToHost, start_sdio_queues,
+};
 use crate::mmio::SDIODEV;
 use core::arch::asm;
 use cyw43455_fw::sdpcm::{self, Channel};
@@ -17,8 +19,20 @@ static SEND_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
 #[unsafe(link_section = ".buffers")]
 static RECEIVE_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
 
+/// The echo writes its headers itself, and sends no bundles.
+struct Finished;
+
+impl Headers for Finished {
+    fn frame(&mut self, _: &mut [u8]) {}
+    fn list(&mut self, _: &mut [u8], _: &[u16]) -> usize {
+        0
+    }
+    fn bundle(&mut self, _: &mut [u8], _: usize) {}
+}
+
 pub struct F2Echo {
-    dma: SdioDma<RING_LEN>,
+    to_host: ToHost<RING_LEN>,
+    from_host: FromHost,
     tx_seq: u8,
     last_dma_err: bool,
     pub rx_frames: u32,
@@ -40,14 +54,16 @@ impl F2Echo {
             SDIO_BASE + sdiodev::INTSTATUS_OFFSET,
             sdiodev::I_DEVICE_DMA_ACK,
         );
-        let dma = unsafe { SdioDma::init(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY)? };
+        let (to_host, from_host) =
+            unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY)? };
         let cc = SDIODEV.read32(SDIO_BASE + sdiodev::CORECONTROL_OFFSET);
         SDIODEV.write32(
             SDIO_BASE + sdiodev::CORECONTROL_OFFSET,
             cc | CORECONTROL_F2_READY,
         );
         Ok(Self {
-            dma,
+            to_host,
+            from_host,
             tx_seq: 0,
             last_dma_err: false,
             rx_frames: 0,
@@ -63,13 +79,14 @@ impl F2Echo {
     pub fn regs(&self) -> (u32, u32, u32, u32, u32, u32) {
         let cs = SDIODEV.read32(SDIO_BASE + sdiodev::CORESTATUS_OFFSET);
         let is = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
-        let (rs0, rs1, ts0, ts1) = self.dma.statuses();
+        let ((rs0, rs1), (ts0, ts1)) = (self.from_host.statuses(), self.to_host.statuses());
         (cs, is, rs0, rs1, ts0, ts1)
     }
 
     pub fn poll(&mut self) {
         let is = SDIODEV.read32(SDIO_BASE + sdiodev::INTSTATUS_OFFSET);
-        let has_err = (is & sdiodev::I_ERRORS) != 0 || self.dma.has_dma_error();
+        let has_err =
+            (is & sdiodev::I_ERRORS) != 0 || self.to_host.has_error() || self.from_host.has_error();
         if has_err && !self.last_dma_err {
             self.dma_errors = self.dma_errors.wrapping_add(1);
         }
@@ -85,25 +102,27 @@ impl F2Echo {
         let mut last_len = self.last_len;
         let mut last_seq = self.last_seq;
 
-        let outcome = self.dma.receive(|raw, tx_buf| {
+        let to_host = &mut self.to_host;
+        let mut sent = false;
+        let arrival = self.from_host.receive(|raw, _| {
             last_len = raw.len() as u32;
             let Ok(frame) = sdpcm::decode(raw) else {
-                return (Response::Malformed, 0);
+                return Taken::Malformed;
             };
-            last_seq = frame.seq as u32;
             if frame.channel == Channel::Test && frame.payload == b"FAULT" {
                 trigger_fault = true;
-                return (Response::Done, raw.len());
+                return Taken::Bytes(raw.len());
             }
-            let response = sdpcm::encode(
-                tx_buf,
-                tx_seq,
-                frame.channel,
-                frame.seq.wrapping_add(8),
-                frame.payload,
-            )
-            .map_or(Response::Malformed, Response::Reply);
-            (response, raw.len())
+            let credit = frame.seq.wrapping_add(8);
+            let echo = to_host.send(&mut Finished, |out| {
+                sdpcm::encode(out, tx_seq, frame.channel, credit, frame.payload).ok()
+            });
+            if echo.is_err() {
+                return Taken::Nothing;
+            }
+            last_seq = frame.seq as u32;
+            sent = true;
+            Taken::Bytes(raw.len())
         });
 
         self.last_len = last_len;
@@ -114,9 +133,10 @@ impl F2Echo {
             unsafe { asm!("udf #0", options(noreturn)) };
         }
 
-        match outcome {
-            RxOutcome::Empty | RxOutcome::Handled => {}
-            RxOutcome::Sent => {
+        match arrival {
+            Arrival::None => {}
+            Arrival::Handled if !sent => {}
+            Arrival::Handled => {
                 self.rx_frames = self.rx_frames.wrapping_add(1);
                 self.tx_seq = self.tx_seq.wrapping_add(1);
                 self.tx_frames = self.tx_frames.wrapping_add(1);
@@ -125,10 +145,10 @@ impl F2Echo {
                     sdiodev::HMB_FRAME_IND,
                 );
             }
-            RxOutcome::RxError => {
+            Arrival::Bad => {
                 self.rx_errors = self.rx_errors.wrapping_add(1);
             }
-            RxOutcome::Stalled => {
+            Arrival::Stalled => {
                 crate::halt_always!(0xD002);
             }
         }

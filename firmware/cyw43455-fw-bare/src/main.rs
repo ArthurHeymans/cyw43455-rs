@@ -3,6 +3,8 @@
 #![no_std]
 #![no_main]
 
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use cyw43455_fw::bcdc::{Command, CommandError};
 use cyw43455_fw::control::{Control, RevisionInfo};
 use cyw43455_fw::dot11::MacAddr;
@@ -88,10 +90,26 @@ impl Handler for Firmware {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main() -> ! {
+/// What runs until the host resets us.
+struct System {
+    host: HostLink,
+    firmware: Firmware,
+    clock: Clock,
+}
+
+struct SystemPlace(UnsafeCell<MaybeUninit<System>>);
+
+// Only `start` uses it, once.
+unsafe impl Sync for SystemPlace {}
+
+/// Not on the stack, which is small and lies next to buffers of the radio.
+static SYSTEM: SystemPlace = SystemPlace(UnsafeCell::new(MaybeUninit::uninit()));
+
+// Not part of `rust_main`, whose stack frame stays.
+#[inline(never)]
+fn start() -> &'static mut System {
     boot::init();
-    let Ok(mut host) = (unsafe { HostLink::start() }) else {
+    let Ok(host) = (unsafe { HostLink::start() }) else {
         halt_always!(0xD001)
     };
     log!("cyw43455-rs {}", env!("CARGO_PKG_VERSION"));
@@ -99,18 +117,32 @@ pub extern "C" fn rust_main() -> ! {
     let Some(pool) = Pool::take() else {
         halt_always!(0xD004)
     };
-    let mut firmware = Firmware {
+    let firmware = Firmware {
         control: Control::new(revision()),
         mac: Mac::new(start_radio(), NO_ADDRESS, pool),
     };
-    let mut clock = Clock::start();
+    // `Pool::take` works only once, so this does not run again.
+    unsafe { &mut *SYSTEM.0.get() }.write(System {
+        host,
+        firmware,
+        clock: Clock::start(),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> ! {
+    let System {
+        host,
+        firmware,
+        clock,
+    } = start();
     loop {
         if host.has_left() {
             host::wait_for_reset();
         }
         let room = firmware.mac.room();
-        host.poll(&mut firmware, room);
-        let Firmware { control, mac } = &mut firmware;
-        mac.poll(clock.now(), &mut host, control);
+        host.poll(firmware, room);
+        let Firmware { control, mac } = &mut *firmware;
+        mac.poll(clock.now(), host, control);
     }
 }

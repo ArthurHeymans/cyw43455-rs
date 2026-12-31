@@ -7,6 +7,8 @@ use crate::d11::{
 use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::dma64::RingMemory;
 use crate::phy::{self, PhyError};
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Series;
@@ -41,12 +43,24 @@ enum Listening {
     Restarted,
 }
 
-pub struct Radio {
-    core: D11Core<RxEnabled>,
+struct Queues {
     rx: RxQueue,
     /// For management frames and the key exchange.
     urgent: TxQueue<Voice, URGENT_LEN>,
     data: TxQueue<BestEffort, DATA_LEN>,
+}
+
+/// Too large for the stack, where each change of the channel would move them.
+struct QueuesPlace(UnsafeCell<MaybeUninit<Queues>>);
+
+// Only `Radio::start` hands it out, once.
+unsafe impl Sync for QueuesPlace {}
+
+static QUEUES: QueuesPlace = QueuesPlace(UnsafeCell::new(MaybeUninit::uninit()));
+
+pub struct Radio {
+    core: D11Core<RxEnabled>,
+    queues: &'static mut Queues,
     spectrum: Spectrum,
     listening: Listening,
 }
@@ -63,11 +77,11 @@ impl Radio {
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         Self::prepare(&mut core, spectrum, addresses)?;
+        // Like the queues, which can only be started once.
+        let place = unsafe { &mut *QUEUES.0.get() };
         Ok(Self {
             core: core.enable_rx(),
-            rx,
-            urgent,
-            data,
+            queues: place.write(Queues { rx, urgent, data }),
             spectrum,
             listening: Listening::Normal,
         })
@@ -87,14 +101,14 @@ impl Radio {
     }
 
     /// Moves to another channel. What was received before is dropped.
-    pub fn tune(mut self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
+    pub fn tune(self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
         let mut core = self
             .core
             .disable_rx()
             .map_err(|_| PhyError::MacSuspendTimeout)?;
         Self::prepare(&mut core, spectrum, addresses)?;
         // By now the last frame has arrived in memory.
-        self.rx.drain(|_| {});
+        self.queues.rx.drain(|_| {});
         Ok(Self {
             core: core.enable_rx(),
             spectrum,
@@ -129,7 +143,7 @@ impl Radio {
 
     /// Passes the next received frame to `f` if it is intact. Returns whether there was one.
     pub fn receive(&mut self, f: impl FnOnce(Received<'_>)) -> bool {
-        self.rx.take(|raw| {
+        self.queues.rx.take(|raw| {
             if let Some(received) = raw.intact() {
                 f(received);
             }
@@ -157,43 +171,43 @@ impl Radio {
 
     /// How many more data frames can be queued.
     pub fn room(&self) -> usize {
-        self.data.room()
+        self.queues.data.room()
     }
 
     /// Whether every queued frame is done.
     pub fn is_idle(&self) -> bool {
-        self.urgent.is_idle() && self.data.is_idle()
+        self.queues.urgent.is_idle() && self.queues.data.is_idle()
     }
 
     /// Keeps frames queued from now on until [`Self::release`].
     pub fn hold(&mut self) {
-        self.urgent.hold();
-        self.data.hold();
+        self.queues.urgent.hold();
+        self.queues.data.hold();
     }
 
     pub fn is_held(&self) -> bool {
-        self.data.is_held()
+        self.queues.data.is_held()
     }
 
     /// Takes the frames held back out of the queues.
     pub fn cancel_held(&mut self) {
-        self.urgent.cancel_held();
-        self.data.cancel_held();
+        self.queues.urgent.cancel_held();
+        self.queues.data.cancel_held();
     }
 
     /// Sends the frames held back.
     pub fn release(&mut self) {
-        self.urgent.release();
-        self.data.release();
+        self.queues.urgent.release();
+        self.queues.data.release();
     }
 
     /// Queues a frame ahead of data.
     pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
-        self.urgent.send(frame, false)
+        self.queues.urgent.send(frame, false)
     }
 
     pub fn send_data(&mut self, frame: &TxFrame) -> Result<(), TxQueueError> {
-        self.data.send(frame, true)
+        self.queues.data.send(frame, true)
     }
 
     /// The next frame that is done, and its rates if it carried data.
@@ -201,8 +215,8 @@ impl Radio {
         let status = self.core.take_tx_status()?;
         Ok(status.map(|status| {
             let series = match status.frame_id.is_on(BestEffort::FIFO) {
-                true => self.data.complete(&status),
-                false => self.urgent.complete(&status),
+                true => self.queues.data.complete(&status),
+                false => self.queues.urgent.complete(&status),
             };
             (status, series)
         }))

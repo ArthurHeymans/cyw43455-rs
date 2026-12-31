@@ -5,7 +5,8 @@
  * - The vectors branch to 0x00199C00..0x00199CC0, so EXC_TRAMP reserves that region.
  * - Initial main stack grows down from 0x0025E000 (well clear of telemetry at 0x0025F000).
  * - Dedicated exception stack grows down from 0x0025EF00.
- * - SRAM ends at 0x00244000, where the host stages the microcode.
+ * - SRAM ends at 0x00244000, where the host stages the microcode. Once that is in the MAC, its
+ *   memory is free for buffers that are first used after that. The stack keeps 20 KiB.
  */
 MEMORY
 {
@@ -13,6 +14,7 @@ MEMORY
     SRAM_LOW  (rwx) : ORIGIN = 0x00198080, LENGTH = 0x00001B80
     EXC_TRAMP (rx)  : ORIGIN = 0x00199C00, LENGTH = 0x00000100
     SRAM      (rwx) : ORIGIN = 0x00199D00, LENGTH = 0x000AA300
+    STAGE     (rw)  : ORIGIN = 0x00244000, LENGTH = 0x00015000
 }
 
 ENTRY(_start)
@@ -64,6 +66,12 @@ SECTIONS
     {
         *(.buffers .buffers.*)
     } > SRAM
+
+    /* The same, but only to be used once the microcode is in the MAC. */
+    .late_buffers (NOLOAD) : ALIGN(4096)
+    {
+        *(.late_buffers .late_buffers.*)
+    } > STAGE
 
     /DISCARD/ :
     {
