@@ -9,10 +9,11 @@ Reverse-engineering tools and `no_std` Rust firmware groundwork for the CYW43455
 - `crates/cyw43455-tool` — host CLI (`inspect`, `extract`, `image`) for pulling `ucode.bin`, `templateram.bin`, `rom_patched.bin`, and merged `complete.bin`.
 - `firmware/cyw43455-fw-stub` — `thumbv7r-none-eabi` `#![no_std]` stub linked at `0x22D000` (`LENGTH = 0x4000`, past the firmware tail `0x22CC1D` and reclaim section `[0x21F060, 0x22CAD4)`).
 - `firmware/cyw43455-fw-bare` — standalone `#![no_std]` Cortex-R4 firmware at `0x198000`. It starts from a powered-off chip. The only Broadcom code it runs is the D11 microcode. It also uses register init values and PHY tables taken from the stock firmware.
-  - `cyw43455-fw-bare`: the firmware the unmodified `brcmfmac` loads. It provides `wlan0`, scans the 2.4 GHz band by listening, and joins networks (802.11g rates, one queue, no power saving).
+  - `cyw43455-fw-bare`: the firmware the unmodified `brcmfmac` loads. It provides `wlan0`, scans the 2.4 GHz band by listening, and joins networks: 802.11n with one stream at 20 MHz, WPA2 with AES in hardware, no power saving. It can also be a bridge, see below.
   - `selftest`: bring-up checks for `cyw_load.ko`: SDIO F2 DMA64 echo, D11 MAC and AC-PHY, beacon reception and on-air transmission on channel 1.
 - `tools/dump_rom` — Linux SDIO F1/F2 standalone kernel modules (GPL-2.0): `dump_rom.c` dumps mask ROM and live TCM RAM; `cyw_load.c` uploads `selftest` as `cyw43455-rs-bare.bin` and runs the F2 DMA64 stress & fault-trampoline verification suite (`test_mode=0|1`). With `load_ucode=1` it also checks beacon reception and that an access point acknowledges and answers our frames.
 - `tools/ghidra` — headless Ghidra setup script (`SetupCyw43455.java`) for `ARM:LE:32:v7` analysis.
+- `tools/linux` — a patch for `brcmfmac` (ISC, like the driver) that offers the bridge mode to Linux.
 - `dumps/` — local gitignored firmware/ROM dumps (never committed).
 
 ## Verified target (Raspberry Pi 5 Model B Rev 1.1)
@@ -41,6 +42,24 @@ cargo run -p cyw43455-tool -- image dumps/cyfmac43455-sdio-standard.bin --progra
 ```
 
 On the Pi, put it in a directory as `brcm/brcmfmac43455-sdio.bin` with the stock `.txt` and `.clm_blob`, write that directory to `/sys/module/firmware_class/parameters/path`, and reload `brcmfmac`. `modprobe brcmfmac debug=0x100000` shows the firmware's log.
+
+## Speed
+
+TCP over 2.4 GHz to an 802.11n access point in the same room, in Mbit/s, on the same evening:
+
+| | receive | send | ping, 50% / 90% |
+|---|---|---|---|
+| this firmware | 43 | 46 | 3.0 / 5 ms |
+| stock 7.45.265 | 44 | 57 | 3.0 / 4.5 ms |
+
+## Bridging
+
+An access point only delivers frames for the address that joined it. As a bridge, `wlan0` sends and receives data frames with four addresses, so that others behind it can take part in the network. The access point must support that (`wds_sta=1` in `hostapd`, "WDS" in OpenWrt). `brcmfmac` needs the patch in `tools/linux`.
+
+```sh
+iw dev wlan0 set 4addr on
+ip link set wlan0 master br0
+```
 
 ## License
 

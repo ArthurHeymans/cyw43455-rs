@@ -12,7 +12,8 @@ use cyw43455_fw::aggregation::{SEQUENCES, WINDOW};
 use cyw43455_fw::bcdc::CommandError;
 use cyw43455_fw::control::{Control, Request};
 use cyw43455_fw::dot11::{
-    self, Beacon, BlockAck, BlockAckRequest, Header, Kind, MacAddr, Management, Outgoing, flags,
+    self, Beacon, BlockAck, BlockAckRequest, Header, Kind, MacAddr, Management, Outgoing, Role,
+    flags,
 };
 use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
 use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal};
@@ -150,27 +151,31 @@ const STREAM: u8 = 0;
 
 /// What it takes to hand received data to the host.
 struct Delivery<'a> {
+    station: MacAddr,
     host: &'a mut HostLink,
     pool: &'a mut Pool,
     now: Millis,
 }
 
 /// Hands a data frame to the host, if it may pass.
-fn deliver(port: &mut Port, frame: &mut [u8], seal: Seal, host: &mut HostLink) {
+fn deliver(port: &mut Port, frame: &mut [u8], seal: Seal, station: MacAddr, host: &mut HostLink) {
     let Some((header, body)) = dot11::split(frame) else {
         return;
     };
-    if let Some((ethernet, payload)) = port.open(&header, body, seal) {
+    if let Some((ethernet, payload)) = port.open(&header, body, seal)
+        // The access point sends our own broadcasts back.
+        && ethernet.source != station
+    {
         // Dropped if the host is too slow, like any network card does.
         let _ = host.send_data(&ethernet, payload);
     }
 }
 
 impl Link {
-    fn new(ap: AccessPoint, secured: bool) -> Self {
+    fn new(ap: AccessPoint, secured: bool, role: Role) -> Self {
         Self {
             ap,
-            port: Port::new(secured),
+            port: Port::new(secured, role),
             rate: RateControl::new(ap.rates),
             seen: [None; 17],
             receiving: None,
@@ -180,26 +185,14 @@ impl Link {
     }
 
     /// Handles a received data frame. Returns whether it came from the access point.
-    fn receive(
-        &mut self,
-        header: &Header,
-        frame: &mut [u8],
-        seal: Seal,
-        station: MacAddr,
-        to: Delivery,
-    ) -> bool {
+    fn receive(&mut self, header: &Header, frame: &mut [u8], seal: Seal, to: Delivery) -> bool {
         let is_group = dot11::is_group(header.receiver);
-        if header.transmitter != self.ap.bssid || (header.receiver != station && !is_group) {
+        if header.transmitter != self.ap.bssid || (header.receiver != to.station && !is_group) {
             return false;
         }
-        // The access point sends our own broadcasts back.
-        if header.third == station {
-            return true;
-        }
-        let stream = match header.kind == Kind::QosData as u8 {
-            true => frame.get(size_of::<Header>()).map(|control| control & 0xF),
-            false => None,
-        };
+        let stream = frame
+            .get(size_of::<Header>()..)
+            .and_then(|body| dot11::qos_stream(header, body));
         let sequence = header.sequence.get();
         let port = &mut self.port;
         if let Some(session) = &mut self.receiving
@@ -213,7 +206,7 @@ impl Link {
                 to.pool,
                 to.now,
                 |frame, seal| {
-                    deliver(port, frame, seal, to.host);
+                    deliver(port, frame, seal, to.station, to.host);
                 },
             );
             return true;
@@ -221,7 +214,7 @@ impl Link {
         let seen = &mut self.seen[stream.map_or(16, usize::from)];
         if header.flags & flags::RETRY == 0 || *seen != Some(sequence) {
             *seen = Some(sequence);
-            deliver(port, frame, seal, to.host);
+            deliver(port, frame, seal, to.station, to.host);
         }
         true
     }
@@ -233,7 +226,7 @@ impl Link {
             && session.stream == request.stream
         {
             session.give_up_before(request.start, to.pool, to.now, |frame, seal| {
-                deliver(port, frame, seal, to.host);
+                deliver(port, frame, seal, to.station, to.host);
             });
         }
     }
@@ -322,9 +315,10 @@ impl Link {
     ) -> Option<Result<(), TxQueueError>> {
         let Outgoing {
             mut header,
+            fourth,
             encapsulation,
             payload,
-        } = Outgoing::from_ethernet(ethernet, station, self.ap.bssid)?;
+        } = Outgoing::from_ethernet(ethernet, self.port.role, station, self.ap.bssid)?;
         let [.., high, low] = encapsulation;
         let kind = [high, low];
         let is_urgent = kind == dot11::EAPOL;
@@ -348,6 +342,7 @@ impl Link {
         });
         let frame = TxFrame {
             header,
+            fourth,
             body: &[ccmp, &encapsulation, payload],
             // The start of a link is worth the slowest rate.
             rates: match is_urgent {
@@ -369,6 +364,7 @@ pub struct Mac {
     /// `None` once it stopped responding, or if it never came up.
     radio: Option<Radio>,
     station: Station,
+    role: Role,
     link: Option<Link>,
     /// For frames that arrive out of order.
     pool: Pool,
@@ -384,6 +380,7 @@ impl Mac {
         Self {
             radio,
             station: Station::new(station),
+            role: Role::default(),
             scan: None,
             link: None,
             pool,
@@ -416,6 +413,14 @@ impl Mac {
             }
             Request::SetSecurity(element) => {
                 self.station.security = element;
+                Ok(())
+            }
+            Request::SetRole(role) => {
+                self.role = role;
+                if let Some(link) = &mut self.link {
+                    link.port.role = role;
+                }
+                self.greet_as_bridge();
                 Ok(())
             }
             Request::ChangeKey(key) => {
@@ -521,6 +526,7 @@ impl Mac {
                     };
                     let sent = radio.send_urgent(&TxFrame {
                         header: frame.header,
+                        fourth: None,
                         body: &[&frame.body],
                         rates: [frame.rate; 3],
                         channel: frame.channel,
@@ -533,7 +539,9 @@ impl Mac {
                     log!("station: {report:02x?}");
                     match (report, self.station.link()) {
                         (Report::LinkUp(_), Some(&ap)) => {
-                            self.link = Some(Link::new(ap, self.station.is_secured()));
+                            let secured = self.station.is_secured();
+                            self.link = Some(Link::new(ap, secured, self.role));
+                            self.greet_as_bridge();
                         }
                         (Report::Joined(_), _) => {}
                         _ => self.link = None,
@@ -671,6 +679,25 @@ impl Mac {
         }
     }
 
+    /// Tells the access point if we are a bridge, so that it sends us frames for others.
+    fn greet_as_bridge(&mut self) {
+        let (Role::Bridge, Some(link), Some(radio)) = (self.role, &self.link, &mut self.radio)
+        else {
+            return;
+        };
+        let station = self.station.address();
+        let sent = radio.send_urgent(&TxFrame {
+            header: Header::bridge_greeting(station, link.ap.bssid),
+            fourth: Some(station),
+            body: &[],
+            rates: [link.ap.rates.basic; 3],
+            channel: link.ap.channel,
+            sealed: false,
+            qos: None,
+        });
+        log!("station: greet as a bridge: {sent:?}");
+    }
+
     /// Sends a frame about aggregates to the access point.
     fn send_block_ack(&mut self, frame: BlockAck) {
         let (Some(link), Some(radio)) = (&self.link, &mut self.radio) else {
@@ -679,6 +706,7 @@ impl Mac {
         let station = self.station.address();
         let sent = radio.send_urgent(&TxFrame {
             header: Header::management(Kind::Action, station, link.ap.bssid),
+            fourth: None,
             body: &[&frame.body()],
             rates: [link.ap.rates.basic; 3],
             channel: link.ap.channel,
@@ -690,10 +718,11 @@ impl Mac {
 
     /// Asks to send aggregates, and gives up on frames that do not come.
     fn poll_link(&mut self, host: &mut HostLink) {
+        let station = self.station.address();
         let Some(link) = &mut self.link else { return };
         if let Some(session) = &mut link.receiving {
             session.poll(&mut self.pool, self.now, |frame, seal| {
-                deliver(&mut link.port, frame, seal, host);
+                deliver(&mut link.port, frame, seal, station, host);
             });
         }
         if let Some(request) = link.ask_to_aggregate(self.now) {
@@ -725,7 +754,13 @@ impl Mac {
                         && request.transmitter == link.ap.bssid
                         && request.receiver == address
                     {
-                        link.skip(&request, Delivery { host, pool, now });
+                        let to = Delivery {
+                            station: address,
+                            host,
+                            pool,
+                            now,
+                        };
+                        link.skip(&request, to);
                     }
                     return;
                 }
@@ -733,8 +768,14 @@ impl Mac {
                     return;
                 };
                 if matches!(Kind::try_from(header.kind), Ok(Kind::Data | Kind::QosData)) {
+                    let to = Delivery {
+                        station: address,
+                        host,
+                        pool,
+                        now,
+                    };
                     if let Some(link) = link.as_mut()
-                        && link.receive(&header, frame, seal, address, Delivery { host, pool, now })
+                        && link.receive(&header, frame, seal, to)
                     {
                         data_frames += 1;
                         station.heard(now);

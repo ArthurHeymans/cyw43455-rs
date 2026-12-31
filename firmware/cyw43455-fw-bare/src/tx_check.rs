@@ -84,6 +84,7 @@ fn exchange(
         tx.send(
             &TxFrame {
                 header: Header::management(Kind::ProbeRequest, STATION, destination),
+                fourth: None,
                 body: &[ELEMENTS],
                 rates: [rate; 3],
                 channel: ap.channel,

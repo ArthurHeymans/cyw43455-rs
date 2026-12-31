@@ -3,7 +3,7 @@
 //!
 //! The host does the key exchange and installs the keys here.
 
-use crate::dot11::{self, EthernetHeader, Header, MacAddr, flags, is_group};
+use crate::dot11::{self, Data, EthernetHeader, Header, MacAddr, Role, flags, is_group};
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
@@ -185,6 +185,7 @@ pub enum Seal {
 /// The way data takes over a link. On a secured link nothing but the key exchange passes until
 /// there is a key.
 pub struct Port {
+    pub role: Role,
     secured: bool,
     pairwise: Option<Key>,
     group: [Option<Key>; 3],
@@ -194,8 +195,9 @@ pub struct Port {
 }
 
 impl Port {
-    pub fn new(secured: bool) -> Self {
+    pub fn new(secured: bool, role: Role) -> Self {
         Self {
+            role,
             secured,
             pairwise: None,
             group: [const { None }; 3],
@@ -255,21 +257,34 @@ impl Port {
         body: &'a mut [u8],
         seal: Seal,
     ) -> Option<(EthernetHeader, &'a [u8])> {
-        let (stream, body) = dot11::data_body(header, body)?;
+        let Data {
+            destination,
+            source,
+            stream,
+            body,
+        } = Data::parse(header, body)?;
         let sealed = header.flags & flags::PROTECTED != 0;
         let data = match (self.secured, sealed) {
             (true, true) => self.unwrap(header, stream, body, seal)?,
             (_, false) => &*body,
             (false, true) => return None,
         };
-        let (ethernet, payload) = dot11::to_ethernet(header, data)?;
-        let is_exchange = ethernet.kind == dot11::EAPOL;
+        let (kind, payload) = dot11::payload(data)?;
+        let is_exchange = kind == dot11::EAPOL;
         if self.secured && !sealed && (!is_exchange || is_group(header.receiver)) {
+            return None;
+        }
+        if !dot11::fits_role(header, kind, self.role) {
             return None;
         }
         if is_exchange {
             self.exchange_sealed = sealed;
         }
+        let ethernet = EthernetHeader {
+            destination,
+            source,
+            kind,
+        };
         Some((ethernet, payload))
     }
 
@@ -328,7 +343,7 @@ mod tests {
 
     #[test]
     fn never_repeats_a_frame_number() {
-        let mut port = Port::new(true);
+        let mut port = Port::new(true, Role::Station);
         let number = |port: &mut Port| match port.envelope(IP) {
             Some(Envelope::Sealed(header)) => Some(header[0]),
             _ => None,
@@ -347,7 +362,7 @@ mod tests {
     /// Message 3 of 4 again, after we installed the key: our answer to the first got lost.
     #[test]
     fn answers_the_key_exchange_as_it_came() {
-        let mut port = Port::new(true);
+        let mut port = Port::new(true, Role::Station);
         let open = |port: &mut Port, kind| {
             port.open(&FROM_AP, &mut plain(kind), Seal::Broken)
                 .is_some()
@@ -361,12 +376,15 @@ mod tests {
         assert!(open(&mut port, dot11::EAPOL));
         assert_eq!(port.envelope(dot11::EAPOL), Some(Envelope::Plain));
 
-        assert_eq!(Port::new(false).envelope(IP), Some(Envelope::Plain));
+        assert_eq!(
+            Port::new(false, Role::Station).envelope(IP),
+            Some(Envelope::Plain)
+        );
     }
 
     #[test]
     fn only_passes_new_frames_with_a_good_seal() {
-        let mut port = Port::new(true);
+        let mut port = Port::new(true, Role::Station);
         port.apply(&install());
         let header = Header {
             flags: FROM_AP.flags | flags::PROTECTED,

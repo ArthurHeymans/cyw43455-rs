@@ -5,7 +5,7 @@
 //! from stock at `wlc_txfifo` (`0x001A_D2F4`).
 
 use crate::aggregation::WINDOW;
-use crate::dot11::{Header, Kind, is_group};
+use crate::dot11::{Header, Kind, MacAddr, is_group};
 use crate::keys::MIC_LEN;
 use crate::rate::{Attempts, Coding, Rate, Series};
 use crate::scan::Channel;
@@ -228,6 +228,7 @@ pub const PAIRWISE_KEY_SLOT: u8 = 4;
 #[derive(Clone, Copy, Debug)]
 pub struct TxFrame<'a> {
     pub header: Header,
+    pub fourth: Option<MacAddr>,
     /// What follows the header, in pieces.
     pub body: &'a [&'a [u8]],
     pub rates: Series,
@@ -269,7 +270,8 @@ impl TxFrame<'_> {
     }
 
     fn header_len(&self) -> usize {
-        size_of::<Header>() + if self.qos.is_some() { 2 } else { 0 }
+        let fourth_len = self.fourth.map_or(0, |address| address.len());
+        size_of::<Header>() + fourth_len + if self.qos.is_some() { 2 } else { 0 }
     }
 
     fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
@@ -382,6 +384,7 @@ impl TxFrame<'_> {
             &D11AC_TX_PREFIX[..],
             tx_header.as_bytes(),
             header.as_bytes(),
+            self.fourth.as_ref().map_or(&[], |address| &address[..]),
             qos.as_ref().map_or(&[], |qos| &qos[..]),
         ]
         .iter()
@@ -426,6 +429,7 @@ mod tests {
             let body = [0; 128];
             let frame = TxFrame {
                 header: Header::management(kind, [2; 6], receiver),
+                fourth: None,
                 body: &[&body[..usize::from(air_len) - size_of::<Header>() - FCS_LEN]],
                 rates: [rate; 3],
                 channel: Channel::new(1).unwrap(),
@@ -468,6 +472,7 @@ mod tests {
             },
             body: &[&[0; 1694 - 26 - MIC_LEN - FCS_LEN]],
             rates: [rates.nth(7).unwrap(); 3],
+            fourth: None,
             channel: Channel::new(1).unwrap(),
             sealed: true,
             qos: Some(Qos {

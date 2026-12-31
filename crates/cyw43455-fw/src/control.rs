@@ -4,7 +4,7 @@
 //! the feature off. Settings that only tune behavior we do not have yet are accepted.
 
 use crate::bcdc::{Command, CommandError, Direction, Target};
-use crate::dot11::{Beacon, MacAddr};
+use crate::dot11::{Beacon, MacAddr, Role};
 use crate::event::EventCode;
 use crate::keys::KeyCommand;
 use crate::scan::{self, Channel, ScanCommand};
@@ -44,6 +44,7 @@ pub enum Request {
     /// The security element for the association request.
     SetSecurity(Vec<u8, 64>),
     ChangeKey(KeyCommand),
+    SetRole(Role),
     Join(JoinRequest),
     Leave,
 }
@@ -64,6 +65,7 @@ pub struct Control {
     key_management: [u8; 4],
     /// The ciphers in use (`wsec`). The host reads it back.
     ciphers: [u8; 4],
+    role: Role,
 }
 
 /// Copies `value` to the start of the answer.
@@ -83,6 +85,7 @@ impl Control {
             passive_dwell_ms: 110,
             key_management: [0; 4],
             ciphers: [0; 4],
+            role: Role::default(),
         }
     }
 
@@ -216,6 +219,7 @@ impl Control {
             }
             b"wpa_auth" => answer(out, &self.key_management),
             b"wsec" => answer(out, &self.ciphers),
+            b"4addr" => answer(out, &number(u32::from(self.role == Role::Bridge))),
             b"assoc_info" => {
                 let details = details()?;
                 let lens = [
@@ -270,6 +274,15 @@ impl Control {
             b"wsec_key" => KeyCommand::parse(argument)
                 .map(|key| Some(Request::ChangeKey(key)))
                 .ok_or(CommandError::Unsupported),
+            // Ours, for the patch in `tools/linux`. Stock has nothing like it.
+            b"4addr" => {
+                self.role = match argument.first_chunk() {
+                    Some([0, 0, 0, 0]) => Role::Station,
+                    Some(_) => Role::Bridge,
+                    None => return Err(CommandError::BufferTooShort),
+                };
+                Ok(Some(Request::SetRole(self.role)))
+            }
             b"join" => JoinRequest::parse(argument)
                 .map(|join| Some(Request::Join(join)))
                 .ok_or(CommandError::BadArgument),

@@ -26,6 +26,8 @@ pub enum Kind {
     Deauthentication = 0xC0,
     Action = 0xD0,
     Data = 0x08,
+    /// A data frame without data.
+    Null = 0x48,
     QosData = 0x88,
 }
 
@@ -44,6 +46,7 @@ impl TryFrom<u8> for Kind {
             0xC0 => Self::Deauthentication,
             0xD0 => Self::Action,
             0x08 => Self::Data,
+            0x48 => Self::Null,
             0x88 => Self::QosData,
             _ => return Err(()),
         })
@@ -61,7 +64,18 @@ pub mod flags {
     pub const ORDER: u8 = 1 << 7;
 }
 
-/// The part of the header every frame with three addresses has.
+/// Whose data goes over a link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Only our own.
+    #[default]
+    Station,
+    /// Also that of others behind us. Data frames then have a fourth address, because the sender
+    /// and the receiver on the air are not the ends. The access point must support this.
+    Bridge,
+}
+
+/// The part of the header every frame has that we handle.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
@@ -72,12 +86,22 @@ pub struct Header {
     pub duration: U16,
     pub receiver: MacAddr,
     pub transmitter: MacAddr,
-    /// The network for management frames, else the station at the other end.
+    /// The network for management frames, else the station at the other end. With four
+    /// addresses, the destination.
     pub third: MacAddr,
     pub sequence: U16,
 }
 
 impl Header {
+    /// An empty frame with four addresses. It tells the access point that we are a bridge. The
+    /// fourth address is ours.
+    pub fn bridge_greeting(station: MacAddr, access_point: MacAddr) -> Self {
+        Self {
+            flags: BOTH_WAYS,
+            ..Self::management(Kind::Null, station, access_point)
+        }
+    }
+
     /// A management frame to `access_point`, or to everyone.
     pub fn management(kind: Kind, station: MacAddr, access_point: MacAddr) -> Self {
         Self {
@@ -361,35 +385,52 @@ pub struct EthernetHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outgoing<'a> {
     pub header: Header,
+    /// The source, if it may be someone behind us.
+    pub fourth: Option<MacAddr>,
     /// Goes between the header and the payload.
     pub encapsulation: [u8; 8],
     pub payload: &'a [u8],
 }
 
 impl<'a> Outgoing<'a> {
-    /// Addresses a frame of `station` to the one it names, through `access_point`. `None` if it
-    /// is too short, not an Ethernet II frame, or from someone else: the access point does not
-    /// know others behind us.
-    pub fn from_ethernet(frame: &'a [u8], station: MacAddr, access_point: MacAddr) -> Option<Self> {
+    /// Addresses a frame to the one it names, through `access_point`. `None` if it is too short,
+    /// not an Ethernet II frame, or from someone other than `station` when we are no bridge.
+    pub fn from_ethernet(
+        frame: &'a [u8],
+        role: Role,
+        station: MacAddr,
+        access_point: MacAddr,
+    ) -> Option<Self> {
         /// Smaller values are lengths.
         const FIRST_TYPE: u16 = 0x600;
         let (ethernet, payload) = EthernetHeader::ref_from_prefix(frame).ok()?;
-        if u16::from_be_bytes(ethernet.kind) < FIRST_TYPE || ethernet.source != station {
+        // The key exchange is always between us and the access point.
+        let role = match ethernet.kind {
+            EAPOL => Role::Station,
+            _ => role,
+        };
+        let is_ours = ethernet.source == station;
+        if u16::from_be_bytes(ethernet.kind) < FIRST_TYPE || (role == Role::Station && !is_ours) {
             return None;
         }
         let mut encapsulation = [0; 8];
         encapsulation[..6].copy_from_slice(&SNAP);
         encapsulation[6..].copy_from_slice(&ethernet.kind);
+        let (flags, fourth) = match role {
+            Role::Station => (flags::TO_NETWORK, None),
+            Role::Bridge => (BOTH_WAYS, Some(ethernet.source)),
+        };
         Some(Self {
             header: Header {
                 kind: Kind::Data as u8,
-                flags: flags::TO_NETWORK,
+                flags,
                 duration: U16::ZERO,
                 receiver: access_point,
-                transmitter: ethernet.source,
+                transmitter: station,
                 third: ethernet.destination,
                 sequence: U16::ZERO,
             },
+            fourth,
             encapsulation,
             payload,
         })
@@ -419,41 +460,84 @@ impl BlockAckRequest {
     }
 }
 
-/// The body of a data frame from an access point: its QoS stream, if it has one, and what
-/// follows. `None` if it is something else, a fragment, or in a format we never agree to.
-pub fn data_body<'a>(header: &Header, body: &'a mut [u8]) -> Option<(Option<u8>, &'a mut [u8])> {
-    const DIRECTION: u8 = flags::TO_NETWORK | flags::FROM_NETWORK;
-    const FRAGMENT: u16 = 0xF;
-    /// Several Ethernet frames in one.
-    const AGGREGATE: u8 = 1 << 7;
-    let is_fragment =
-        header.flags & flags::MORE_FRAGMENTS != 0 || header.sequence.get() & FRAGMENT != 0;
-    if header.flags & DIRECTION != flags::FROM_NETWORK || is_fragment {
-        return None;
-    }
-    match Kind::try_from(header.kind).ok()? {
-        Kind::Data => Some((None, body)),
-        Kind::QosData => {
-            let (qos, body) = body.split_first_chunk_mut::<2>()?;
-            let is_plain = header.flags & flags::ORDER == 0 && qos[0] & AGGREGATE == 0;
-            is_plain.then_some((Some(qos[0] & 0xF), body))
+/// Marks a frame with four addresses.
+const BOTH_WAYS: u8 = flags::TO_NETWORK | flags::FROM_NETWORK;
+
+/// The QoS stream of a received data frame, if it has one. `body` is what follows `header`.
+pub fn qos_stream(header: &Header, body: &[u8]) -> Option<u8> {
+    let fourth_len = match header.flags & BOTH_WAYS {
+        BOTH_WAYS => size_of::<MacAddr>(),
+        _ => 0,
+    };
+    (header.kind == Kind::QosData as u8)
+        .then(|| body.get(fourth_len).map(|control| control & 0xF))
+        .flatten()
+}
+
+/// What a data frame from an access point carries.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Data<'a> {
+    pub destination: MacAddr,
+    pub source: MacAddr,
+    pub stream: Option<u8>,
+    /// Still encrypted, if the header says so.
+    pub body: &'a mut [u8],
+}
+
+impl<'a> Data<'a> {
+    /// `None` if this is something else, a fragment, or in a format we never agree to.
+    pub fn parse(header: &Header, body: &'a mut [u8]) -> Option<Self> {
+        const FRAGMENT: u16 = 0xF;
+        /// Several Ethernet frames in one.
+        const AGGREGATE: u8 = 1 << 7;
+        if header.flags & flags::MORE_FRAGMENTS != 0 || header.sequence.get() & FRAGMENT != 0 {
+            return None;
         }
-        _ => None,
+        let stream = qos_stream(header, body);
+        let (destination, source, body) = match header.flags & BOTH_WAYS {
+            flags::FROM_NETWORK => (header.receiver, header.third, body),
+            BOTH_WAYS => {
+                let (&mut source, body) = body.split_first_chunk_mut()?;
+                (header.third, source, body)
+            }
+            _ => return None,
+        };
+        let body = match Kind::try_from(header.kind).ok()? {
+            Kind::Data => body,
+            Kind::QosData => {
+                let (qos, body) = body.split_first_chunk_mut::<2>()?;
+                if header.flags & flags::ORDER != 0 || qos[0] & AGGREGATE != 0 {
+                    return None;
+                }
+                body
+            }
+            _ => return None,
+        };
+        Some(Self {
+            destination,
+            source,
+            stream,
+            body,
+        })
     }
 }
 
-/// Turns the unencrypted data of a frame from an access point into an Ethernet header and
-/// payload.
-pub fn to_ethernet<'a>(header: &Header, data: &'a [u8]) -> Option<(EthernetHeader, &'a [u8])> {
+/// Whether a data frame has the format that `role` calls for.
+///
+/// To a bridge, the access point sends frames for everyone twice: once for all its stations, and
+/// once for the bridge with four addresses.
+pub fn fits_role(header: &Header, kind: [u8; 2], role: Role) -> bool {
+    let has_four = header.flags & BOTH_WAYS == BOTH_WAYS;
+    match role {
+        Role::Station => !has_four,
+        Role::Bridge => has_four || !is_group(header.receiver) || kind == EAPOL,
+    }
+}
+
+/// Splits the unencrypted data of a frame into its Ethernet type and payload.
+pub fn payload(data: &[u8]) -> Option<([u8; 2], &[u8])> {
     let (kind, payload) = data.strip_prefix(&SNAP)?.split_first_chunk()?;
-    Some((
-        EthernetHeader {
-            destination: header.receiver,
-            source: header.third,
-            kind: *kind,
-        },
-        payload,
-    ))
+    Some((*kind, payload))
 }
 
 #[cfg(test)]
@@ -493,32 +577,71 @@ mod tests {
     /// The way out and back changes nothing but the direction.
     #[test]
     fn carries_ethernet_frames() {
-        let ethernet = [&FAR[..], &STATION, &[0x08, 0x06], b"payload"].concat();
-        let sent = Outgoing::from_ethernet(&ethernet, STATION, AP).unwrap();
-        assert_eq!((sent.header.receiver, sent.header.third), (AP, FAR));
-        assert_eq!(sent.encapsulation, [0xAA, 0xAA, 3, 0, 0, 0, 0x08, 0x06]);
-
-        let mut body = [&sent.encapsulation[..], sent.payload].concat();
-        let answer = Header {
-            flags: flags::FROM_NETWORK,
-            receiver: STATION,
-            transmitter: AP,
-            third: FAR,
-            ..sent.header
+        const BEHIND: MacAddr = [2, 0, 0, 0, 0, 9];
+        const ARP: [u8; 2] = [0x08, 0x06];
+        let ethernet =
+            |source: MacAddr, kind: [u8; 2]| [&FAR[..], &source, &kind, b"payload"].concat();
+        let send = |source: MacAddr, kind: [u8; 2], role| {
+            let frame = ethernet(source, kind);
+            Outgoing::from_ethernet(&frame, role, STATION, AP)
+                .map(|sent| (sent.header, sent.fourth, sent.encapsulation))
         };
-        let (header, payload) = to_ethernet(&answer, &body).unwrap();
-        assert_eq!((header.destination, header.source), (STATION, FAR));
-        assert_eq!((header.kind, payload), ([0x08, 0x06], &b"payload"[..]));
-
-        let fragment = Header {
-            sequence: U16::new(1),
-            ..answer
-        };
-        assert_eq!(data_body(&fragment, &mut body), None);
-        assert_eq!(data_body(&sent.header, &mut body), None);
+        assert_eq!(send(BEHIND, ARP, Role::Station), None);
+        assert_eq!(send(BEHIND, EAPOL, Role::Bridge), None);
         assert_eq!(
-            data_body(&answer, &mut body.clone()),
-            Some((None, &mut body[..]))
+            send(STATION, EAPOL, Role::Bridge),
+            send(STATION, EAPOL, Role::Station)
         );
+
+        for (source, role) in [(STATION, Role::Station), (BEHIND, Role::Bridge)] {
+            let (header, fourth, encapsulation) = send(source, ARP, role).unwrap();
+            assert_eq!(encapsulation, [0xAA, 0xAA, 3, 0, 0, 0, 0x08, 0x06]);
+            assert_eq!((header.receiver, header.transmitter), (AP, STATION));
+            assert_eq!((header.third, fourth.unwrap_or(STATION)), (FAR, source));
+
+            let answer = Header {
+                flags: fourth.map_or(flags::FROM_NETWORK, |_| BOTH_WAYS),
+                receiver: STATION,
+                transmitter: AP,
+                third: fourth.map_or(FAR, |_| BEHIND),
+                ..header
+            };
+            let mut body = [fourth.map_or(&[][..], |_| &FAR), b"rest"].concat();
+            let expected = Data {
+                destination: source,
+                source: FAR,
+                stream: None,
+                body: &mut b"rest".to_vec(),
+            };
+            assert_eq!(Data::parse(&answer, &mut body), Some(expected));
+            assert!(fits_role(&answer, ARP, role));
+
+            let fragment = Header {
+                sequence: U16::new(1),
+                ..answer
+            };
+            assert_eq!(Data::parse(&fragment, &mut body), None);
+        }
+    }
+
+    /// The access point sends a bridge its own copy of frames for everyone.
+    #[test]
+    fn a_bridge_gets_group_frames_once() {
+        let for_everyone = Header {
+            flags: flags::FROM_NETWORK,
+            receiver: BROADCAST,
+            third: FAR,
+            ..Header::management(Kind::Data, STATION, AP)
+        };
+        assert!(fits_role(&for_everyone, [0x08, 0x06], Role::Station));
+        assert!(!fits_role(&for_everyone, [0x08, 0x06], Role::Bridge));
+        let own_copy = Header {
+            flags: BOTH_WAYS,
+            receiver: STATION,
+            third: BROADCAST,
+            ..for_everyone
+        };
+        assert!(fits_role(&own_copy, [0x08, 0x06], Role::Bridge));
+        assert!(!fits_role(&own_copy, [0x08, 0x06], Role::Station));
     }
 }

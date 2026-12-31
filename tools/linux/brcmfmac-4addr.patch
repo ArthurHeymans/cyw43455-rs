@@ -1,0 +1,69 @@
+brcmfmac: let a station use four addresses
+
+A station in a bridge needs data frames with four addresses, so that it can
+send and receive for others. Offer this if the firmware has the variable
+"4addr". Stock firmware does not.
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index a172e8f..5f111ee 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -1429,6 +1429,15 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
+ 		brcmf_dbg(INFO, "IF Type = %s\n", brcmf_is_ibssmode(vif) ?
+ 			  "Adhoc" : "Infra");
+ 	}
++	if (type == NL80211_IFTYPE_STATION && params &&
++	    params->use_4addr >= 0 &&
++	    brcmf_feat_is_enabled(ifp, BRCMF_FEAT_4ADDR)) {
++		err = brcmf_fil_iovar_int_set(ifp, "4addr", params->use_4addr);
++		if (err) {
++			bphy_err(drvr, "4addr error (%d)\n", err);
++			goto done;
++		}
++	}
+ 	ndev->ieee80211_ptr->iftype = type;
+ 
+ 	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
+@@ -8066,6 +8075,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 			WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_TDLS))
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_TDLS;
++	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_4ADDR))
++		wiphy->flags |= WIPHY_FLAG_4ADDR_STATION;
+ 	if (!ifp->drvr->settings->roamoff)
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_FWSUP)) {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+index 3f6f7cb..5bbd8dd 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -346,6 +346,7 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ 
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_FWSUP, "sup_wpa");
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_SCAN_V2, "scan_ver");
++	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_4ADDR, "4addr");
+ 
+ 	brcmf_feat_wlc_version_overrides(drvr);
+ 	brcmf_feat_firmware_overrides(drvr);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
+index 31f8695..5bb16a1 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
+@@ -32,6 +32,7 @@
+  * DUMP_OBSS: Firmware has capable to dump obss info to support ACS
+  * SCAN_V2: Version 2 scan params
+  * SAE_EXT: SAE authentication handled by user-space supplicant
++ * 4ADDR: Data frames with four addresses, for a station in a bridge.
+  */
+ #define BRCMF_FEAT_LIST \
+ 	BRCMF_FEAT_DEF(MBSS) \
+@@ -59,7 +60,8 @@
+ 	BRCMF_FEAT_DEF(SCAN_V2) \
+ 	BRCMF_FEAT_DEF(PMKID_V2) \
+ 	BRCMF_FEAT_DEF(PMKID_V3) \
+-	BRCMF_FEAT_DEF(SAE_EXT)
++	BRCMF_FEAT_DEF(SAE_EXT) \
++	BRCMF_FEAT_DEF(4ADDR)
+ 
+ /*
+  * Quirks:
