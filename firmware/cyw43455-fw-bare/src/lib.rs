@@ -16,6 +16,7 @@ pub mod mmio;
 pub mod mpu;
 pub mod phy;
 pub mod phy_setup;
+pub mod phy_setup_5g;
 pub mod phy_tables;
 pub mod pmu;
 pub mod radio;

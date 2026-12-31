@@ -5,6 +5,7 @@ use crate::d11::{D11Core, Phy, PhyReg, RadioId, RadioReg, Suspended, TxFilterCod
 use crate::d11_queue::RxQueue;
 use crate::dma64::STATUS_LEN;
 use crate::phy_setup::{self, Op};
+use crate::phy_setup_5g;
 use crate::phy_tables;
 use crate::report;
 use cyw43455_fw::d11_report::{
@@ -12,7 +13,7 @@ use cyw43455_fw::d11_report::{
     RxReport,
 };
 use cyw43455_fw::dot11::{self, Beacon, Management};
-use cyw43455_fw::scan::Channel;
+use cyw43455_fw::scan::{Band, Channel};
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
 
@@ -327,6 +328,7 @@ fn init_acphy_2g(phy: &mut Phy<'_>) -> Result<([u32; 3], TxFilterCodes), PhyErro
         phy.mod_phy(r721, 0x0001, 0x0001);
     }
     phy.apply_batch(&phy_tables::BATCH_ACPHY_CORE_B);
+    write_switch_control(phy);
     phy.write_table_zero(3, 256, 32);
     phy.write_table_zero(4, 256, 8);
     phy.write_table_zero(0x5D, 128, 8);
@@ -751,22 +753,62 @@ fn vco_cal(phy: &mut Phy<'_>) {
     }
 }
 
-/// Tunes Radio 20691 + AC-PHY rev 20 to a 2.4 GHz 20 MHz channel (`0x1D1938` + `0x1DC38C`).
-fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, u16), PhyError> {
-    let entry = phy_tables::RADIO20691_2G_CHANNELS
-        .iter()
-        .find(|e| e.ch == ch)
-        .ok_or(PhyError::UnknownChannel)?;
+/// Tells the PHY which lines to drive for each state of the front end. This board only has a
+/// transmit/receive switch at 5 GHz, on lines 4 and 5 (`swctrlmap_5g` in its NVRAM).
+fn write_switch_control(phy: &mut Phy<'_>) {
+    const SWITCH_CONTROL: u16 = 0x0A;
+    /// Block of 32 states, the states in it, and the lines for these.
+    const ROWS: [(&[u16], &[u16], u16); 3] = [
+        (&[0x00, 0x20, 0x40, 0x60], &[0x12, 0x13], 1 << 5),
+        (&[0x00, 0x20, 0x40, 0x60], &[0x19], 1 << 4),
+        (
+            &[0xC0, 0xE0],
+            &[0x0, 0x1, 0x4, 0x5, 0x8, 0x9, 0xC, 0xD],
+            1 << 0,
+        ),
+    ];
+    phy.write_table_zero(SWITCH_CONTROL, 256, 16);
+    for (blocks, states, lines) in ROWS {
+        for block in blocks {
+            for state in states {
+                phy.write_table_u16(SWITCH_CONTROL, block + state, &[lines]);
+            }
+        }
+    }
+}
 
-    // Band select 2.4 GHz (FUN_001D_EC9C: phy[0x003] bit 8 = 0).
+/// Frequency in MHz, and the registers of the synthesizer.
+fn synthesizer_values(channel: Channel) -> Option<(u16, [u16; 18])> {
+    let number = channel.number();
+    match channel.band() {
+        Band::Ghz2 => phy_tables::RADIO20691_2G_CHANNELS
+            .iter()
+            .find(|entry| entry.ch == number)
+            .map(|entry| (entry.freq_mhz, entry.vals)),
+        Band::Ghz5 => phy_setup_5g::CHANNELS_5G
+            .iter()
+            .find(|entry| entry.0 == number)
+            .map(|&(_, freq_mhz, values)| (freq_mhz, values)),
+    }
+}
+
+/// Tunes Radio 20691 + AC-PHY rev 20 to a 20 MHz channel (`0x1D1938` + `0x1DC38C`).
+fn tune_channel(
+    phy: &mut Phy<'_>,
+    channel: Channel,
+    band_reset: bool,
+) -> Result<(u16, u16), PhyError> {
+    let (freq_mhz, values) = synthesizer_values(channel).ok_or(PhyError::UnknownChannel)?;
+    let pick = |ghz2: u16, ghz5: u16| match channel.band() {
+        Band::Ghz2 => ghz2,
+        Band::Ghz5 => ghz5,
+    };
+
+    // Band select (FUN_001D_EC9C).
     if let Ok(r03) = PhyReg::try_from(0x003) {
-        phy.mod_phy(r03, 0x0100, 0x0000);
+        phy.mod_phy(r03, 0x0100, pick(0x0000, 0x0100));
     }
 
-    // Save radio 0xC3 bits [5:4] for 2.4 GHz.
-    let saved_c3 = RadioReg::try_from(0xC3)
-        .map(|r| phy.read_radio(r))
-        .unwrap_or(0);
     if let Ok(rc3) = RadioReg::try_from(0xC3) {
         phy.mod_radio(rc3, 0x0030, 0x0000);
     }
@@ -780,10 +822,13 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     if let Ok(r2a) = RadioReg::try_from(0x2A) {
         phy.mod_radio(r2a, 0x0F00, 0x0F00);
     }
-    // 2.4 GHz PLL charge pump / loop filter setup (FUN_001D_03A8 -> 0x1FD012).
-    phy.apply_batch(&phy_tables::BATCH_2G_PLL_CFG);
+    // PLL charge pump / loop filter setup (FUN_001D_03A8 -> 0x1FD012).
+    phy.apply_batch(match channel.band() {
+        Band::Ghz2 => &phy_tables::BATCH_2G_PLL_CFG,
+        Band::Ghz5 => &phy_tables::BATCH_5G_PLL_CFG,
+    });
 
-    // Exact Radio 20691 PLL register order from FUN_001D_1938 (entry.vals[i] == param_2[i+2]).
+    // Exact Radio 20691 PLL register order from FUN_001D_1938 (values[i] == param_2[i+2]).
     const PLL_WRITE_ORDER: [(u16, usize); 18] = [
         (0x2C, 0),
         (0x36, 1),
@@ -806,7 +851,7 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     ];
     for &(reg, idx) in &PLL_WRITE_ORDER {
         if let Ok(rr) = RadioReg::try_from(reg) {
-            phy.write_radio(rr, entry.vals[idx]);
+            phy.write_radio(rr, values[idx]);
         }
     }
     if let Ok(r26) = RadioReg::try_from(0x26) {
@@ -822,21 +867,25 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
             break;
         }
     }
-    // Post-tune 2.4 GHz RX path setup (FUN_001D_03E8 + FUN_001D_2B74 20MHz).
+    // Post-tune RX path setup (FUN_001D_03E8 + FUN_001D_2B74 20MHz).
     phy.apply_batch(&phy_tables::BATCH_RX_POST_A);
-    phy.apply_batch(&phy_tables::BATCH_RX_POST_2G);
+    phy.apply_batch(match channel.band() {
+        Band::Ghz2 => &phy_tables::BATCH_RX_POST_2G,
+        Band::Ghz5 => &phy_tables::BATCH_RX_POST_5G,
+    });
     if let Ok(rab) = RadioReg::try_from(0xAB) {
         // Clock code 3: this board sets bit 0 of its bandwidth options (`0x001D_2B74`).
-        phy.mod_radio(rab, 0x000E, 0x0006);
+        phy.mod_radio(rab, 0x000E, pick(0x0006, 0x0008));
     }
 
     if let Ok(rc3) = RadioReg::try_from(0xC3) {
-        phy.mod_radio(rc3, 0x0030, saved_c3 & 0x0030);
+        phy.mod_radio(rc3, 0x0038, pick(0x0038, 0x0000));
     }
 
     // AC-PHY channel-dependent frequency/resampler regs (FUN_001D_2A80 + 0x1CF626 + 0x1CF65A).
-    let freq = entry.freq_mhz as u32;
-    let cfo = ((3u64 * freq as u64) << 24) / 3840u64;
+    let freq = u32::from(freq_mhz);
+    // At 5 GHz the reference is 2.25 times as fast.
+    let cfo = ((3u64 * freq as u64) << 24) / u64::from(pick(3840, 8640));
     if let (Ok(r1a6), Ok(r1a7), Ok(r601)) = (
         PhyReg::try_from(0x1A6),
         PhyReg::try_from(0x1A7),
@@ -852,7 +901,7 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
     }
     for reg in [0x31Cu16, 0x31D, 0x31E, 0x31F] {
         if let Ok(r) = PhyReg::try_from(reg) {
-            phy.write_phy(r, 0x00FF);
+            phy.write_phy(r, pick(0x00FF, 0x00BF));
         }
     }
     if let (Ok(r164), Ok(r30f), Ok(r600), Ok(r19e), Ok(r40a), Ok(r03)) = (
@@ -884,7 +933,7 @@ fn tune_2g_channel(phy: &mut Phy<'_>, ch: u8, band_reset: bool) -> Result<(u16, 
         .find(|status| status & 0x0100 != 0)
         .ok_or(PhyError::PllUnlocked)?;
     phy.delay_us(120);
-    Ok((entry.freq_mhz, status))
+    Ok((freq_mhz, status))
 }
 
 /// Brings up the PHY and radio for 2.4 GHz. Returns the raw RC calibration results.
@@ -895,15 +944,38 @@ pub fn init(core: &mut D11Core<Suspended>) -> Result<[u32; 3], PhyError> {
     Ok(rc_cal)
 }
 
-/// Completes the channel setup with what stock was seen to write.
-fn apply_recorded_setup(phy: &mut Phy<'_>) {
-    for op in phy_setup::SETUP_2G_HT20 {
+/// Table with the gain settings of the transmit power steps.
+const TRANSMIT_GAIN: u16 = 0x20;
+/// Table with the power offsets of the modulations.
+const POWER_OFFSETS: u16 = 0x21;
+
+fn write_registers(phy: &mut Phy<'_>, ops: &[Op]) {
+    for op in ops {
         match *op {
             Op::Phy(reg, value) => phy.write_phy(reg, value),
             Op::Radio(reg, value) => phy.write_radio(reg, value),
         }
     }
-    const TRANSMIT_GAIN: u16 = 0x20;
+}
+
+/// Changes what [`apply_recorded_setup`] left into what a 5 GHz channel needs.
+fn apply_recorded_setup_5g(phy: &mut Phy<'_>) {
+    write_registers(phy, phy_setup_5g::SETUP_5G_HT20);
+    for (step, &[first, second, third]) in (0..).zip(&phy_setup_5g::TRANSMIT_GAINS_5G) {
+        phy.write_table_u48(TRANSMIT_GAIN, step, first, second, third);
+    }
+    for &(table, offset, values) in phy_setup_5g::TABLES_5G {
+        phy.write_table_u16(table, offset, values);
+    }
+    for &(offset, values) in phy_setup_5g::POWER_OFFSETS_5G {
+        phy.write_table_u32(POWER_OFFSETS, offset, values);
+    }
+    reset_baseband(phy);
+}
+
+/// Completes the channel setup with what stock was seen to write.
+fn apply_recorded_setup(phy: &mut Phy<'_>) {
+    write_registers(phy, phy_setup::SETUP_2G_HT20);
     for (step, &[first, second]) in (0..).zip(&phy_setup::TRANSMIT_GAINS) {
         phy.write_table_u48(
             TRANSMIT_GAIN,
@@ -913,8 +985,6 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
             phy_setup::TRANSMIT_GAIN_LAST_WORD,
         );
     }
-    // Power offsets of the modulations.
-    const POWER_OFFSETS: u16 = 0x21;
     phy.write_table_zero(POWER_OFFSETS, 24, 32);
     phy.write_table_u32(POWER_OFFSETS, 17, &[2]);
     for &(table, offset, values) in phy_setup::RECEIVE_TABLES_2G
@@ -926,9 +996,13 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
 }
 
 /// Matches the baseband clock to the channel (`0x001D_2954`).
-fn set_resampler(phy: &mut Phy<'_>, freq_mhz: u16) {
+fn set_resampler(phy: &mut Phy<'_>, band: Band, freq_mhz: u16) {
+    let clock: u64 = match band {
+        Band::Ghz2 => 2560,
+        Band::Ghz5 => 6480,
+    };
     let divisor = 3 * u64::from(freq_mhz);
-    let ratio = ((2560 << 24) + divisor / 2) / divisor;
+    let ratio = ((clock << 24) + divisor / 2) / divisor;
     for (high, low) in [(0x602, 0x603), (0x606, 0x607)] {
         phy.write_phy(PhyReg::new(low), ratio as u16);
         phy.write_phy(PhyReg::new(high), (ratio >> 16) as u16);
@@ -937,10 +1011,13 @@ fn set_resampler(phy: &mut Phy<'_>, freq_mhz: u16) {
 
 /// Tunes to a 20 MHz channel.
 pub fn tune(phy: &mut Phy<'_>, channel: Channel) -> Result<(), PhyError> {
-    let (freq_mhz, _) = tune_2g_channel(phy, channel.number(), true)?;
+    let (freq_mhz, _) = tune_channel(phy, channel, true)?;
     apply_recorded_setup(phy);
-    set_resampler(phy, freq_mhz);
-    calibrate_rx_dc_offset(phy);
+    if channel.band() == Band::Ghz5 {
+        apply_recorded_setup_5g(phy);
+    }
+    set_resampler(phy, channel.band(), freq_mhz);
+    calibrate_rx_dc_offset(phy, channel.band());
     Ok(())
 }
 
@@ -972,18 +1049,18 @@ pub fn capture_rx_and_report(
     let mut ctrl_frames = 0u32;
     let mut fcs_ok_frames = 0u32;
 
-    for (ci, &ch) in [1u8, 6, 11].iter().enumerate() {
+    for (ci, channel) in [1, 6, 11].into_iter().filter_map(Channel::new).enumerate() {
         let (freq_mhz, pll_st) = {
             let mut phy = core.phy();
-            tune_2g_channel(&mut phy, ch, ci == 0).map_err(|e| fail_rx(&mut rep, 0xE203, e))?
+            tune_channel(&mut phy, channel, ci == 0).map_err(|e| fail_rx(&mut rep, 0xE203, e))?
         };
         rep.pll_ch[ci] = U32::new(pll_st as u32);
-        rep.channel_tuned = U32::new(ch as u32);
+        rep.channel_tuned = U32::new(channel.number().into());
         rep.freq_mhz = U32::new(freq_mhz as u32);
         rep.radio_pll_status = U32::new(pll_st as u32);
 
         // Set M_CURCHANNEL (0x00A0) = 2.4 GHz, 20 MHz, channel `ch`.
-        core.write_shm16_checked(SHM_CURRENT_CHANNEL, 0x1000 | u16::from(ch));
+        core.write_shm16_checked(SHM_CURRENT_CHANNEL, channel.chanspec());
         let rx_core = core.enable_rx();
         rep.tsf_0 = U32::new(rx_core.tsf_low());
 
@@ -1019,7 +1096,7 @@ pub fn capture_rx_and_report(
                     return;
                 };
                 if let Some(Management::Beacon(beacon)) = Management::parse(&header, body) {
-                    heard = heard.or_else(|| HeardAp::from_beacon(ch, &beacon));
+                    heard = heard.or_else(|| HeardAp::from_beacon(channel.number(), &beacon));
                     beacon_frames = beacon_frames.wrapping_add(1);
                     if rep.sample_bcn_len.get() == 0 {
                         rep.sample_bcn = copy;
@@ -1096,10 +1173,15 @@ fn reset_baseband(phy: &mut Phy<'_>) {
     phy.delay_us(2);
 }
 
-/// Connects or isolates the 2.4 GHz receive path (`0x001D_8490`).
-fn set_rx_isolated(phy: &mut Phy<'_>, isolated: bool) {
+/// Connects or isolates the receive path (`0x001D_8490`).
+fn set_rx_isolated(phy: &mut Phy<'_>, band: Band, isolated: bool) {
     let pick = |on: u16, off: u16| if isolated { on } else { off };
-    phy.mod_phy(PhyReg::new(0x140), 0x0007, pick(0x0004, 0x0007));
+    // Bit 0 looks for 802.11b, which only exists at 2.4 GHz.
+    let detectors = match band {
+        Band::Ghz2 => 0x0007,
+        Band::Ghz5 => 0x0006,
+    };
+    phy.mod_phy(PhyReg::new(0x140), 0x0007, pick(0x0004, detectors));
     for reg in [0x2ED, 0x2F1, 0x2F5, 0x2F9].map(PhyReg::new) {
         phy.mod_phy(reg, 0x0010, pick(0x0000, 0x0010));
     }
@@ -1107,9 +1189,7 @@ fn set_rx_isolated(phy: &mut Phy<'_>, isolated: bool) {
 }
 
 /// Nulls the receiver's DC offset with its input disconnected (`0x001D_851C`, `0x001C_F1E8`).
-fn calibrate_rx_dc_offset(phy: &mut Phy<'_>) {
-    const INPUT_A: RadioReg = RadioReg::new(0xC4);
-    const INPUT_B: RadioReg = RadioReg::new(0xBA);
+fn calibrate_rx_dc_offset(phy: &mut Phy<'_>, band: Band) {
     const RX_GAIN: RadioReg = RadioReg::new(0xCC);
     const RX_OVERRIDE: PhyReg = PhyReg::new(0x402);
     const CLASSIFIER: PhyReg = PhyReg::new(0x16A);
@@ -1134,19 +1214,31 @@ fn calibrate_rx_dc_offset(phy: &mut Phy<'_>) {
         phy.mod_phy(OFFSET, 0x7E7E, field(i) << 1 | field(q) << 9);
     }
 
+    // What disconnects the input: register, bits, their values.
+    let input: [(RadioReg, u16, u16); 2] = match band {
+        Band::Ghz2 => [
+            (RadioReg::new(0xC4), 0x0003, 0x0003),
+            (RadioReg::new(0xBA), 0x0003, 0x0002),
+        ],
+        Band::Ghz5 => [
+            (RadioReg::new(0xB9), 0x0011, 0x0011),
+            (RadioReg::new(0xAF), 0x8001, 0x8000),
+        ],
+    };
     let cck_hold = phy.read_phy(CCK_HOLD);
-    set_rx_isolated(phy, true);
+    set_rx_isolated(phy, band, true);
     phy.write_phy(CCK_HOLD, 0);
     reset_baseband(phy);
 
-    let input_a = phy.read_radio(INPUT_A) & 1;
-    let input_b = phy.read_radio(INPUT_B) & 1;
+    // Bit 1 of the 2.4 GHz registers enables the override and is always cleared afterwards.
+    let connected = input.map(|(reg, _, _)| phy.read_radio(reg) & !0x0002);
     let rx_gain = phy.read_radio(RX_GAIN);
     let classifier = phy.read_phy(CLASSIFIER);
     let fifo_control = phy.read_phy(FIFO_CONTROL);
 
-    phy.mod_radio(INPUT_A, 0x0003, 0x0003);
-    phy.mod_radio(INPUT_B, 0x0003, 0x0002);
+    for (reg, bits, disconnected) in input {
+        phy.mod_radio(reg, bits, disconnected);
+    }
     phy.mod_phy(RX_OVERRIDE, 0x8000, 0x0000);
     phy.mod_radio(RX_GAIN, 0x007E, 0x0002);
     phy.delay_us(1);
@@ -1168,13 +1260,14 @@ fn calibrate_rx_dc_offset(phy: &mut Phy<'_>) {
 
     phy.mod_phy(FIFO_CONTROL, 0x0040, fifo_control);
     phy.mod_radio(RX_GAIN, 0x007E, rx_gain);
-    phy.mod_radio(INPUT_A, 0x0003, input_a);
-    phy.mod_radio(INPUT_B, 0x0003, input_b);
+    for ((reg, bits, _), connected) in input.into_iter().zip(connected) {
+        phy.mod_radio(reg, bits, connected);
+    }
     phy.delay_us(2);
     phy.write_phy(CLASSIFIER, classifier & 0xBFFF);
     phy.mod_phy(RX_OVERRIDE, 0x8000, 0x8000);
     restart_classifier(phy);
-    set_rx_isolated(phy, false);
+    set_rx_isolated(phy, band, false);
     phy.write_phy(CCK_HOLD, cck_hold);
     restart_classifier(phy);
 }

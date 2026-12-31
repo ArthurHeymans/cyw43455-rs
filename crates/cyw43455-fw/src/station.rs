@@ -58,7 +58,7 @@ impl JoinRequest {
             ssid: Vec::from_slice(ssid).ok()?,
             bssid: Some(params.bssid).filter(|bssid| !is_group(*bssid)),
             channels: if count == 0 {
-                ChannelSet::ALL
+                ChannelSet::all()
             } else {
                 channels
             },

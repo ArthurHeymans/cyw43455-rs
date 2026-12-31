@@ -17,11 +17,11 @@ pub enum Op {
     Radio(RadioReg, u16),
 }
 
-const fn phy(reg: u16, value: u16) -> Op {
+pub const fn phy(reg: u16, value: u16) -> Op {
     Op::Phy(PhyReg::new(reg), value)
 }
 
-const fn radio(reg: u16, value: u16) -> Op {
+pub const fn radio(reg: u16, value: u16) -> Op {
     Op::Radio(RadioReg::new(reg), value)
 }
 
@@ -118,6 +118,11 @@ pub static SETUP_2G_HT20: &[Op] = &[
     phy(0x261, 0x0014), phy(0x262, 0x0190), phy(0x1A5, 0x0004), phy(0x16C, 0x0000),
     phy(0x393, 0x0000), phy(0x394, 0x000B), phy(0xC35, 0x027A), phy(0xC36, 0x0102),
     phy(0x3C1, 0x0010), radio(0x064, 0x7800),
+    // What 5 GHz channels need different, and nothing else sets back.
+    phy(0x176, 0x0016), phy(0x1F5, 0x0080), phy(0xC00, 0x0106), radio(0x046, 0x0000),
+    radio(0x047, 0x0593), radio(0x048, 0x2573), radio(0x049, 0x0360), radio(0x04A, 0x0044),
+    radio(0x04B, 0x044A), radio(0x057, 0x0000), radio(0x061, 0x0000), radio(0x0B0, 0x4200),
+    radio(0x0C1, 0x0610),
 ];
 
 /// PHY table entries for receiving that stock writes and we leave different: table, first

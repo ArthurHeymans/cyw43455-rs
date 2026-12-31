@@ -4,31 +4,54 @@ use crate::dot11::{Beacon, MacAddr};
 use zerocopy::little_endian::{I16, U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// A 2.4 GHz channel, 1 to 13.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    Ghz2,
+    Ghz5,
+}
+
+/// A 20 MHz channel, by its number. No number exists in both bands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel(u8);
 
+/// Every channel we know: first of a row, last, and the step between them.
+const ROWS: [(u8, u8, usize); 4] = [(1, 13, 1), (36, 64, 4), (100, 144, 4), (149, 165, 4)];
+
 impl Channel {
-    pub const MAX: u8 = 13;
     pub const FIRST: Self = Self(1);
 
-    pub const fn new(number: u8) -> Option<Self> {
-        match number {
-            1..=Self::MAX => Some(Self(number)),
-            _ => None,
-        }
+    pub fn all() -> impl Iterator<Item = Self> + Clone {
+        ROWS.into_iter()
+            .flat_map(|(first, last, step)| (first..=last).step_by(step))
+            .map(Self)
+    }
+
+    pub fn new(number: u8) -> Option<Self> {
+        Self::all().find(|channel| channel.0 == number)
     }
 
     pub const fn number(self) -> u8 {
         self.0
     }
 
-    /// The channel at 20 MHz, as the host and the microcode encode it.
-    pub const fn chanspec(self) -> u16 {
-        0x1000 | self.0 as u16
+    pub const fn band(self) -> Band {
+        match self.0 {
+            0..=14 => Band::Ghz2,
+            _ => Band::Ghz5,
+        }
     }
 
-    /// `None` for other bands and wider channels.
+    /// The channel at 20 MHz, as the host and the microcode encode it.
+    pub const fn chanspec(self) -> u16 {
+        const WIDTH_20_MHZ: u16 = 0x1000;
+        let band = match self.band() {
+            Band::Ghz2 => 0,
+            Band::Ghz5 => 0xC000,
+        };
+        band | WIDTH_20_MHZ | self.0 as u16
+    }
+
+    /// `None` for wider channels.
     pub fn from_chanspec(chanspec: u16) -> Option<Self> {
         let [number, _] = chanspec.to_le_bytes();
         Self::new(number).filter(|channel| channel.chanspec() == chanspec)
@@ -37,19 +60,28 @@ impl Channel {
 
 /// Channels still to visit, lowest first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChannelSet(u16);
+pub struct ChannelSet {
+    /// One bit for each of [`Channel::all`].
+    bits: u64,
+}
 
 impl ChannelSet {
     /// Every channel this firmware can receive on.
-    pub const ALL: Self = Self(((1 << Channel::MAX) - 1) << 1);
+    pub fn all() -> Self {
+        let mut set = Self::default();
+        Channel::all().for_each(|channel| set.insert(channel));
+        set
+    }
 
     pub fn insert(&mut self, channel: Channel) {
-        self.0 |= 1 << channel.0;
+        if let Some(index) = Channel::all().position(|other| other == channel) {
+            self.bits |= 1 << index;
+        }
     }
 
     pub fn pop(&mut self) -> Option<Channel> {
-        let channel = Channel::new(self.0.trailing_zeros() as u8)?;
-        self.0 &= !(1 << channel.0);
+        let channel = Channel::all().nth(self.bits.trailing_zeros() as usize)?;
+        self.bits &= self.bits - 1;
         Some(channel)
     }
 }
@@ -111,7 +143,7 @@ impl ScanCommand {
             <[U16]>::ref_from_prefix_with_elems(rest, usize::from(params.channel_count.get()))
                 .ok()?;
         let mut channels = ChannelSet::default();
-        // Channels of other bands are skipped: we do not offer them, but the host may ask.
+        // Others are skipped: we do not offer them, but the host may ask.
         listed
             .iter()
             .filter_map(|chanspec| Channel::from_chanspec(chanspec.get()))
@@ -119,7 +151,7 @@ impl ScanCommand {
         Some(Self::Start(ScanRequest {
             sync_id: params.sync_id.get(),
             channels: if listed.is_empty() {
-                ChannelSet::ALL
+                ChannelSet::all()
             } else {
                 channels
             },

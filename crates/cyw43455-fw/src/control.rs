@@ -127,6 +127,7 @@ impl Control {
 
         /// Selects the 802.11ac chanspec format.
         const INTERFACE_VERSION: u32 = 2;
+        const BAND_5G: u32 = 1;
         const BAND_2G: u32 = 2;
 
         match number {
@@ -154,7 +155,7 @@ impl Control {
                     .map(|_| ())
                     .ok_or(CommandError::BufferTooShort)
             }
-            GET_BANDS => answer(out, [1, BAND_2G].map(U32::new).as_bytes()),
+            GET_BANDS => answer(out, [2, BAND_5G, BAND_2G].map(U32::new).as_bytes()),
             _ => Err(CommandError::Unsupported),
         }
     }
@@ -199,13 +200,13 @@ impl Control {
             b"bw_cap" => answer(out, &number(WIDTH_20_MHZ)),
             b"rxchain" => answer(out, &number(1)),
             b"chanspecs" => {
-                let channels = (1..=Channel::MAX).filter_map(Channel::new);
+                let channels = Channel::all();
                 let (count, list) = out
                     .split_first_chunk_mut::<4>()
                     .ok_or(CommandError::BufferTooShort)?;
                 *count = number(channels.clone().count() as u32);
                 let entries = list.as_chunks_mut().0;
-                if entries.len() < usize::from(Channel::MAX) {
+                if entries.len() < channels.clone().count() {
                     return Err(CommandError::BufferTooShort);
                 }
                 for (entry, channel) in entries.iter_mut().zip(channels) {
@@ -384,8 +385,8 @@ mod tests {
             panic!("no scan: {action:?}");
         };
         assert_eq!((request.sync_id, request.dwell_ms), (0x1234, 110));
-        // The driver listed 36 channels. Only these are in the 2.4 GHz band.
-        let visited = core::iter::from_fn(|| request.channels.pop()).map(Channel::number);
-        assert!(visited.eq(1..=11));
+        // The driver left out 12 and 13, which its country did not allow.
+        let expected = Channel::all().filter(|channel| !matches!(channel.number(), 12 | 13));
+        assert!(core::iter::from_fn(|| request.channels.pop()).eq(expected));
     }
 }
