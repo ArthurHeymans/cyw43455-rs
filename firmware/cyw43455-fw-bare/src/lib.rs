@@ -21,6 +21,7 @@ pub mod phy_setup_5g;
 pub mod phy_setup_width;
 pub mod phy_tables;
 pub mod pmu;
+pub mod predistortion;
 pub mod radio;
 pub mod reorder;
 pub mod report;

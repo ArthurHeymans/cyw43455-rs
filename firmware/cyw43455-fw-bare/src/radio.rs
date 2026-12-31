@@ -6,14 +6,16 @@ use crate::d11::{
 };
 use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::dma64::RingMemory;
+use crate::log;
 use crate::phy::{self, PhyError};
+use crate::predistortion;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Series;
 use cyw43455_fw::scan::Channel;
-use cyw43455_fw::spectrum::Spectrum;
+use cyw43455_fw::spectrum::{Spectrum, Width};
 use cyw43455_fw::tx::{TxFrame, TxStatus};
 
 const URGENT_LEN: usize = 8;
@@ -63,6 +65,8 @@ pub struct Radio {
     queues: &'static mut Queues,
     spectrum: Spectrum,
     listening: Listening,
+    /// Where the corrections in the PHY are from.
+    corrected: Option<Spectrum>,
 }
 
 impl Radio {
@@ -84,6 +88,7 @@ impl Radio {
             queues: place.write(Queues { rx, urgent, data }),
             spectrum,
             listening: Listening::Normal,
+            corrected: None,
         })
     }
 
@@ -107,12 +112,27 @@ impl Radio {
             .disable_rx()
             .map_err(|_| PhyError::MacSuspendTimeout)?;
         Self::prepare(&mut core, spectrum, addresses)?;
+        let mut corrected = self.corrected;
+        // Only the dense schemes that need a wide block need this. The station only asks for one
+        // when it has a link there, so we may send. After a failure, the rate control leaves out
+        // what does not arrive, and the next change of channel tries again.
+        if spectrum.width() == Width::Mhz80 {
+            let phy = &mut core.phy();
+            if corrected != Some(spectrum) {
+                corrected = predistortion::measure(phy).then_some(spectrum);
+                log!("radio: amplifier corrected: {}", corrected.is_some());
+            }
+            if corrected.is_some() {
+                predistortion::enable(phy);
+            }
+        }
         // By now the last frame has arrived in memory.
         self.queues.rx.drain(|_| {});
         Ok(Self {
             core: core.enable_rx(),
             spectrum,
             listening: Listening::Normal,
+            corrected,
             ..self
         })
     }
