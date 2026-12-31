@@ -20,10 +20,13 @@ pub enum Rate {
     Ofdm54,
     /// 802.11n in a 20 MHz channel with one stream and short guard intervals: 7.2 to
     /// 72.2 Mbps.
-    Ht(Mcs, Coding),
+    Ht(HtScheme, Coding),
+    /// 802.11ac in a block of 80 MHz with one stream and short guard intervals: 32.5 to
+    /// 433.3 Mbps.
+    Vht80(VhtScheme, Coding),
 }
 
-/// How 802.11n protects data against errors.
+/// How 802.11n and 802.11ac protect data against errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Coding {
     /// Every receiver knows it.
@@ -32,15 +35,28 @@ pub enum Coding {
     Ldpc,
 }
 
-/// Modulation and coding scheme of 802.11n, 0 to 7.
+/// Modulation and coding scheme, 0 to `LAST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Mcs(u8);
+pub struct Scheme<const LAST: u8>(u8);
 
-impl Mcs {
-    const COUNT: usize = 8;
+/// Of 802.11n.
+pub type HtScheme = Scheme<7>;
+/// Of 802.11ac.
+pub type VhtScheme = Scheme<9>;
 
-    pub(crate) fn all() -> impl Iterator<Item = Self> {
-        (0..Self::COUNT as u8).map(Self)
+impl<const LAST: u8> Scheme<LAST> {
+    const DENSEST: Self = Self(LAST);
+
+    pub(crate) const fn new(number: u8) -> Option<Self> {
+        match number <= LAST {
+            true => Some(Self(number)),
+            false => None,
+        }
+    }
+
+    /// This one and all that need a weaker signal.
+    fn up_to_this(self) -> impl Iterator<Item = Self> {
+        (0..=self.0).map(Self)
     }
 
     pub const fn number(self) -> u8 {
@@ -74,14 +90,17 @@ impl Rate {
             Self::Ofdm48 => 96,
             Self::Ofdm54 => 108,
             // Rounded like stock does.
-            Self::Ht(Mcs(mcs), _) => [14, 28, 43, 57, 86, 115, 130, 144][mcs as usize],
+            Self::Ht(Scheme(mcs), _) => [14, 28, 43, 57, 86, 115, 130, 144][mcs as usize],
+            Self::Vht80(Scheme(mcs), _) => {
+                [65, 130, 195, 260, 390, 520, 585, 650, 780, 866][mcs as usize]
+            }
         }
     }
 
     /// RATE field of the OFDM SIGNAL symbol.
     pub(crate) const fn ofdm_signal(self) -> Option<u8> {
         Some(match self {
-            Self::Dsss1 | Self::Ht(..) => return None,
+            Self::Dsss1 | Self::Ht(..) | Self::Vht80(..) => return None,
             Self::Ofdm6 => 0xB,
             Self::Ofdm9 => 0xF,
             Self::Ofdm12 => 0xA,
@@ -109,7 +128,9 @@ impl Rate {
 pub struct Rates {
     common: u16,
     /// 802.11n, if the access point has it with short guard intervals.
-    pub ht: Option<Coding>,
+    ht: Option<Coding>,
+    /// 802.11ac at 80 MHz, up to this scheme.
+    vht80: Option<(Coding, VhtScheme)>,
     /// Every station of the network can receive this one.
     pub basic: Rate,
 }
@@ -153,25 +174,77 @@ impl Rates {
             });
         Some(Self {
             ht,
+            vht80: None,
             common: known().fold(0, |set, rate| set | 1 << Self::bit(rate)),
             basic: known().find(|&rate| is_basic(rate)).or(known().next())?,
         })
     }
 
-    /// Leaves out 802.11n.
-    pub fn without_ht(self) -> Self {
-        Self { ht: None, ..self }
+    /// Leaves out 802.11n and 802.11ac.
+    pub fn without_fast(self) -> Self {
+        Self {
+            ht: None,
+            vht80: None,
+            ..self
+        }
     }
 
-    /// What to send data at, slowest first: 802.11n rates if there are any, else the others.
-    fn for_data(self) -> Vec<Rate, MAX_RATES> {
-        if let Some(coding) = self.ht {
-            return Mcs::all().map(|mcs| Rate::Ht(mcs, coding)).collect();
+    /// Leaves out 802.11ac.
+    pub fn without_vht(self) -> Self {
+        Self {
+            vht80: None,
+            ..self
         }
-        Rate::LEGACY
-            .into_iter()
-            .filter(|&rate| self.common & 1 << Self::bit(rate) != 0)
-            .collect()
+    }
+
+    /// Adds 802.11ac at 80 MHz. `None` if the elements of the beacon do not have what we need.
+    pub fn with_vht80(self, elements: &[u8]) -> Option<Self> {
+        const LDPC: u8 = 1 << 4;
+        const SHORT_GUARD_80_MHZ: u8 = 1 << 5;
+        // Flags, then the densest schemes it receives, two bits for each number of streams, then
+        // what it sends.
+        let &[flags, _, _, _, receives, _, _, _, _, _, _, _] =
+            find_element(elements, element::VHT_CAPABILITIES)?
+        else {
+            return None;
+        };
+        let densest = VhtScheme::new(match receives & 0b11 {
+            0 => 7,
+            1 => 8,
+            2 => 9,
+            _ => return None,
+        })?;
+        let coding = match flags & LDPC {
+            0 => Coding::Convolutional,
+            _ => Coding::Ldpc,
+        };
+        (self.ht.is_some() && flags & SHORT_GUARD_80_MHZ != 0).then_some(Self {
+            vht80: Some((coding, densest)),
+            ..self
+        })
+    }
+
+    /// Whether frames can be sent in aggregates.
+    pub const fn has_aggregates(self) -> bool {
+        self.ht.is_some()
+    }
+
+    /// What to send data at, slowest first: those of the newest standard.
+    fn for_data(self) -> Vec<Rate, MAX_RATES> {
+        match (self.vht80, self.ht) {
+            (Some((coding, densest)), _) => densest
+                .up_to_this()
+                .map(|scheme| Rate::Vht80(scheme, coding))
+                .collect(),
+            (None, Some(coding)) => HtScheme::DENSEST
+                .up_to_this()
+                .map(|scheme| Rate::Ht(scheme, coding))
+                .collect(),
+            (None, None) => Rate::LEGACY
+                .into_iter()
+                .filter(|&rate| self.common & 1 << Self::bit(rate) != 0)
+                .collect(),
+        }
     }
 
     fn bit(rate: Rate) -> usize {
@@ -193,8 +266,8 @@ pub struct Attempts {
 }
 
 /// Most rates to choose from on one link.
-const MAX_RATES: usize = Rate::LEGACY.len();
-const _: () = assert!(Mcs::COUNT <= MAX_RATES);
+const MAX_RATES: usize = 10;
+const _: () = assert!(Rate::LEGACY.len() <= MAX_RATES);
 
 /// Share of attempts that succeed, in 1/4096.
 type Share = u32;

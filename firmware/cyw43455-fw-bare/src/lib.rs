@@ -5,6 +5,7 @@
 
 pub mod boot;
 pub mod console;
+pub mod copy;
 pub mod d11;
 pub mod d11_queue;
 pub mod dma64;
@@ -17,6 +18,7 @@ pub mod mpu;
 pub mod phy;
 pub mod phy_setup;
 pub mod phy_setup_5g;
+pub mod phy_setup_width;
 pub mod phy_tables;
 pub mod pmu;
 pub mod radio;

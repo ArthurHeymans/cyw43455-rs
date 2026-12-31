@@ -22,7 +22,7 @@ tock-registers = "0.12"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 panic = "abort"
 

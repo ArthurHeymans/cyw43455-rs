@@ -20,6 +20,7 @@ use cyw43455_fw::d11_report::{
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::scan::Band;
+use cyw43455_fw::spectrum::Width;
 use cyw43455_fw::tx::{CIPHER_AES, PAIRWISE_KEY_SLOT, TxFifo, TxStatus};
 use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
@@ -1095,6 +1096,19 @@ impl D11Core<Suspended> {
             ObjMem::write_shm16(o, 10);
         }
         Ok(())
+    }
+
+    /// Sets the clock of the baseband.
+    pub fn set_width(&mut self, width: Width) {
+        let ioctl = D11_WRAP_BASE + bcma::IOCTL_OFFSET;
+        let mut value = LocalRegisterCopy::<u32, D11Ioctl::Register>::new(D11_WRAP.read32(ioctl));
+        value.modify(match width {
+            Width::Mhz20 => D11Ioctl::BW::Bw20,
+            Width::Mhz80 => D11Ioctl::BW::Bw80,
+        });
+        D11_WRAP.write32(ioctl, value.get());
+        let _ = D11_WRAP.read32(ioctl);
+        delay_us(2);
     }
 
     /// Tells the MAC and its microcode which band they work in.

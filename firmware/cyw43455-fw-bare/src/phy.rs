@@ -6,6 +6,7 @@ use crate::d11_queue::RxQueue;
 use crate::dma64::STATUS_LEN;
 use crate::phy_setup::{self, Op};
 use crate::phy_setup_5g;
+use crate::phy_setup_width;
 use crate::phy_tables::{self, ChanEntry20691};
 use crate::report;
 use cyw43455_fw::d11_report::{
@@ -15,6 +16,7 @@ use cyw43455_fw::d11_report::{
 use cyw43455_fw::dot11::{self, Beacon, Management};
 use cyw43455_fw::power;
 use cyw43455_fw::scan::{Band, Channel};
+use cyw43455_fw::spectrum::{Spectrum, Width};
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
 
@@ -778,21 +780,22 @@ fn write_switch_control(phy: &mut Phy<'_>) {
     }
 }
 
-fn synthesizer_entry(channel: Channel) -> Option<&'static ChanEntry20691> {
-    let channels = match channel.band() {
+fn synthesizer_entry(spectrum: Spectrum) -> Option<&'static ChanEntry20691> {
+    let channels = match spectrum.primary().band() {
         Band::Ghz2 => &phy_tables::RADIO20691_2G_CHANNELS[..],
         Band::Ghz5 => phy_setup_5g::CHANNELS_5G,
     };
-    channels.iter().find(|entry| entry.ch == channel.number())
+    channels.iter().find(|entry| entry.ch == spectrum.center())
 }
 
-/// Tunes Radio 20691 + AC-PHY rev 20 to a 20 MHz channel (`0x1D1938` + `0x1DC38C`).
+/// Tunes Radio 20691 + AC-PHY rev 20 (`0x1D1938` + `0x1DC38C`).
 fn tune_channel(
     phy: &mut Phy<'_>,
-    channel: Channel,
+    spectrum: Spectrum,
     band_reset: bool,
 ) -> Result<(u16, u16), PhyError> {
-    let entry = synthesizer_entry(channel).ok_or(PhyError::UnknownChannel)?;
+    let entry = synthesizer_entry(spectrum).ok_or(PhyError::UnknownChannel)?;
+    let channel = spectrum.primary();
     let pick = |ghz2: u16, ghz5: u16| match channel.band() {
         Band::Ghz2 => ghz2,
         Band::Ghz5 => ghz5,
@@ -869,7 +872,11 @@ fn tune_channel(
     });
     if let Ok(rab) = RadioReg::try_from(0xAB) {
         // Clock code 3: this board sets bit 0 of its bandwidth options (`0x001D_2B74`).
-        phy.mod_radio(rab, 0x000E, pick(0x0006, 0x0008));
+        let clock = match spectrum.width() {
+            Width::Mhz20 => pick(0x0006, 0x0008),
+            Width::Mhz80 => 0x0000,
+        };
+        phy.mod_radio(rab, 0x000E, clock);
     }
 
     if let Ok(rc3) = RadioReg::try_from(0xC3) {
@@ -994,11 +1001,27 @@ fn apply_recorded_setup(phy: &mut Phy<'_>) {
     }
 }
 
+/// Sets what depends on the width.
+fn apply_width(phy: &mut Phy<'_>, width: Width) {
+    for (narrow, wide) in phy_setup_width::SETUP {
+        match width {
+            Width::Mhz20 => write_registers(phy, core::slice::from_ref(narrow)),
+            Width::Mhz80 => write_registers(phy, core::slice::from_ref(wide)),
+        }
+    }
+    match width {
+        Width::Mhz20 => {}
+        Width::Mhz80 => write_registers(phy, phy_setup_width::SETUP_80_MHZ),
+    }
+    reset_baseband(phy);
+}
+
 /// Matches the baseband clock to the channel (`0x001D_2954`).
-fn set_resampler(phy: &mut Phy<'_>, band: Band, freq_mhz: u16) {
-    let clock: u64 = match band {
-        Band::Ghz2 => 2560,
-        Band::Ghz5 => 6480,
+fn set_resampler(phy: &mut Phy<'_>, spectrum: Spectrum, freq_mhz: u16) {
+    let clock: u64 = match (spectrum.primary().band(), spectrum.width()) {
+        (Band::Ghz2, _) => 2560,
+        (Band::Ghz5, Width::Mhz20) => 6480,
+        (Band::Ghz5, Width::Mhz80) => 8640,
     };
     let divisor = 3 * u64::from(freq_mhz);
     let ratio = ((clock << 24) + divisor / 2) / divisor;
@@ -1008,18 +1031,21 @@ fn set_resampler(phy: &mut Phy<'_>, band: Band, freq_mhz: u16) {
     }
 }
 
-/// Moves everything that depends on the channel to a 20 MHz channel.
-pub fn tune(core: &mut D11Core<Suspended>, channel: Channel) -> Result<(), PhyError> {
+/// Moves everything that depends on the channel and its width.
+pub fn tune(core: &mut D11Core<Suspended>, spectrum: Spectrum) -> Result<(), PhyError> {
+    let channel = spectrum.primary();
     core.set_band(channel.band());
-    core.write_shm16_checked(SHM_CURRENT_CHANNEL, channel.chanspec());
+    core.set_width(spectrum.width());
+    core.write_shm16_checked(SHM_CURRENT_CHANNEL, spectrum.chanspec());
     let phy = &mut core.phy();
-    let (freq_mhz, _) = tune_channel(phy, channel, true)?;
+    let (freq_mhz, _) = tune_channel(phy, spectrum, true)?;
     apply_recorded_setup(phy);
     if channel.band() == Band::Ghz5 {
         apply_recorded_setup_5g(phy, channel);
     }
+    apply_width(phy, spectrum.width());
     phy.write_table_u16(POWER_CURVE, 0, &power::table(channel));
-    set_resampler(phy, channel.band(), freq_mhz);
+    set_resampler(phy, spectrum, freq_mhz);
     calibrate_rx_dc_offset(phy, channel.band());
     Ok(())
 }
@@ -1056,7 +1082,8 @@ pub fn capture_rx_and_report(
         core.set_band(channel.band());
         let (freq_mhz, pll_st) = {
             let mut phy = core.phy();
-            tune_channel(&mut phy, channel, ci == 0).map_err(|e| fail_rx(&mut rep, 0xE203, e))?
+            tune_channel(&mut phy, Spectrum::narrow(channel), ci == 0)
+                .map_err(|e| fail_rx(&mut rep, 0xE203, e))?
         };
         rep.pll_ch[ci] = U32::new(pll_st as u32);
         rep.channel_tuned = U32::new(channel.number().into());

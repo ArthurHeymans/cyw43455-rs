@@ -11,6 +11,7 @@ pub mod power;
 pub mod rate;
 pub mod scan;
 pub mod sdpcm;
+pub mod spectrum;
 pub mod station;
 pub mod symbols;
 pub mod telemetry;

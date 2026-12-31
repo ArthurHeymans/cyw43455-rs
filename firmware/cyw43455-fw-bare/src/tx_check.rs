@@ -11,6 +11,7 @@ use crate::report;
 use cyw43455_fw::d11_report::{TX_REPORT_ADDR, TX_REPORT_MAGIC, TxReport};
 use cyw43455_fw::dot11::{self, BROADCAST, Header, Kind, MacAddr};
 use cyw43455_fw::rate::Rate;
+use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw::tx::{TxFrame, TxOutcome};
 use zerocopy::little_endian::U32;
 
@@ -55,7 +56,8 @@ fn run(
     let ap = ap.ok_or(PhyError::NoAccessPoint)?;
     report.peer = ap.bssid;
 
-    phy::tune(&mut core, ap.channel)?;
+    let spectrum = Spectrum::narrow(ap.channel);
+    phy::tune(&mut core, spectrum)?;
     core.set_station_address(STATION);
 
     let mut tx = unsafe { TxQueue::start(&TX_MEMORY) }.map_err(|_| PhyError::DmaError)?;
@@ -86,7 +88,7 @@ fn exchange(
                 fourth: None,
                 body: &[ELEMENTS],
                 rates: [rate; 3],
-                channel: ap.channel,
+                spectrum: Spectrum::narrow(ap.channel),
                 sealed: false,
                 qos: None,
             },

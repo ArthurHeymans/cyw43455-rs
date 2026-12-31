@@ -11,6 +11,7 @@ use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::rate::Series;
 use cyw43455_fw::scan::Channel;
+use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw::tx::{TxFrame, TxStatus};
 
 const URGENT_LEN: usize = 8;
@@ -46,38 +47,38 @@ pub struct Radio {
     /// For management frames and the key exchange.
     urgent: TxQueue<Voice, URGENT_LEN>,
     data: TxQueue<BestEffort, DATA_LEN>,
-    channel: Channel,
+    spectrum: Spectrum,
     listening: Listening,
 }
 
 impl Radio {
-    /// Sets up the radio and listens on `channel`.
+    /// Sets up the radio and listens.
     pub fn start(
         mut core: D11Core<Suspended>,
-        channel: Channel,
+        spectrum: Spectrum,
         addresses: Addresses,
     ) -> Result<Self, PhyError> {
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
-        Self::prepare(&mut core, channel, addresses)?;
+        Self::prepare(&mut core, spectrum, addresses)?;
         Ok(Self {
             core: core.enable_rx(),
             rx,
             urgent,
             data,
-            channel,
+            spectrum,
             listening: Listening::Normal,
         })
     }
 
     fn prepare(
         core: &mut D11Core<Suspended>,
-        channel: Channel,
+        spectrum: Spectrum,
         addresses: Addresses,
     ) -> Result<(), PhyError> {
-        phy::tune(core, channel)?;
+        phy::tune(core, spectrum)?;
         core.set_station_address(addresses.station);
         core.set_access_point(addresses.access_point);
         core.set_access_timing(true);
@@ -86,17 +87,17 @@ impl Radio {
     }
 
     /// Moves to another channel. What was received before is dropped.
-    pub fn tune(mut self, channel: Channel, addresses: Addresses) -> Result<Self, PhyError> {
+    pub fn tune(mut self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
         let mut core = self
             .core
             .disable_rx()
             .map_err(|_| PhyError::MacSuspendTimeout)?;
-        Self::prepare(&mut core, channel, addresses)?;
+        Self::prepare(&mut core, spectrum, addresses)?;
         // By now the last frame has arrived in memory.
         self.rx.drain(|_| {});
         Ok(Self {
             core: core.enable_rx(),
-            channel,
+            spectrum,
             listening: Listening::Normal,
             ..self
         })
@@ -117,8 +118,13 @@ impl Radio {
         self.core.set_access_point(bssid);
     }
 
+    pub fn spectrum(&self) -> Spectrum {
+        self.spectrum
+    }
+
+    /// Where beacons come from.
     pub fn channel(&self) -> Channel {
-        self.channel
+        self.spectrum.primary()
     }
 
     /// Passes the next received frame to `f` if it is intact. Returns whether there was one.

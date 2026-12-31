@@ -8,7 +8,7 @@ use crate::aggregation::WINDOW;
 use crate::dot11::{Header, Kind, MacAddr, is_group};
 use crate::keys::MIC_LEN;
 use crate::rate::{Attempts, Coding, Rate, Series};
-use crate::scan::Channel;
+use crate::spectrum::Spectrum;
 use core::num::NonZeroU8;
 use cyw43455_regs::tx::{MacTxControlHigh, MacTxControlLow, TxFrameId, TxStatusWord0};
 use heapless::Vec;
@@ -181,12 +181,16 @@ impl TxStatus {
     }
 }
 
-/// Which modulation the PHY uses for a frame (`phy_tx_control_word0` to `word2`).
-fn phy_control(rate: Rate) -> [U16; 3] {
+/// Which modulation the PHY uses for a frame (`phy_tx_control_word0` to `word2`), and in a wide
+/// block also which part of it.
+fn phy_control(rate: Rate, spectrum: Spectrum) -> [U16; 3] {
+    const WHOLE_80_MHZ: u16 = 0x8000;
+    let primary = u16::from(spectrum.position());
     match rate {
         Rate::Dsss1 => [0x0044, 0x0008, 0],
-        Rate::Ht(mcs, _) => [0x0046, 0, u16::from(mcs.number())],
-        _ => [0x0045, 0, 0],
+        Rate::Ht(mcs, _) => [0x0046, primary, u16::from(mcs.number())],
+        Rate::Vht80(mcs, _) => [WHOLE_80_MHZ | 0x0047, 0, u16::from(mcs.number())],
+        _ => [0x0045, primary, 0],
     }
     .map(U16::new)
 }
@@ -205,6 +209,20 @@ fn plcp(rate: Rate, air_len: u16) -> [u8; D11_PHY_HDR_LEN] {
             Coding::Ldpc => HT_FLAGS | LDPC,
         };
         return [mcs.number(), lo, hi, flags, 0, 0];
+    }
+    if let Rate::Vht80(mcs, coding) = rate {
+        /// 80 MHz, one stream, no group. The hardware adds the length.
+        const SIGNAL_A1: u32 = 0x80_0006;
+        /// Short guard intervals, and a reserved bit that is one.
+        const SIGNAL_A2: u32 = 1 << 0 | 1 << 9;
+        const LDPC: u32 = 1 << 2;
+        let coding = match coding {
+            Coding::Convolutional => 0,
+            Coding::Ldpc => LDPC,
+        };
+        let [a, b, c, _] = SIGNAL_A1.to_le_bytes();
+        let [d, e, f, _] = (SIGNAL_A2 | coding | u32::from(mcs.number()) << 4).to_le_bytes();
+        return [a, b, c, d, e, f];
     }
     match rate.ofdm_signal() {
         None => {
@@ -232,7 +250,7 @@ pub struct TxFrame<'a> {
     /// What follows the header, in pieces.
     pub body: &'a [&'a [u8]],
     pub rates: Series,
-    pub channel: Channel,
+    pub spectrum: Spectrum,
     /// Whether the hardware encrypts the body after its CCMP header and adds the check value.
     pub sealed: bool,
     /// For QoS data. Without it, the hardware numbers the frame.
@@ -312,7 +330,10 @@ impl TxFrame<'_> {
             cache_info.fallback_mpdu_max = FRAMES_MAX;
             cache_info.ampdu_dur = U16::new(DURATION_MAX_US);
             cache_info.ba_win = WINDOW as u8 - 1;
-            cache_info.max_agg_len = 16;
+            cache_info.max_agg_len = match self.rates[0] {
+                Rate::Vht80(..) => 20,
+                _ => 16,
+            };
         }
         let mut header = D11AcTxh {
             pkt_info: D11AcTxhPkt {
@@ -321,7 +342,7 @@ impl TxFrame<'_> {
                     true => 0,
                     false => attempt_count.value,
                 }),
-                chanspec: U16::new(self.channel.chanspec()),
+                chanspec: U16::new(self.spectrum.chanspec()),
                 iv_offset: self.header_len() as u8,
                 frame_len: U16::new(air_len),
                 tx_frame_id: U16::new(id.0),
@@ -348,7 +369,7 @@ impl TxFrame<'_> {
                 phy_tx_control_word0,
                 phy_tx_control_word1,
                 phy_tx_control_word2,
-            ] = phy_control(rate);
+            ] = phy_control(rate, self.spectrum);
             *info = D11AcTxhRate {
                 phy_tx_control_word0,
                 phy_tx_control_word1,
@@ -402,7 +423,8 @@ impl TxFrame<'_> {
 mod tests {
     use super::*;
     use crate::dot11::{BROADCAST, MacAddr, flags};
-    use crate::rate::Mcs;
+    use crate::rate::{HtScheme, VhtScheme};
+    use crate::scan::Channel;
 
     /// Start of what stock 7.45.265 handed to the TX FIFO for a broadcast probe request of 108
     /// bytes at 1 Mbps and an authentication request of 45 bytes at 6 Mbps, both on channel 1.
@@ -432,7 +454,7 @@ mod tests {
                 fourth: None,
                 body: &[&body[..usize::from(air_len) - size_of::<Header>() - FCS_LEN]],
                 rates: [rate; 3],
-                channel: Channel::new(1).unwrap(),
+                spectrum: Spectrum::narrow(Channel::FIRST),
                 sealed: false,
                 qos: None,
             };
@@ -461,19 +483,42 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
+    /// The same on channel 52 at 80 MHz.
+    #[rustfmt::skip]
+    const STOCK_AGGREGATE_80_MHZ: [u8; D11AC_FULL_TXH_LEN] = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x47, 0x00, 0x00, 0x3A, 0xE0,
+            0x1A, 0x00, 0x9E, 0x06, 0x09, 0x40, 0xF0, 0x19, 0x00, 0x00, 0x00, 0x00,
+            0x47, 0x80, 0x10, 0x00, 0x09, 0x00, 0x06, 0x00, 0x80, 0x95, 0x02, 0x00,
+            0x03, 0x00, 0x62, 0x03, 0x05, 0x09, 0x00, 0x00, 0x47, 0x80, 0x00, 0x00,
+            0x07, 0x00, 0x06, 0x00, 0x80, 0x75, 0x02, 0x00, 0x03, 0x00, 0x8A, 0x02,
+            0x05, 0x09, 0x00, 0x00, 0x47, 0x80, 0x00, 0x00, 0x06, 0x00, 0x06, 0x00,
+            0x80, 0x65, 0x02, 0x00, 0x03, 0x00, 0x49, 0x02, 0x05, 0x09, 0x00, 0x00,
+            0x47, 0x80, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x80, 0x55, 0x02, 0x00,
+            0x03, 0x00, 0x08, 0x02, 0x25, 0x09, 0x00, 0x00, 0x50, 0x04, 0x20, 0x20,
+            0x25, 0x15, 0x3F, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
     #[test]
     fn aggregate_header_matches_stock_capture() {
-        let stock = D11AcTxh::ref_from_bytes(&STOCK_AGGREGATE[D11AC_TX_PREFIX_LEN..]).unwrap();
-        let mut rates = Mcs::all().map(|mcs| Rate::Ht(mcs, Coding::Ldpc));
+        let rate = Rate::Ht(HtScheme::new(7).unwrap(), Coding::Ldpc);
+        check_aggregate(&STOCK_AGGREGATE, rate, Spectrum::narrow(Channel::FIRST));
+        let rate = Rate::Vht80(VhtScheme::new(9).unwrap(), Coding::Ldpc);
+        let wide = Channel::new(52).and_then(Spectrum::wide).unwrap();
+        check_aggregate(&STOCK_AGGREGATE_80_MHZ, rate, wide);
+    }
+
+    fn check_aggregate(stock: &[u8; D11AC_FULL_TXH_LEN], rate: Rate, spectrum: Spectrum) {
+        let stock = D11AcTxh::ref_from_bytes(&stock[D11AC_TX_PREFIX_LEN..]).unwrap();
         let frame = TxFrame {
             header: Header {
                 flags: flags::TO_NETWORK | flags::PROTECTED,
                 ..Header::management(Kind::QosData, [2; 6], [2, 0, 0, 0, 0, 1])
             },
             body: &[&[0; 1694 - 26 - MIC_LEN - FCS_LEN]],
-            rates: [rates.nth(7).unwrap(); 3],
+            rates: [rate; 3],
             fourth: None,
-            channel: Channel::new(1).unwrap(),
+            spectrum,
             sealed: true,
             qos: Some(Qos {
                 stream: 0,

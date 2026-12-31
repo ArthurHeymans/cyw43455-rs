@@ -296,9 +296,22 @@ pub mod element {
     pub const EXTENDED_CHANNEL_SWITCH: u8 = 60;
     /// Its first byte is the primary channel. At 5 GHz, only this element has it.
     pub const HT_OPERATION: u8 = 61;
+    pub const VHT_CAPABILITIES: u8 = 191;
+    pub const VHT_OPERATION: u8 = 192;
     pub const VENDOR: u8 = 221;
     /// RSN: WPA2 and newer.
     pub const SECURITY: u8 = 48;
+}
+
+/// The center of the block of 80 MHz that an access point says it uses.
+pub fn center_of_80_mhz(elements: &[u8]) -> Option<u8> {
+    /// 80 MHz, or wider: then this is the half with the primary channel. Other values are for
+    /// narrower networks, or an older way to announce wider ones.
+    const WIDTH_80_MHZ: u8 = 1;
+    match *find_element(elements, element::VHT_OPERATION)? {
+        [WIDTH_80_MHZ, center, _, _, _, ..] => Some(center),
+        _ => None,
+    }
 }
 
 impl<'a> Beacon<'a> {

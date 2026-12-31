@@ -7,6 +7,7 @@ use cyw43455_fw::bcdc::{Command, CommandError};
 use cyw43455_fw::control::{Control, RevisionInfo};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::scan::Channel;
+use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
 use cyw43455_fw_bare::radio::{Addresses, Radio};
@@ -48,7 +49,7 @@ const ADDRESSES: Addresses = Addresses {
 
 fn start_radio() -> Option<Radio> {
     match unsafe { d11::bring_up_and_report() } {
-        Ok(Some(core)) => match Radio::start(core, Channel::FIRST, ADDRESSES) {
+        Ok(Some(core)) => match Radio::start(core, Spectrum::narrow(Channel::FIRST), ADDRESSES) {
             Ok(radio) => {
                 log!("radio: ready");
                 return Some(radio);

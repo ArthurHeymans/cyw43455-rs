@@ -151,7 +151,7 @@ impl Control {
                     capability: details.capability,
                     elements: &details.beacon_elements,
                 };
-                scan::write_network(record, &beacon, ap.channel, details.rssi)
+                scan::write_network(record, &beacon, ap.spectrum.primary(), details.rssi)
                     .map(|_| ())
                     .ok_or(CommandError::BufferTooShort)
             }
@@ -214,10 +214,7 @@ impl Control {
                 }
                 Ok(())
             }
-            b"chanspec" => {
-                let channel = station.channel();
-                answer(out, &number(u32::from(channel.chanspec())))
-            }
+            b"chanspec" => answer(out, &number(u32::from(station.spectrum().chanspec()))),
             b"wpa_auth" => answer(out, &self.key_management),
             b"wsec" => answer(out, &self.ciphers),
             b"4addr" => answer(out, &number(u32::from(self.role == Role::Bridge))),

@@ -19,6 +19,7 @@ use cyw43455_fw::event::{Event, EventCode, EventStatus, write_event};
 use cyw43455_fw::keys::{Envelope, KeyCommand, Port, Seal, Slot};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
+use cyw43455_fw::spectrum::Spectrum;
 use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
 use cyw43455_fw::tx::{Qos, TxFrame, TxOutcome};
 use heapless::{Deque, Vec};
@@ -253,7 +254,7 @@ impl Link {
                 const REFUSED: u16 = 37;
                 /// What stock agrees to.
                 const RECEIVE_WINDOW: u16 = 32;
-                let is_ours = self.ap.rates.ht.is_some() && stream == STREAM;
+                let is_ours = self.ap.rates.has_aggregates() && stream == STREAM;
                 let window = match window {
                     0 => RECEIVE_WINDOW,
                     window => window.min(RECEIVE_WINDOW),
@@ -303,7 +304,7 @@ impl Link {
         const PATIENCE_MS: Millis = 1000;
         const TRIES: u8 = 3;
         let tries = match self.sending {
-            Sending::Single if self.ap.rates.ht.is_some() && self.port.is_open() => 0,
+            Sending::Single if self.ap.rates.has_aggregates() && self.port.is_open() => 0,
             Sending::Asked(tries, since) if now.wrapping_sub(since) >= PATIENCE_MS => tries,
             _ => return None,
         };
@@ -363,7 +364,7 @@ impl Link {
                 true => [self.ap.rates.basic; 3],
                 false => self.rate.series(),
             },
-            channel: self.ap.channel,
+            spectrum: self.ap.spectrum,
             sealed,
             qos,
         };
@@ -425,7 +426,7 @@ impl Mac {
                 }
                 self.station.set_address(address);
                 // The radio learns it when it next tunes.
-                self.tune(self.station.channel());
+                self.tune(self.station.spectrum());
                 Ok(())
             }
             Request::SetSecurity(element) => {
@@ -471,7 +472,7 @@ impl Mac {
         }
     }
 
-    fn tune(&mut self, channel: Channel) {
+    fn tune(&mut self, spectrum: Spectrum) {
         let addresses = Addresses {
             station: self.station.address(),
             access_point: self.station.access_point().map(|ap| ap.bssid),
@@ -479,7 +480,7 @@ impl Mac {
         let Some(radio) = self.radio.take() else {
             return;
         };
-        match radio.tune(channel, addresses) {
+        match radio.tune(spectrum, addresses) {
             Ok(radio) => self.radio = Some(radio),
             Err(error) => log!("radio: {error:?}"),
         }
@@ -509,11 +510,11 @@ impl Mac {
         if let Some(radio) = &mut self.radio {
             radio.hold();
         }
-        self.tune(channel);
+        self.tune(Spectrum::narrow(channel));
     }
 
     fn go_home(&mut self) {
-        self.tune(self.station.channel());
+        self.tune(self.station.spectrum());
         if let Some(radio) = &mut self.radio {
             radio.release();
         }
@@ -530,9 +531,9 @@ impl Mac {
         }
         for action in actions {
             match action {
-                Action::Listen(channel) => {
+                Action::Listen(spectrum) => {
                     self.finish_sending();
-                    self.tune(channel);
+                    self.tune(spectrum);
                 }
                 Action::Send(frame) => {
                     let Some(radio) = &mut self.radio else {
@@ -543,7 +544,7 @@ impl Mac {
                         fourth: None,
                         body: &[&frame.body],
                         rates: [frame.rate; 3],
-                        channel: frame.channel,
+                        spectrum: radio.spectrum(),
                         sealed: false,
                         qos: None,
                     });
@@ -600,7 +601,7 @@ impl Mac {
                 session.forget(&mut self.pool, self.now);
             }
             // Stops the receiver and drops what came in with the old key.
-            self.tune(self.station.channel());
+            self.tune(self.station.spectrum());
         }
     }
 
@@ -749,7 +750,7 @@ impl Mac {
             fourth: Some(station),
             body: &[],
             rates: [link.ap.rates.basic; 3],
-            channel: link.ap.channel,
+            spectrum: link.ap.spectrum,
             sealed: false,
             qos: None,
         });
@@ -767,7 +768,7 @@ impl Mac {
             fourth: None,
             body: &[&frame.body()],
             rates: [link.ap.rates.basic; 3],
-            channel: link.ap.channel,
+            spectrum: link.ap.spectrum,
             sealed: false,
             qos: None,
         });

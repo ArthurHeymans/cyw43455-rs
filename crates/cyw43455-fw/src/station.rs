@@ -4,10 +4,12 @@
 //! carries out the returned [`Action`]s.
 
 use crate::dot11::{
-    Beacon, Header, Kind, MacAddr, Management, Reason, element, find_element, is_group,
+    Beacon, Header, Kind, MacAddr, Management, Reason, center_of_80_mhz, element, find_element,
+    is_group,
 };
 use crate::rate::{Rate, Rates};
 use crate::scan::{Channel, ChannelSet};
+use crate::spectrum::{Spectrum, Width};
 use heapless::Vec;
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
@@ -70,20 +72,20 @@ impl JoinRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessPoint {
     pub bssid: MacAddr,
-    pub channel: Channel,
+    /// What the link uses, or while we join, what we ask for.
+    pub spectrum: Spectrum,
     pub rates: Rates,
     /// Whether to send QoS data. 802.11n needs it.
     pub qos: bool,
     capability: u16,
 }
 
-/// A management frame to send.
+/// A management frame to send where the radio is tuned to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagementFrame {
     pub header: Header,
     pub body: Vec<u8, 256>,
     pub rate: Rate,
-    pub channel: Channel,
 }
 
 /// What we can do with 802.11n: receive aggregates of up to 64 KB with frames 4 us apart, one
@@ -100,6 +102,35 @@ const HT_CAPABILITIES: [u8; 28] = {
     element[4] = AGGREGATE_LEN_64_KB | SPACING_4_US;
     // The eight schemes of one stream.
     element[5] = 0xFF;
+    element
+};
+
+/// The same for a block of 40 MHz, which 802.11ac needs.
+const HT_CAPABILITIES_WIDE: [u8; 28] = {
+    const WIDTH_40_MHZ: u8 = 1 << 1;
+    const SHORT_GUARD_40_MHZ: u8 = 1 << 6;
+    let mut element = HT_CAPABILITIES;
+    element[2] |= WIDTH_40_MHZ | SHORT_GUARD_40_MHZ;
+    element
+};
+
+/// What we can do with 802.11ac: frames of up to 3895 bytes, aggregates of up to 1 MB, one stream
+/// with all ten schemes, 80 MHz, short guard intervals, LDPC coding.
+const VHT_CAPABILITIES: [u8; 14] = {
+    const LDPC: u8 = 1 << 4;
+    const SHORT_GUARD_80_MHZ: u8 = 1 << 5;
+    const AGGREGATE_LEN_LOW: u8 = 1 << 7;
+    const AGGREGATE_LEN_HIGH: u8 = 0b11;
+    /// Two bits for each number of streams: ten schemes with one, no more streams.
+    const SCHEMES: [u8; 2] = [0xFE, 0xFF];
+    let mut element = [0; 14];
+    element[0] = element::VHT_CAPABILITIES;
+    element[1] = 12;
+    element[2] = LDPC | SHORT_GUARD_80_MHZ;
+    element[4] = AGGREGATE_LEN_LOW;
+    element[5] = AGGREGATE_LEN_HIGH;
+    [element[6], element[7]] = SCHEMES;
+    [element[10], element[11]] = SCHEMES;
     element
 };
 
@@ -133,15 +164,16 @@ pub enum Report {
     reason = "short-lived, and there is no heap"
 )]
 pub enum Action {
-    Listen(Channel),
+    /// Tune the radio.
+    Listen(Spectrum),
     Send(ManagementFrame),
     Report(Report),
 }
 
-pub type Actions = Vec<Action, 2>;
+pub type Actions = Vec<Action, 3>;
 
 fn actions<const N: usize>(list: [Action; N]) -> Actions {
-    const { assert!(N <= 2) };
+    const { assert!(N <= 3) };
     list.into_iter().collect()
 }
 
@@ -209,6 +241,14 @@ pub struct Station {
     pub security: Vec<u8, 64>,
 }
 
+/// The block of 80 MHz around `channel` and the rates for it, if an access point with these
+/// elements uses it and has what we need.
+fn wide(channel: Channel, rates: Rates, elements: &[u8]) -> Option<(Spectrum, Rates)> {
+    Spectrum::wide(channel)
+        .filter(|wide| center_of_80_mhz(elements) == Some(wide.center()))
+        .zip(rates.with_vht80(elements))
+}
+
 impl Station {
     /// Longer than the usual 102 ms between beacons.
     const FIND_DWELL_MS: Millis = 250;
@@ -255,11 +295,15 @@ impl Station {
         }
     }
 
-    /// The channel to be on now.
-    pub fn channel(&self) -> Channel {
+    /// What to tune to now.
+    pub fn spectrum(&self) -> Spectrum {
         match &self.state {
-            State::Finding { channel, .. } => *channel,
-            _ => self.access_point().map_or(Channel::FIRST, |ap| ap.channel),
+            State::Finding { channel, .. } => Spectrum::narrow(*channel),
+            State::Linked(ap, _) => ap.spectrum,
+            _ => Spectrum::narrow(
+                self.access_point()
+                    .map_or(Channel::FIRST, |ap| ap.spectrum.primary()),
+            ),
         }
     }
 
@@ -283,7 +327,7 @@ impl Station {
             remaining,
             since: now,
         };
-        actions([Action::Listen(channel)])
+        actions([Action::Listen(Spectrum::narrow(channel))])
     }
 
     /// Ends the link or the attempt to get one.
@@ -326,7 +370,6 @@ impl Station {
             header: Header::management(kind, self.address, ap.bssid),
             body,
             rate: ap.rates.basic,
-            channel: ap.channel,
         })
     }
 
@@ -364,36 +407,49 @@ impl Station {
             return Actions::new();
         };
         let ssid = request.ssid.clone();
-        let mut elements = Vec::<u8, 256>::new();
-        let mut add = |id: u8, data: &[u8]| {
-            // An element of ours is at most 34 bytes long, and the security element 64.
-            let _ = elements.extend_from_slice(&[id, data.len() as u8]);
-            let _ = elements.extend_from_slice(data);
-        };
-        add(element::SSID, &ssid);
-        for id in [element::RATES, element::EXTENDED_RATES] {
-            if let Some(rates) = find_element(beacon.elements, id).filter(|r| r.len() <= 32) {
-                add(id, rates);
-            }
-        }
-        let _ = elements.extend_from_slice(&self.security);
-        if ap.rates.ht.is_some() {
-            let _ = elements.extend_from_slice(&HT_CAPABILITIES);
-        }
-        if ap.qos {
-            let _ = elements.extend_from_slice(&QOS_INFORMATION);
-        }
         self.details = Details {
             ssid,
             interval: beacon.interval,
             capability: beacon.capability,
             rssi,
             beacon_elements: beacon.elements_up_to(768).iter().copied().collect(),
-            request_elements: elements,
+            request_elements: Vec::new(),
             response_elements: Vec::new(),
         };
+        self.details.request_elements = self.request_elements(&ap);
         self.state = State::Authenticating(ap, Attempt::first(now));
         actions([self.authentication(&ap)])
+    }
+
+    /// What we ask `ap` for.
+    fn request_elements(&self, ap: &AccessPoint) -> Vec<u8, 256> {
+        let mut elements = Vec::<u8, 256>::new();
+        let mut add = |id: u8, data: &[u8]| {
+            // An element of ours is at most 34 bytes long, and the security element 64.
+            let _ = elements.extend_from_slice(&[id, data.len() as u8]);
+            let _ = elements.extend_from_slice(data);
+        };
+        add(element::SSID, &self.details.ssid);
+        for id in [element::RATES, element::EXTENDED_RATES] {
+            if let Some(rates) =
+                find_element(&self.details.beacon_elements, id).filter(|r| r.len() <= 32)
+            {
+                add(id, rates);
+            }
+        }
+        let _ = elements.extend_from_slice(&self.security);
+        if ap.rates.has_aggregates() {
+            let _ = match ap.spectrum.width() {
+                Width::Mhz20 => elements.extend_from_slice(&HT_CAPABILITIES),
+                Width::Mhz80 => elements
+                    .extend_from_slice(&HT_CAPABILITIES_WIDE)
+                    .and_then(|()| elements.extend_from_slice(&VHT_CAPABILITIES)),
+            };
+        }
+        if ap.qos {
+            let _ = elements.extend_from_slice(&QOS_INFORMATION);
+        }
+        elements
     }
 
     /// Handles a management frame.
@@ -421,10 +477,13 @@ impl Station {
                 return Actions::new();
             };
             let qos = beacon.has_qos();
+            let rates = if qos { rates } else { rates.without_fast() };
+            let (spectrum, rates) = wide(*channel, rates, beacon.elements)
+                .unwrap_or((Spectrum::narrow(*channel), rates));
             let ap = AccessPoint {
                 bssid: beacon.bssid,
-                channel: *channel,
-                rates: if qos { rates } else { rates.without_ht() },
+                spectrum,
+                rates,
                 qos,
                 capability: beacon.capability,
             };
@@ -441,8 +500,13 @@ impl Station {
         }
         match (&mut self.state, frame) {
             // We must not send here any longer, and may not send on the new channel before we
-            // hear the access point there. The host looks for it.
-            (State::Linked(..), Management::Beacon(beacon)) if beacon.is_leaving_channel() => {
+            // hear the access point there. The host looks for it. The same if the network got
+            // narrower.
+            (State::Linked(..), Management::Beacon(beacon))
+                if beacon.is_leaving_channel()
+                    || ap.spectrum.width() == Width::Mhz80
+                        && center_of_80_mhz(beacon.elements) != Some(ap.spectrum.center()) =>
+            {
                 self.state = State::Idle;
                 actions([Action::Report(Report::LinkDown(ap.bssid))])
             }
@@ -482,11 +546,30 @@ impl Station {
                     return self.fail(JoinError::Refused);
                 }
                 self.details.response_elements = Vec::from_slice(elements).unwrap_or_default();
+                // The answer may give us less than the beacon promised. Then we ask again, or the
+                // access point would think that we can do more than we do.
+                let channel = ap.spectrum.primary();
+                let narrow = AccessPoint {
+                    spectrum: Spectrum::narrow(channel),
+                    rates: ap.rates.without_vht(),
+                    ..ap
+                };
+                if ap.spectrum.width() == Width::Mhz80
+                    && wide(channel, narrow.rates, elements).is_none()
+                {
+                    self.details.request_elements = self.request_elements(&narrow);
+                    self.state = State::Associating(narrow, Attempt::first(now));
+                    return actions([self.association(&narrow)]);
+                }
                 self.state = State::Linked(ap, now);
-                actions([
-                    Action::Report(Report::LinkUp(ap.bssid)),
-                    Action::Report(Report::Joined(ap.bssid)),
-                ])
+                let reports = [Report::LinkUp(ap.bssid), Report::Joined(ap.bssid)];
+                match ap.spectrum.width() {
+                    Width::Mhz20 => actions(reports.map(Action::Report)),
+                    Width::Mhz80 => {
+                        let [up, joined] = reports.map(Action::Report);
+                        actions([Action::Listen(ap.spectrum), up, joined])
+                    }
+                }
             }
             _ => Actions::new(),
         }
@@ -513,7 +596,7 @@ impl Station {
                 };
                 *channel = next;
                 *since = now;
-                actions([Action::Listen(next)])
+                actions([Action::Listen(Spectrum::narrow(next))])
             }
             State::Authenticating(ap, attempt) if attempt.timed_out(now) => {
                 let ap = *ap;
@@ -549,6 +632,7 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::dot11::split;
+    use crate::scan::Band;
 
     /// A join on a Pi 5: the argument of the `join` variable as `brcmfmac` sent it to stock
     /// 7.45.265, and what the access point sent to us, without the check sequence. Names and
@@ -590,7 +674,7 @@ mod tests {
         let mut station = Station::new(STATION);
         station.security = Vec::from_slice(SECURITY).unwrap();
         let actions = station.join(JoinRequest::parse(JOIN).unwrap(), 0);
-        assert_eq!(actions, [Action::Listen(Channel::FIRST)]);
+        assert_eq!(actions, [Action::Listen(Spectrum::narrow(Channel::FIRST))]);
         station
     }
 
@@ -638,6 +722,53 @@ mod tests {
             station.details().unwrap().response_elements,
             ASSOCIATION[30..]
         );
+    }
+
+    #[test]
+    fn only_widens_to_what_the_access_point_confirms() {
+        /// 802.11ac capabilities and operation from the answer of an access point on channel 52.
+        const RECORDED: &[u8] = &[
+            191, 12, 0xB2, 0x79, 0x89, 0x33, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0x20, 192, 5, 1, 58,
+            0, 0xFC, 0xFF,
+        ];
+        let rates = Rates::from_elements(&BEACON[36..], Band::Ghz5).unwrap();
+        let widened = |channel, elements| {
+            wide(Channel::new(channel).unwrap(), rates, elements).map(|(wide, _)| wide.chanspec())
+        };
+        assert_eq!(widened(52, RECORDED), Some(0xE03A));
+        // Another block, only one of the two elements, or a part of the second one.
+        assert_eq!(widened(36, RECORDED), None);
+        assert_eq!(widened(52, &RECORDED[14..]), None);
+        assert_eq!(widened(52, &RECORDED[..14]), None);
+        assert_eq!(widened(52, &changed(RECORDED, 16, &[0])), None);
+
+        // An access point that confirms gets one request, one that does not gets a second one.
+        for (confirms, requests) in [(true, 1), (false, 2)] {
+            let mut station = joining();
+            hear(&mut station, BEACON, 0);
+            let State::Authenticating(ap, attempt) = station.state else {
+                panic!("not authenticating");
+            };
+            let (spectrum, rates) = wide(Channel::new(52).unwrap(), ap.rates, RECORDED).unwrap();
+            let ap = AccessPoint {
+                spectrum,
+                rates,
+                ..ap
+            };
+            station.state = State::Authenticating(ap, attempt);
+            hear(&mut station, AUTHENTICATION, 0);
+            let mut answer = Vec::<u8, 512>::from_slice(ASSOCIATION).unwrap();
+            if confirms {
+                answer.extend_from_slice(RECORDED).unwrap();
+            }
+            let sent = (1..=2).find(|_| {
+                hear(&mut station, &answer, 0);
+                station.link().is_some()
+            });
+            assert_eq!(sent, Some(requests));
+            let width = if confirms { Width::Mhz80 } else { Width::Mhz20 };
+            assert_eq!(station.spectrum().width(), width);
+        }
     }
 
     #[test]
