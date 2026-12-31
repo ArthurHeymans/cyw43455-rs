@@ -55,8 +55,7 @@ fn run(
     let ap = ap.ok_or(PhyError::NoAccessPoint)?;
     report.peer = ap.bssid;
 
-    phy::tune(&mut core.phy(), ap.channel)?;
-    core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, ap.channel.chanspec());
+    phy::tune(&mut core, ap.channel)?;
     core.set_station_address(STATION);
 
     let mut tx = unsafe { TxQueue::start(&TX_MEMORY) }.map_err(|_| PhyError::DmaError)?;

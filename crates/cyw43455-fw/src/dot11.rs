@@ -292,6 +292,8 @@ pub mod element {
     pub const DS_PARAMETER: u8 = 3;
     pub const HT_CAPABILITIES: u8 = 45;
     pub const EXTENDED_RATES: u8 = 50;
+    /// Its first byte is the primary channel. At 5 GHz, only this element has it.
+    pub const HT_OPERATION: u8 = 61;
     pub const VENDOR: u8 = 221;
     /// RSN: WPA2 and newer.
     pub const SECURITY: u8 = 48;
@@ -317,9 +319,10 @@ impl<'a> Beacon<'a> {
 
     /// Whether the sender is on `channel`, as far as it says. We also hear its neighbours.
     pub fn is_on(&self, channel: Channel) -> bool {
-        find_element(self.elements, element::DS_PARAMETER)
-            .and_then(|data| data.first())
-            .is_none_or(|&number| number == channel.number())
+        [element::DS_PARAMETER, element::HT_OPERATION]
+            .into_iter()
+            .filter_map(|id| find_element(self.elements, id)?.first())
+            .all(|&number| number == channel.number())
     }
 
     /// Whether the access point knows QoS.

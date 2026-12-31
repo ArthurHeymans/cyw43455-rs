@@ -77,8 +77,7 @@ impl Radio {
         channel: Channel,
         addresses: Addresses,
     ) -> Result<(), PhyError> {
-        phy::tune(&mut core.phy(), channel)?;
-        core.write_shm16_checked(phy::SHM_CURRENT_CHANNEL, channel.chanspec());
+        phy::tune(core, channel)?;
         core.set_station_address(addresses.station);
         core.set_access_point(addresses.access_point);
         core.set_access_timing(true);

@@ -7,6 +7,7 @@ pub mod d11_report;
 pub mod dot11;
 pub mod event;
 pub mod keys;
+pub mod power;
 pub mod rate;
 pub mod scan;
 pub mod sdpcm;

@@ -19,6 +19,7 @@ use cyw43455_fw::d11_report::{
 };
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
+use cyw43455_fw::scan::Band;
 use cyw43455_fw::tx::{CIPHER_AES, PAIRWISE_KEY_SLOT, TxFifo, TxStatus};
 use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
@@ -1096,19 +1097,38 @@ impl D11Core<Suspended> {
         Ok(())
     }
 
+    /// Tells the MAC and its microcode which band they work in.
+    pub fn set_band(&mut self, band: Band) {
+        const SHM_HOST_FLAGS: ShmOffset = ShmOffset(0x5E);
+        /// Stock only sets this at 2.4 GHz.
+        const FLAG_2G: u16 = 1 << 4;
+        let mut flags = ObjMem::read_shm16(SHM_HOST_FLAGS) & !FLAG_2G;
+        let mut control = LocalRegisterCopy::<u32, MacControl::Register>::new(self.maccontrol());
+        match band {
+            Band::Ghz2 => {
+                flags |= FLAG_2G;
+                control.modify(MacControl::GMODE::SET);
+            }
+            Band::Ghz5 => control.modify(MacControl::GMODE::CLEAR),
+        }
+        ObjMem::write_shm16(SHM_HOST_FLAGS, flags);
+        D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, control.get());
+    }
+
     /// Enables D11 MAC RX in promiscuous monitor mode, clearing `macintstatus = 1`
     /// matching stock `0x001B_FF24` so a future suspend waits for a fresh `MACSSPNDD`.
     pub fn enable_rx(self) -> D11Core<RxEnabled> {
-        // Also clear PHY lock bit as stock coreinit/chanspec does.
+        // Also clear PHY lock bit as stock coreinit/chanspec does. Keep the band.
+        let gmode = self.maccontrol() & MacControl::GMODE::SET.value;
         let mc = (MacControl::EN_MAC::SET
             + MacControl::PSM_RUN::SET
             + MacControl::IHR_EN::SET
             + MacControl::INFRA::SET
             + MacControl::BCNS_PROMISC::SET
             + MacControl::WAKE::SET
-            + MacControl::DISCARD_PMQ::SET
-            + MacControl::GMODE::SET)
-            .value;
+            + MacControl::DISCARD_PMQ::SET)
+            .value
+            | gmode;
         D11.write32(D11_BASE + d11::MACINTSTATUS_OFFSET, 0xFFFF_FFFF);
         D11.write32(D11_BASE + d11::MACCONTROL_OFFSET, mc);
         // Stock 0x1BFF24 explicitly clears stale MACSSPNDD (bit 0).

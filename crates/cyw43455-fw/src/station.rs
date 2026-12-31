@@ -415,7 +415,8 @@ impl Station {
                 && beacon.is_on(*channel)
                 && beacon.ssid() == request.ssid.as_slice()
                 && self.has_wanted_security(&beacon);
-            let Some(rates) = Rates::from_elements(beacon.elements).filter(|_| is_wanted) else {
+            let rates = Rates::from_elements(beacon.elements, channel.band());
+            let Some(rates) = rates.filter(|_| is_wanted) else {
                 return Actions::new();
             };
             let qos = beacon.has_qos();

@@ -6,13 +6,14 @@ use crate::d11_queue::RxQueue;
 use crate::dma64::STATUS_LEN;
 use crate::phy_setup::{self, Op};
 use crate::phy_setup_5g;
-use crate::phy_tables;
+use crate::phy_tables::{self, ChanEntry20691};
 use crate::report;
 use cyw43455_fw::d11_report::{
     PHY_REPORT_ADDR, PHY_REPORT_MAGIC, PhyReport, RX_REPORT_ADDR, RX_REPORT_MAGIC, RX_SAMPLE_LEN,
     RxReport,
 };
 use cyw43455_fw::dot11::{self, Beacon, Management};
+use cyw43455_fw::power;
 use cyw43455_fw::scan::{Band, Channel};
 use cyw43455_regs::PhyVersion;
 use zerocopy::little_endian::U32;
@@ -23,7 +24,7 @@ const EXPECTED_PHY_TYPE: u16 = 11;
 const EXPECTED_PHY_REV: u16 = 20;
 
 /// SHM word holding the current chanspec (`M_CURCHANNEL`).
-pub const SHM_CURRENT_CHANNEL: u32 = 0x00A0;
+const SHM_CURRENT_CHANNEL: u32 = 0x00A0;
 
 /// An access point heard during the RX capture.
 #[derive(Clone, Copy, Debug)]
@@ -777,19 +778,12 @@ fn write_switch_control(phy: &mut Phy<'_>) {
     }
 }
 
-/// Frequency in MHz, and the registers of the synthesizer.
-fn synthesizer_values(channel: Channel) -> Option<(u16, [u16; 18])> {
-    let number = channel.number();
-    match channel.band() {
-        Band::Ghz2 => phy_tables::RADIO20691_2G_CHANNELS
-            .iter()
-            .find(|entry| entry.ch == number)
-            .map(|entry| (entry.freq_mhz, entry.vals)),
-        Band::Ghz5 => phy_setup_5g::CHANNELS_5G
-            .iter()
-            .find(|entry| entry.0 == number)
-            .map(|&(_, freq_mhz, values)| (freq_mhz, values)),
-    }
+fn synthesizer_entry(channel: Channel) -> Option<&'static ChanEntry20691> {
+    let channels = match channel.band() {
+        Band::Ghz2 => &phy_tables::RADIO20691_2G_CHANNELS[..],
+        Band::Ghz5 => phy_setup_5g::CHANNELS_5G,
+    };
+    channels.iter().find(|entry| entry.ch == channel.number())
 }
 
 /// Tunes Radio 20691 + AC-PHY rev 20 to a 20 MHz channel (`0x1D1938` + `0x1DC38C`).
@@ -798,7 +792,7 @@ fn tune_channel(
     channel: Channel,
     band_reset: bool,
 ) -> Result<(u16, u16), PhyError> {
-    let (freq_mhz, values) = synthesizer_values(channel).ok_or(PhyError::UnknownChannel)?;
+    let entry = synthesizer_entry(channel).ok_or(PhyError::UnknownChannel)?;
     let pick = |ghz2: u16, ghz5: u16| match channel.band() {
         Band::Ghz2 => ghz2,
         Band::Ghz5 => ghz5,
@@ -828,7 +822,7 @@ fn tune_channel(
         Band::Ghz5 => &phy_tables::BATCH_5G_PLL_CFG,
     });
 
-    // Exact Radio 20691 PLL register order from FUN_001D_1938 (values[i] == param_2[i+2]).
+    // Exact Radio 20691 PLL register order from FUN_001D_1938 (entry.vals[i] == param_2[i+2]).
     const PLL_WRITE_ORDER: [(u16, usize); 18] = [
         (0x2C, 0),
         (0x36, 1),
@@ -851,7 +845,7 @@ fn tune_channel(
     ];
     for &(reg, idx) in &PLL_WRITE_ORDER {
         if let Ok(rr) = RadioReg::try_from(reg) {
-            phy.write_radio(rr, values[idx]);
+            phy.write_radio(rr, entry.vals[idx]);
         }
     }
     if let Ok(r26) = RadioReg::try_from(0x26) {
@@ -883,7 +877,7 @@ fn tune_channel(
     }
 
     // AC-PHY channel-dependent frequency/resampler regs (FUN_001D_2A80 + 0x1CF626 + 0x1CF65A).
-    let freq = u32::from(freq_mhz);
+    let freq = u32::from(entry.freq_mhz);
     // At 5 GHz the reference is 2.25 times as fast.
     let cfo = ((3u64 * freq as u64) << 24) / u64::from(pick(3840, 8640));
     if let (Ok(r1a6), Ok(r1a7), Ok(r601)) = (
@@ -933,7 +927,7 @@ fn tune_channel(
         .find(|status| status & 0x0100 != 0)
         .ok_or(PhyError::PllUnlocked)?;
     phy.delay_us(120);
-    Ok((freq_mhz, status))
+    Ok((entry.freq_mhz, status))
 }
 
 /// Brings up the PHY and radio for 2.4 GHz. Returns the raw RC calibration results.
@@ -946,6 +940,8 @@ pub fn init(core: &mut D11Core<Suspended>) -> Result<[u32; 3], PhyError> {
 
 /// Table with the gain settings of the transmit power steps.
 const TRANSMIT_GAIN: u16 = 0x20;
+/// Table with the power for each reading of the power detector.
+const POWER_CURVE: u16 = 0x40;
 /// Table with the power offsets of the modulations.
 const POWER_OFFSETS: u16 = 0x21;
 
@@ -959,8 +955,11 @@ fn write_registers(phy: &mut Phy<'_>, ops: &[Op]) {
 }
 
 /// Changes what [`apply_recorded_setup`] left into what a 5 GHz channel needs.
-fn apply_recorded_setup_5g(phy: &mut Phy<'_>) {
+fn apply_recorded_setup_5g(phy: &mut Phy<'_>, channel: Channel) {
     write_registers(phy, phy_setup_5g::SETUP_5G_HT20);
+    if channel.number() >= 100 {
+        write_registers(phy, phy_setup_5g::SETUP_5G_UPPER);
+    }
     for (step, &[first, second, third]) in (0..).zip(&phy_setup_5g::TRANSMIT_GAINS_5G) {
         phy.write_table_u48(TRANSMIT_GAIN, step, first, second, third);
     }
@@ -1009,13 +1008,17 @@ fn set_resampler(phy: &mut Phy<'_>, band: Band, freq_mhz: u16) {
     }
 }
 
-/// Tunes to a 20 MHz channel.
-pub fn tune(phy: &mut Phy<'_>, channel: Channel) -> Result<(), PhyError> {
+/// Moves everything that depends on the channel to a 20 MHz channel.
+pub fn tune(core: &mut D11Core<Suspended>, channel: Channel) -> Result<(), PhyError> {
+    core.set_band(channel.band());
+    core.write_shm16_checked(SHM_CURRENT_CHANNEL, channel.chanspec());
+    let phy = &mut core.phy();
     let (freq_mhz, _) = tune_channel(phy, channel, true)?;
     apply_recorded_setup(phy);
     if channel.band() == Band::Ghz5 {
-        apply_recorded_setup_5g(phy);
+        apply_recorded_setup_5g(phy, channel);
     }
+    phy.write_table_u16(POWER_CURVE, 0, &power::table(channel));
     set_resampler(phy, channel.band(), freq_mhz);
     calibrate_rx_dc_offset(phy, channel.band());
     Ok(())
@@ -1050,6 +1053,7 @@ pub fn capture_rx_and_report(
     let mut fcs_ok_frames = 0u32;
 
     for (ci, channel) in [1, 6, 11].into_iter().filter_map(Channel::new).enumerate() {
+        core.set_band(channel.band());
         let (freq_mhz, pll_st) = {
             let mut phy = core.phy();
             tune_channel(&mut phy, channel, ci == 0).map_err(|e| fail_rx(&mut rep, 0xE203, e))?

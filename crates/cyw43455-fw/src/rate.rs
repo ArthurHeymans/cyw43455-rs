@@ -1,6 +1,7 @@
 //! Transmit rates and the choice between them.
 
 use crate::dot11::{element, find_element};
+use crate::scan::Band;
 use crate::station::Millis;
 use heapless::Vec;
 
@@ -115,7 +116,7 @@ pub struct Rates {
 
 impl Rates {
     /// From the elements of a beacon. `None` if there is no common rate.
-    pub fn from_elements(elements: &[u8]) -> Option<Self> {
+    pub fn from_elements(elements: &[u8], band: Band) -> Option<Self> {
         const BASIC: u8 = 0x80;
         let listed = || {
             [element::RATES, element::EXTENDED_RATES]
@@ -127,7 +128,13 @@ impl Rates {
         let has = |rate: Rate, mask: u8| {
             listed().any(|value| u16::from(value & mask) == rate.units_of_500_kbps())
         };
-        let known = || Rate::LEGACY.into_iter().filter(|&rate| has(rate, !BASIC));
+        // 802.11b does not exist at 5 GHz, whatever a beacon there says.
+        let exists = |rate: Rate| band == Band::Ghz2 || rate != Rate::Dsss1;
+        let known = || {
+            Rate::LEGACY
+                .into_iter()
+                .filter(|&rate| exists(rate) && has(rate, !BASIC))
+        };
         let is_basic = |rate: Rate| {
             listed().any(|value| {
                 value & BASIC != 0 && u16::from(value & !BASIC) == rate.units_of_500_kbps()
@@ -372,7 +379,7 @@ mod tests {
 
     #[test]
     fn finds_the_fastest_rate_that_works() {
-        let rates = Rates::from_elements(OFDM_ONLY).unwrap();
+        let rates = Rates::from_elements(OFDM_ONLY, Band::Ghz5).unwrap();
         let mut control = RateControl::new(rates);
         // Collisions happen at any rate and are no reason to slow down. The two fastest rates
         // deliver almost the same then.
@@ -386,7 +393,7 @@ mod tests {
 
     #[test]
     fn notices_that_a_slower_rate_got_better() {
-        let mut control = RateControl::new(Rates::from_elements(OFDM_ONLY).unwrap());
+        let mut control = RateControl::new(Rates::from_elements(OFDM_ONLY, Band::Ghz5).unwrap());
         let before = |rate| if rate == Rate::Ofdm48 { 50 } else { 98 };
         assert_eq!(run(&mut control, before).0, Rate::Ofdm54);
         let after = |rate| if rate == Rate::Ofdm54 { 75 } else { 100 };
@@ -395,12 +402,17 @@ mod tests {
 
     #[test]
     fn finds_the_basic_rate() {
-        assert_eq!(Rates::from_elements(OFDM_ONLY).unwrap().basic, Rate::Ofdm6);
+        assert_eq!(
+            Rates::from_elements(OFDM_ONLY, Band::Ghz5).unwrap().basic,
+            Rate::Ofdm6
+        );
         // From an older access point nearby: its 802.11b rates are the basic ones.
         let mixed = [
             1, 8, 0x82, 0x84, 0x8B, 0x0C, 0x12, 0x96, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6C,
         ];
-        assert_eq!(Rates::from_elements(&mixed).unwrap().basic, Rate::Dsss1);
-        assert_eq!(Rates::from_elements(&[1, 1, 0x84]), None);
+        let basic = |band| Rates::from_elements(&mixed, band).unwrap().basic;
+        assert_eq!(basic(Band::Ghz2), Rate::Dsss1);
+        assert!(basic(Band::Ghz5) != Rate::Dsss1);
+        assert_eq!(Rates::from_elements(&[1, 1, 0x84], Band::Ghz2), None);
     }
 }
