@@ -4,12 +4,14 @@ members = [
     "crates/cyw43455-fw",
     "crates/cyw43455-regs",
     "crates/cyw43455-tool",
+    "xtask",
 ]
 exclude = [
     "firmware/cyw43455-fw-stub",
 ]
 
 [workspace.package]
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 

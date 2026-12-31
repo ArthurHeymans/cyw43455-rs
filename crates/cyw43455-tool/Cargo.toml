@@ -1,9 +1,8 @@
 [package]
 name = "cyw43455-tool"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 cyw43455-fw.workspace = true
-zerocopy.workspace = true
