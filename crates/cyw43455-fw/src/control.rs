@@ -46,6 +46,10 @@ pub enum Request {
     SetSecurity(Vec<u8, 64>),
     ChangeKey(KeyCommand),
     SetRole(Role),
+    /// Whether to sleep when there is nothing to do.
+    SetPowerSave(bool),
+    /// After how many milliseconds without traffic.
+    SetIdleTime(u32),
     Join(JoinRequest),
     Leave,
 }
@@ -156,6 +160,7 @@ impl Control {
                     .ok_or(CommandError::NotAssociated)?;
                 let beacon = Beacon {
                     bssid: ap.bssid,
+                    timestamp: 0,
                     interval: details.interval,
                     capability: details.capability,
                     elements: &details.beacon_elements,
@@ -338,7 +343,15 @@ impl Control {
             b"vndr_ie" => Ok(None),
             // Regulatory data. We have our own channel list and only listen.
             b"clmload" => Ok(None),
-            b"mpc" | b"join_pref" | b"bcn_timeout" | b"roam_off" | b"pm2_sleep_ret" => Ok(None),
+            b"mpc" | b"join_pref" | b"bcn_timeout" | b"roam_off" => Ok(None),
+            b"pm2_sleep_ret" => {
+                /// The access point needs some time to send us what it kept. The host does not
+                /// ask for more than the upper limit.
+                const IDLE_MS: core::ops::RangeInclusive<u32> = 50..=2000;
+                let ms = argument.first_chunk().ok_or(CommandError::BadArgument)?;
+                let ms = u32::from_le_bytes(*ms).clamp(*IDLE_MS.start(), *IDLE_MS.end());
+                Ok(Some(Request::SetIdleTime(ms)))
+            }
             // The receiver does not filter yet, so every group address already gets through.
             b"mcast_list" | b"allmulti" => Ok(None),
             _ => Err(CommandError::Unsupported),
@@ -377,7 +390,6 @@ impl Control {
             | SET_INFRASTRUCTURE
             | SET_ROAM_TRIGGER
             | SET_ROAM_DELTA
-            | SET_POWER_SAVE
             | SET_SCAN_CHANNEL_TIME
             | SET_SCAN_UNASSOCIATED_TIME
             | AUTHORIZE
@@ -389,6 +401,17 @@ impl Control {
                     U32::read_from_prefix(argument).map_err(|_| CommandError::BufferTooShort)?;
                 self.passive_dwell_ms = ms.get();
                 Ok(None)
+            }
+            SET_POWER_SAVE => {
+                /// Two ways to fetch frames from the access point. We only have the second one.
+                const ON: core::ops::RangeInclusive<u32> = 1..=2;
+                const OFF: u32 = 0;
+                let mode = argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
+                match u32::from_le_bytes(*mode) {
+                    OFF => Ok(Some(Request::SetPowerSave(false))),
+                    mode if ON.contains(&mode) => Ok(Some(Request::SetPowerSave(true))),
+                    _ => Err(CommandError::BadArgument),
+                }
             }
             LEAVE => Ok(Some(Request::Leave)),
             SCAN => Ok(Some(Request::Scan(ScanCommand::Abort))),

@@ -64,8 +64,11 @@ const RESOURCES: &[(u32, u32, u32)] = &[
 ];
 /// Resources that may be turned on when a core asks for its clock.
 const MAX_RESOURCES: u32 = 0x7FFF_FFFF;
-/// Resources kept on: everything the HT clock needs. Stock drops to `1` when it sleeps.
+/// Resources kept on: everything the HT clock needs.
 const HT_RESOURCES: u32 = 0x3FCA_3FF7;
+
+/// Resources kept on while the radio sleeps. A core that asks for its clock still gets it.
+const SLEEP_RESOURCES: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtClockTimeout;
@@ -77,6 +80,16 @@ fn write_indexed(address: BarReg<u32>, data: BarReg<u32>, words: &[(u32, u32)]) 
         addr_reg.set(index);
         data_reg.set(value);
     }
+}
+
+/// Lets the PMU turn off what nobody uses.
+pub fn set_sleeping(sleeping: bool) {
+    let resources = if sleeping {
+        SLEEP_RESOURCES
+    } else {
+        HT_RESOURCES
+    };
+    CHIPCOMMON.reg(cc::MIN_RES_MASK).set(resources);
 }
 
 /// Programs the PMU and waits for the HT clock.

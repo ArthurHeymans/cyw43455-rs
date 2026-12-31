@@ -9,6 +9,7 @@ pub mod event;
 pub mod keys;
 pub mod pll;
 pub mod power;
+pub mod power_save;
 pub mod predistortion;
 pub mod rate;
 pub mod reorder;

@@ -114,6 +114,7 @@ fn exchange(
             };
             report.completed += 1;
             let series = tx.complete(&status);
+            let series = series.and_then(|frame| frame.series);
             let rate = series.map(|[rate, ..]| rate);
             let tries = status.attempts(series.unwrap_or([Rate::Dsss1; 3]));
             report.attempts += u32::from(tries[0].made);

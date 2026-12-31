@@ -8,6 +8,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 pub type MacAddr = [u8; 6];
 pub const BROADCAST: MacAddr = [0xFF; 6];
 
+/// The numbers an access point gives to stations.
+pub const STATION_IDS: core::ops::RangeInclusive<u16> = 1..=2007;
+
 pub const fn is_group(address: MacAddr) -> bool {
     address[0] & 1 != 0
 }
@@ -98,6 +101,14 @@ impl Header {
     pub fn bridge_greeting(station: MacAddr, access_point: MacAddr) -> Self {
         Self {
             flags: BOTH_WAYS,
+            ..Self::empty(station, access_point)
+        }
+    }
+
+    /// An empty frame. The microcode adds whether we sleep.
+    pub fn empty(station: MacAddr, access_point: MacAddr) -> Self {
+        Self {
+            flags: flags::TO_NETWORK,
             ..Self::management(Kind::Null, station, access_point)
         }
     }
@@ -135,6 +146,8 @@ pub enum Management<'a> {
     },
     Association {
         status: u16,
+        /// Our number in this network.
+        id: u16,
         elements: &'a [u8],
     },
     /// Deauthentication or disassociation, as the kind says.
@@ -265,6 +278,8 @@ impl<'a> Management<'a> {
             // Capability, status, association ID, elements.
             Kind::AssociationResponse => Self::Association {
                 status: word(2)?,
+                // The top bits are always set.
+                id: word(4)? & 0x3FFF,
                 elements: complete_elements(body.get(6..)?),
             },
             kind @ (Kind::Deauthentication | Kind::Disassociation) => {
@@ -276,10 +291,32 @@ impl<'a> Management<'a> {
     }
 }
 
+/// What a beacon says about frames that wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traffic<'a> {
+    /// Every how many beacons the access point sends frames for everyone.
+    pub group_period: u8,
+    first: u8,
+    /// One bit per station, from byte `first` on.
+    map: &'a [u8],
+}
+
+impl Traffic<'_> {
+    /// Whether there are frames for station `id`.
+    pub fn is_waiting_for(&self, id: u16) -> bool {
+        usize::from(id / 8)
+            .checked_sub(usize::from(self.first))
+            .and_then(|at| self.map.get(at))
+            .is_some_and(|bits| bits & 1 << (id % 8) != 0)
+    }
+}
+
 /// A received beacon or probe response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Beacon<'a> {
     pub bssid: MacAddr,
+    /// The clock of the sender, in us.
+    pub timestamp: u64,
     pub interval: u16,
     pub capability: u16,
     /// Information elements, up to the last complete one.
@@ -290,6 +327,8 @@ pub mod element {
     pub const SSID: u8 = 0;
     pub const RATES: u8 = 1;
     pub const DS_PARAMETER: u8 = 3;
+    /// For whom the access point has frames.
+    pub const TRAFFIC: u8 = 5;
     pub const CHANNEL_SWITCH: u8 = 37;
     pub const HT_CAPABILITIES: u8 = 45;
     pub const EXTENDED_RATES: u8 = 50;
@@ -321,6 +360,7 @@ impl<'a> Beacon<'a> {
         let (fixed, elements) = body.split_at_checked(FIXED_LEN)?;
         Some(Self {
             bssid: header.third,
+            timestamp: u64::from_le_bytes(*fixed.first_chunk()?),
             interval: u16::from_le_bytes([fixed[8], fixed[9]]),
             capability: u16::from_le_bytes([fixed[10], fixed[11]]),
             elements: complete_elements(elements),
@@ -345,6 +385,22 @@ impl<'a> Beacon<'a> {
         [element::CHANNEL_SWITCH, element::EXTENDED_CHANNEL_SWITCH]
             .into_iter()
             .any(|id| find_element(self.elements, id).is_some())
+    }
+
+    /// For whom the access point has frames. `None` for a probe response.
+    pub fn traffic(&self) -> Option<Traffic<'a>> {
+        /// Of the third byte. The rest of it is the number of the first byte of the map.
+        const GROUP: u8 = 1 << 0;
+        let &[count, group_period, control, ref map @ ..] =
+            find_element(self.elements, element::TRAFFIC)?
+        else {
+            return None;
+        };
+        (count < group_period && !map.is_empty()).then_some(Traffic {
+            group_period,
+            first: control & !GROUP,
+            map,
+        })
     }
 
     /// Whether the access point knows QoS.
@@ -668,5 +724,36 @@ mod tests {
         };
         assert!(fits_role(&own_copy, [0x08, 0x06], Role::Bridge));
         assert!(!fits_role(&own_copy, [0x08, 0x06], Role::Station));
+    }
+
+    #[test]
+    fn finds_out_whether_frames_wait() {
+        let mut recorded = *include_bytes!("../tests/data/join_beacon.bin");
+        let (header, body) = split(&mut recorded).unwrap();
+        let Some(Management::Beacon(recorded)) = Management::parse(&header, body) else {
+            std::panic!("not a beacon");
+        };
+        let traffic = recorded.traffic().unwrap();
+        assert_eq!(traffic.group_period, 2);
+        assert!(!STATION_IDS.into_iter().any(|id| traffic.is_waiting_for(id)));
+
+        let elements = |tim: &'static [u8]| Beacon {
+            elements: tim,
+            ..recorded
+        };
+        // The map starts at byte 2. There are also frames for everyone.
+        let beacon = elements(&[element::TRAFFIC, 5, 0, 2, 2 | 1, 0x02, 0x80]);
+        let traffic = beacon.traffic().unwrap();
+        for id in STATION_IDS {
+            assert_eq!(traffic.is_waiting_for(id), [17, 31].contains(&id), "{id}");
+        }
+        // Cut short, or with a count that cannot be.
+        for tim in [
+            &[element::TRAFFIC, 3, 0, 2, 0][..],
+            &[element::TRAFFIC, 4, 2, 2, 0, 0],
+            &[element::TRAFFIC, 4, 0, 0, 0, 0],
+        ] {
+            assert_eq!(elements(tim).traffic(), None);
+        }
     }
 }

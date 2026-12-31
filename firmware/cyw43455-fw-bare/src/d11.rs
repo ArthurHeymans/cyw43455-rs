@@ -19,8 +19,10 @@ use cyw43455_fw::d11_report::{
 };
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
+use cyw43455_fw::power_save::{Clocks, Schedule};
 use cyw43455_fw::scan::Band;
 use cyw43455_fw::spectrum::Width;
+use cyw43455_fw::station::Millis;
 use cyw43455_fw::tx::{CIPHER_AES, PAIRWISE_KEY_SLOT, TxFifo, TxStatus};
 use cyw43455_regs::tx::TxStatusWord0;
 use cyw43455_regs::{
@@ -1114,7 +1116,86 @@ impl D11Core<Suspended> {
     }
 }
 
+/// What the microcode knows about the beacons of the access point, in its memory.
+mod sleep {
+    use super::ShmOffset;
+
+    pub const INTERVAL: ShmOffset = ShmOffset(0xE8E);
+    pub const GROUP_PERIOD: ShmOffset = ShmOffset(0xE90);
+    pub const FLAGS: ShmOffset = ShmOffset(0xE92);
+    pub const MAY_SLEEP: u16 = 1 << 5;
+    pub const NEXT_BEACON: ShmOffset = ShmOffset(0xE94);
+    /// How far the clock of the access point is ahead of ours: the low bits of the number that
+    /// the microcode updates with each beacon. It corrects the time of the next beacon as well.
+    pub const AHEAD: [ShmOffset; 2] = [ShmOffset(0xEEE), ShmOffset(0xEF0)];
+    pub const STATE: ShmOffset = ShmOffset(0x40);
+    pub const STATE_ACTIVE: u16 = 2;
+}
+
 impl D11Core<RxEnabled> {
+    /// Our clock, in us.
+    fn time_us(&self) -> u64 {
+        let high = || D11.reg(d11::TSF_TIMERHIGH).get();
+        loop {
+            let before = high();
+            let low = self.tsf_low();
+            if high() == before {
+                return u64::from(before) << 32 | u64::from(low);
+            }
+        }
+    }
+
+    /// From now on, every frame tells the access point that we sleep.
+    pub fn announce_sleep(&mut self) {
+        D11.reg(d11::MACCONTROL).modify(MacControl::HPS::SET);
+    }
+
+    /// Lets the microcode sleep between beacons. Only after [`Self::announce_sleep`].
+    pub fn sleep(&mut self, schedule: Schedule, now: Millis) {
+        let ahead_us = || {
+            let [low, high] = sleep::AHEAD.map(|part| u32::from(ObjMem::read_shm16(part)));
+            high << 16 | low
+        };
+        let mut ahead = ahead_us();
+        // The microcode writes the parts one by one.
+        loop {
+            let again = ahead_us();
+            if again == ahead {
+                break;
+            }
+            ahead = again;
+        }
+        let next = schedule.next_beacon(Clocks {
+            now,
+            mac_us: self.time_us(),
+            ahead_us: ahead,
+        });
+        ObjMem::write_shm16(sleep::NEXT_BEACON, next);
+        ObjMem::write_shm16(sleep::GROUP_PERIOD, schedule.group_period().into());
+        ObjMem::write_shm16(sleep::FLAGS, sleep::MAY_SLEEP);
+        // Makes the rest valid.
+        ObjMem::write_shm16(sleep::INTERVAL, schedule.interval_ticks());
+        D11.reg(d11::MACCONTROL).modify(MacControl::WAKE::CLEAR);
+    }
+
+    /// Wakes the microcode up, and stops telling the access point that we sleep. That takes up to
+    /// 0.5 ms. Returns whether it woke up.
+    pub fn wake(&mut self) -> bool {
+        const LIMIT_US: u32 = 20_000;
+        const STEP_US: u32 = 10;
+        D11.reg(d11::MACCONTROL)
+            .modify(MacControl::WAKE::SET + MacControl::HPS::CLEAR);
+        let woke = (0..LIMIT_US / STEP_US).any(|_| {
+            let is_active = ObjMem::read_shm16(sleep::STATE) == sleep::STATE_ACTIVE;
+            if !is_active {
+                delay_us(STEP_US);
+            }
+            is_active
+        });
+        ObjMem::write_shm16(sleep::INTERVAL, 0);
+        woke
+    }
+
     /// Whether the channel counts as busy without a frame arriving: only its energy is above the
     /// limit.
     pub fn hears_only_energy(&self) -> bool {
