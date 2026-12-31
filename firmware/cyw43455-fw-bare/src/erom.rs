@@ -7,11 +7,12 @@ use tock_registers::LocalRegisterCopy;
 use zerocopy::little_endian::U32;
 
 pub fn scan_erom(erom_ptr: u32, out: &mut [CoreInfo; MAX_CORES]) -> usize {
+    let read = |addr: u32| EROM.read32(addr.wrapping_sub(EROM.base() as u32));
     let mut p = erom_ptr;
     let mut count = 0usize;
 
     for _ in 0..256 {
-        let w = EROM.read32(p as usize);
+        let w = read(p);
         let desc = LocalRegisterCopy::<u32, DmpDesc::Register>::new(w);
         match desc.read_as_enum(DmpDesc::KIND) {
             Some(DmpDesc::KIND::Value::Eot) => break,
@@ -23,9 +24,7 @@ pub fn scan_erom(erom_ptr: u32, out: &mut [CoreInfo; MAX_CORES]) -> usize {
         }
 
         let comp_a = LocalRegisterCopy::<u32, DmpCompA::Register>::new(w);
-        let comp_b = LocalRegisterCopy::<u32, DmpCompB::Register>::new(
-            EROM.read32(p.wrapping_add(4) as usize),
-        );
+        let comp_b = LocalRegisterCopy::<u32, DmpCompB::Register>::new(read(p.wrapping_add(4)));
         p = p.wrapping_add(8);
 
         let designer = comp_a.read(DmpCompA::DESIGNER);
@@ -44,28 +43,28 @@ pub fn scan_erom(erom_ptr: u32, out: &mut [CoreInfo; MAX_CORES]) -> usize {
         let mut wrapbase = 0u32;
 
         for _ in 0..32 {
-            let aw = EROM.read32(p as usize);
+            let aw = read(p);
             let ad = LocalRegisterCopy::<u32, DmpDesc::Register>::new(aw);
             match ad.read_as_enum(DmpDesc::KIND) {
                 Some(DmpDesc::KIND::Value::Eot) | Some(DmpDesc::KIND::Value::Component) => break,
                 Some(DmpDesc::KIND::Value::Address) | Some(DmpDesc::KIND::Value::AddressExt) => {
-                    let is_ext_addr = (aw & 0x8) != 0;
+                    let af = LocalRegisterCopy::<u32, DmpAddr::Register>::new(aw);
                     p = p.wrapping_add(4);
                     // 64-bit base address descriptor (kind 0xD) carries a high 32-bit word.
-                    if is_ext_addr {
+                    if af.is_set(DmpAddr::EXT) {
                         p = p.wrapping_add(4);
                     }
-                    let af = LocalRegisterCopy::<u32, DmpAddr::Register>::new(aw);
                     let stype = af.read_as_enum(DmpAddr::SLAVE_TYPE);
                     let abase = af.read(DmpAddr::ADDR_BASE) << 12;
                     let port = af.read(DmpAddr::PORT_NUM);
                     if af.read_as_enum(DmpAddr::SIZE_TYPE)
                         == Some(DmpAddr::SIZE_TYPE::Value::SzDesc)
                     {
-                        let sw = EROM.read32(p as usize);
+                        let sw = read(p);
                         p = p.wrapping_add(4);
                         // Size descriptor bit 3 (0x8) indicates a 64-bit size extension word.
-                        if (sw & 0x8) != 0 {
+                        if LocalRegisterCopy::<u32, DmpAddr::Register>::new(sw).is_set(DmpAddr::EXT)
+                        {
                             p = p.wrapping_add(4);
                         }
                     }

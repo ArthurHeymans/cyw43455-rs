@@ -10,6 +10,17 @@ license = "MIT OR Apache-2.0"
 cyw43455-fw = { path = "../../crates/cyw43455-fw" }
 cyw43455-regs = { path = "../../crates/cyw43455-regs" }
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
 [profile.release]
 opt-level = "s"
 lto = true

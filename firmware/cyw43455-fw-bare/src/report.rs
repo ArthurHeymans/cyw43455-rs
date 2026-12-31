@@ -1,7 +1,6 @@
 //! Reports the SDIO loader polls for in the telemetry page.
 
-use crate::mmio::dmb;
-use core::ptr;
+use crate::mmio::{shared_publish, shared_write};
 
 /// Writes `report`, then the magic in its first 8 bytes, so the loader never reads half a report.
 ///
@@ -10,10 +9,8 @@ use core::ptr;
 pub unsafe fn publish<T: Copy>(address: u32, report: &T, magic: [u8; 8]) {
     let slot = address as *mut T;
     unsafe {
-        ptr::write_volatile(slot, *report);
-        ptr::write_volatile(slot.cast(), [0u8; 8]);
-        dmb();
-        ptr::write_volatile(slot.cast(), magic);
+        shared_write(slot, *report);
+        shared_write(slot.cast(), [0u8; 8]);
+        shared_publish(slot.cast(), magic);
     }
-    dmb();
 }

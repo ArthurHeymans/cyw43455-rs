@@ -1,6 +1,8 @@
 //! Scan requests from the host ("escan") and the results we report.
 
 use crate::dot11::{Beacon, MacAddr};
+use cyw43455_regs::Chanspec;
+use tock_registers::LocalRegisterCopy;
 use zerocopy::little_endian::{I16, U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -55,17 +57,17 @@ impl Channel {
     }
     /// The channel at 20 MHz, as the host and the microcode encode it.
     pub const fn chanspec(self) -> u16 {
-        const WIDTH_20_MHZ: u16 = 0x1000;
         let band = match self.band() {
-            Band::Ghz2 => 0,
-            Band::Ghz5 => 0xC000,
+            Band::Ghz2 => Chanspec::BAND::Band2G.value,
+            Band::Ghz5 => Chanspec::BAND::Band5G.value,
         };
-        band | WIDTH_20_MHZ | self.0 as u16
+        band | Chanspec::BANDWIDTH::Bw20.value | self.0 as u16
     }
 
     /// `None` for wider channels.
     pub fn from_chanspec(chanspec: u16) -> Option<Self> {
-        let [number, _] = chanspec.to_le_bytes();
+        let number = LocalRegisterCopy::<u16, Chanspec::Register>::new(chanspec)
+            .read(Chanspec::CHANNEL) as u8;
         Self::new(number).filter(|channel| channel.chanspec() == chanspec)
     }
 }

@@ -140,7 +140,7 @@ impl Control {
         const INTERFACE_VERSION: u32 = 2;
 
         match number {
-            GET_VERSION => answer(out, &INTERFACE_VERSION.to_le_bytes()),
+            GET_VERSION => answer(out, U32::new(INTERFACE_VERSION).as_bytes()),
             GET_REVISION_INFO => answer(out, self.revision.as_bytes()),
             GET_BSSID => {
                 let ap = station.link().ok_or(CommandError::NotAssociated)?;
@@ -190,10 +190,8 @@ impl Control {
             0x03, 0xA4, 0, 0, 0x27, 0xA4, 0, 0, 0x42, 0x43, 0x5E, 0, 0x62, 0x32, 0x2F, 0,
         ];
 
-        let number = |value: u32| value.to_le_bytes();
-        let about = argument
-            .first_chunk()
-            .map_or(0, |bytes| u32::from_le_bytes(*bytes));
+        let number = |value: u32| U32::new(value);
+        let about = U32::read_from_prefix(argument).map_or(0, |(value, _)| value.get());
         let details = || station.details().ok_or(CommandError::NotAssociated);
         match name {
             b"cur_etheraddr" => answer(out, &station.address()),
@@ -211,38 +209,40 @@ impl Control {
             }
             // `brcmfmac` reports our channel as one with 802.11n. If we said that we do not have
             // that, Linux would take it for a forbidden channel and leave the network.
-            b"nmode" => answer(out, &number(1)),
-            b"vhtmode" => answer(out, &number(1)),
+            b"nmode" => answer(out, number(1).as_bytes()),
+            b"vhtmode" => answer(out, number(1).as_bytes()),
             // If these left out what we use, Linux would leave the network a minute later.
             b"bw_cap" => answer(
                 out,
-                &number(match about {
+                number(match about {
                     BAND_5G => WIDTH_20_MHZ | WIDTH_80_MHZ,
                     _ => WIDTH_20_MHZ,
-                }),
+                })
+                .as_bytes(),
             ),
-            b"rxchain" => answer(out, &number(1)),
+            b"rxchain" => answer(out, number(1).as_bytes()),
             b"chanspecs" => {
                 // The host wants the narrow ones first.
                 let narrow = Channel::all().map(Spectrum::narrow);
                 let channels = narrow.chain(Channel::all().filter_map(Spectrum::wide));
-                let (count, list) = out
-                    .split_first_chunk_mut::<4>()
-                    .ok_or(CommandError::BufferTooShort)?;
-                *count = number(channels.clone().count() as u32);
-                let entries = list.as_chunks_mut().0;
-                if entries.len() < channels.clone().count() {
-                    return Err(CommandError::BufferTooShort);
-                }
+                let n = channels.clone().count();
+                let (count, list) =
+                    U32::mut_from_prefix(out).map_err(|_| CommandError::BufferTooShort)?;
+                let (entries, _) = <[U32]>::mut_from_prefix_with_elems(list, n)
+                    .map_err(|_| CommandError::BufferTooShort)?;
+                *count = number(n as u32);
                 for (entry, channel) in entries.iter_mut().zip(channels) {
                     *entry = number(u32::from(channel.chanspec()));
                 }
                 Ok(())
             }
-            b"chanspec" => answer(out, &number(u32::from(station.spectrum().chanspec()))),
+            b"chanspec" => answer(
+                out,
+                number(u32::from(station.spectrum().chanspec())).as_bytes(),
+            ),
             b"wpa_auth" => answer(out, &self.key_management),
             b"wsec" => answer(out, &self.ciphers),
-            b"4addr" => answer(out, &number(u32::from(self.role == Role::Bridge))),
+            b"4addr" => answer(out, number(u32::from(self.role == Role::Bridge)).as_bytes()),
             b"assoc_info" => {
                 let details = details()?;
                 let lens = [
@@ -263,7 +263,10 @@ impl Control {
                     Some(channel) if channel.is_shared_with_radar() => CHANNEL_RADAR,
                     _ => 0,
                 };
-                answer(out, &number(CHANNEL_VALID | CHANNEL_PASSIVE | radar))
+                answer(
+                    out,
+                    number(CHANNEL_VALID | CHANNEL_PASSIVE | radar).as_bytes(),
+                )
             }
             _ => Err(CommandError::Unsupported),
         }
@@ -382,8 +385,9 @@ impl Control {
             | SET_WEP_RESTRICT
             | SET_FAKE_FRAGMENTS => Ok(None),
             SET_SCAN_PASSIVE_TIME => {
-                let ms = argument.first_chunk().ok_or(CommandError::BufferTooShort)?;
-                self.passive_dwell_ms = u32::from_le_bytes(*ms);
+                let (ms, _) =
+                    U32::read_from_prefix(argument).map_err(|_| CommandError::BufferTooShort)?;
+                self.passive_dwell_ms = ms.get();
                 Ok(None)
             }
             LEAVE => Ok(Some(Request::Leave)),

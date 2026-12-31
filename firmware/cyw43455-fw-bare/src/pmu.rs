@@ -6,11 +6,11 @@
 //! over SDIO on a Pi 5 (37.4 MHz crystal).
 
 use crate::mmio::CHIPCOMMON;
+use cyw43455_regs::BarReg;
 use cyw43455_regs::chipcommon as cc;
 use cyw43455_regs::chipcommon::{ClockControlStatus, PmuControl};
-use tock_registers::LocalRegisterCopy;
+use tock_registers::{Read, Write};
 
-const CHIPCOMMON_BASE: usize = 0x1800_0000;
 const CRYSTAL_KHZ: u32 = 37_400;
 
 /// `chipcontrol` words: pad, LDO and clock-gating options.
@@ -70,57 +70,41 @@ const HT_RESOURCES: u32 = 0x3FCA_3FF7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtClockTimeout;
 
-fn read(offset: usize) -> u32 {
-    CHIPCOMMON.read32(CHIPCOMMON_BASE + offset)
-}
-
-fn write(offset: usize, value: u32) {
-    CHIPCOMMON.write32(CHIPCOMMON_BASE + offset, value);
-}
-
-fn write_indexed(address: usize, data: usize, words: &[(u32, u32)]) {
+fn write_indexed(address: BarReg<u32>, data: BarReg<u32>, words: &[(u32, u32)]) {
+    let addr_reg = CHIPCOMMON.reg(address);
+    let data_reg = CHIPCOMMON.reg(data);
     for &(index, value) in words {
-        write(address, index);
-        write(data, value);
+        addr_reg.set(index);
+        data_reg.set(value);
     }
 }
 
 /// Programs the PMU and waits for the HT clock.
 pub fn init() -> Result<(), HtClockTimeout> {
-    write_indexed(
-        cc::CHIPCTL_ADDR_OFFSET,
-        cc::CHIPCTL_DATA_OFFSET,
-        CHIP_CONTROL,
-    );
-    write_indexed(
-        cc::REGCTL_ADDR_OFFSET,
-        cc::REGCTL_DATA_OFFSET,
-        REGULATOR_CONTROL,
-    );
-    write_indexed(cc::PLLCTL_ADDR_OFFSET, cc::PLLCTL_DATA_OFFSET, PLL_CONTROL);
+    write_indexed(cc::CHIPCTL_ADDR, cc::CHIPCTL_DATA, CHIP_CONTROL);
+    write_indexed(cc::REGCTL_ADDR, cc::REGCTL_DATA, REGULATOR_CONTROL);
+    write_indexed(cc::PLLCTL_ADDR, cc::PLLCTL_DATA, PLL_CONTROL);
+    let res_sel = CHIPCOMMON.reg(cc::RES_TABLE_SEL);
+    let res_dep = CHIPCOMMON.reg(cc::RES_DEP_MASK);
+    let res_timer = CHIPCOMMON.reg(cc::RES_UPDN_TIMER);
     for &(index, depends_on, delays) in RESOURCES {
-        write(cc::RES_TABLE_SEL_OFFSET, index);
-        write(cc::RES_DEP_MASK_OFFSET, depends_on);
-        write(cc::RES_UPDN_TIMER_OFFSET, delays);
+        res_sel.set(index);
+        res_dep.set(depends_on);
+        res_timer.set(delays);
     }
     // Latch the PLL words, then let the PMU raise the resources.
-    let mut control =
-        LocalRegisterCopy::<u32, PmuControl::Register>::new(read(cc::PMU_CONTROL_OFFSET));
-    control.modify(
+    CHIPCOMMON.reg(cc::PMU_CONTROL).modify(
         PmuControl::CRYSTAL_FREQUENCY.val(15)
             + PmuControl::ILP_DIVIDER.val(CRYSTAL_KHZ / 128)
             + PmuControl::NO_ILP_ON_WAIT::SET
             + PmuControl::PLL_CONTROL_UPDATE::SET,
     );
-    write(cc::PMU_CONTROL_OFFSET, control.get());
-    write(cc::MAX_RES_MASK_OFFSET, MAX_RESOURCES);
-    write(cc::MIN_RES_MASK_OFFSET, HT_RESOURCES);
+    CHIPCOMMON.reg(cc::MAX_RES_MASK).set(MAX_RESOURCES);
+    CHIPCOMMON.reg(cc::MIN_RES_MASK).set(HT_RESOURCES);
 
+    let clk_ctl = CHIPCOMMON.reg(cc::CLK_CTL_ST);
     (0..100_000)
-        .map(|_| {
-            LocalRegisterCopy::<u32, ClockControlStatus::Register>::new(read(cc::CLK_CTL_ST_OFFSET))
-        })
-        .any(|status| status.is_set(ClockControlStatus::HT_AVAILABLE))
+        .any(|_| clk_ctl.is_set(ClockControlStatus::HT_AVAILABLE))
         .then_some(())
         .ok_or(HtClockTimeout)
 }

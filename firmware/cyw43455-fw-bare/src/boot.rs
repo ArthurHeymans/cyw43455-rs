@@ -1,7 +1,8 @@
 //! Entry point, exception vectors and the setup every program needs.
 
 use crate::{exception, halt_always, mpu, pmu};
-use core::arch::{asm, global_asm};
+use aarch32_cpu::register::{Pmccntr, Pmcntenset, Pmcr};
+use core::arch::global_asm;
 use core::ptr;
 
 global_asm!(
@@ -59,22 +60,13 @@ global_asm!(
 
 fn enable_cycle_counter() {
     unsafe {
-        asm!(
-            "mcr p15, 0, {pmcr}, c9, c12, 0",
-            "mcr p15, 0, {en},   c9, c12, 1",
-            pmcr = in(reg) 0x5u32,
-            en = in(reg) (1u32 << 31),
-            options(nomem, nostack, preserves_flags),
-        );
+        Pmcr::write(Pmcr(0x5));
+        Pmcntenset::write(Pmcntenset(1 << 31));
     }
 }
 
 pub fn read_pmccntr() -> u32 {
-    let val: u32;
-    unsafe {
-        asm!("mrc p15, 0, {v}, c9, c13, 0", v = out(reg) val, options(nomem, nostack, preserves_flags));
-    }
-    val
+    Pmccntr::read().0
 }
 
 /// Sets up memory protection, the cycle counter and the clocks, and clears the telemetry page.

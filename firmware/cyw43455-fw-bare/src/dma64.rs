@@ -1,15 +1,17 @@
 //! Broadcom DMA64 descriptor ring and typestate channel driver for SDIO core rev 21.
 
-use crate::mmio::{RegisterWindow, SDIODEV, dmb};
+use crate::mmio::{MmioWindow, SDIODEV, dmb, shared_read, shared_write};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::sdpcm::{RX_HW_HDR_LEN, RXF_ERR_MASK};
 use cyw43455_regs::{
-    D64DescCtrl1, D64DescCtrl2, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, dma64,
+    D64DescCtrl1, D64DescCtrl2, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, dma64, sdiodev,
 };
-use tock_registers::LocalRegisterCopy;
+use heapless::Vec;
+use tock_registers::Read;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -39,9 +41,8 @@ pub enum Burst {
 }
 
 pub trait Direction {
-    const BASE: usize;
     const BURST: Burst;
-    fn window() -> &'static RegisterWindow;
+    fn window() -> MmioWindow;
 }
 
 pub trait TxDirection: Direction {}
@@ -59,18 +60,16 @@ impl RxDirection for Rx {
 }
 
 impl Direction for Tx {
-    const BASE: usize = 0x1800_4200;
     const BURST: Burst = Burst::Bytes64;
-    fn window() -> &'static RegisterWindow {
-        &SDIODEV
+    fn window() -> MmioWindow {
+        SDIODEV.subwindow(sdiodev::XMT0_OFFSET as u32, 0x20)
     }
 }
 
 impl Direction for Rx {
-    const BASE: usize = 0x1800_4220;
     const BURST: Burst = Burst::Bytes64;
-    fn window() -> &'static RegisterWindow {
-        &SDIODEV
+    fn window() -> MmioWindow {
+        SDIODEV.subwindow(sdiodev::RCV0_OFFSET as u32, 0x20)
     }
 }
 
@@ -115,12 +114,9 @@ pub enum Arrival {
 }
 
 fn wait_state<D: Direction>(target: D64Status0::STATE::Value) -> Result<(), DmaError> {
-    let win = D::window();
+    let status0 = D::window().reg(dma64::STATUS0);
     for _ in 0..50_000 {
-        let s = LocalRegisterCopy::<u32, D64Status0::Register>::new(
-            win.read32(D::BASE + dma64::STATUS0_OFFSET),
-        );
-        if s.read_as_enum(D64Status0::STATE) == Some(target) {
+        if status0.read_as_enum(D64Status0::STATE) == Some(target) {
             return Ok(());
         }
         core::hint::spin_loop();
@@ -135,18 +131,17 @@ impl Channel<Tx, Disabled> {
     /// next core reset. The queue still takes frames but never sends them.
     ///
     /// # Safety
-    /// Caller must hold exclusive ownership of `Tx::BASE`.
+    /// Caller must hold exclusive ownership of the SDIO TX channel.
     pub unsafe fn reset_tx() -> Result<Self, DmaError> {
         let win = Tx::window();
+        let ctrl = win.dma_reg(dma64::TX_CONTROL);
+        let status0 = win.reg(dma64::STATUS0);
         unsafe {
-            win.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, D64TxCtrl::SE::SET.value);
+            ctrl.write(D64TxCtrl::SE::SET);
         }
         let mut suspended = false;
         for _ in 0..50_000 {
-            let s = LocalRegisterCopy::<u32, D64Status0::Register>::new(
-                win.read32(Tx::BASE + dma64::STATUS0_OFFSET),
-            );
-            match s.read_as_enum(D64Status0::STATE) {
+            match status0.read_as_enum(D64Status0::STATE) {
                 Some(D64Status0::STATE::Value::Disabled)
                 | Some(D64Status0::STATE::Value::Idle)
                 | Some(D64Status0::STATE::Value::Stopped) => {
@@ -160,7 +155,7 @@ impl Channel<Tx, Disabled> {
             return Err(DmaError::Timeout);
         }
         unsafe {
-            win.write_dma32(Tx::BASE + dma64::CONTROL_OFFSET, 0);
+            ctrl.set(0);
         }
         wait_state::<Tx>(D64Status0::STATE::Value::Disabled)?;
         Ok(Self {
@@ -189,10 +184,9 @@ impl<D: TxDirection> Channel<D, Disabled> {
     /// `ring_addr` must point to a valid zeroed/initialized TX descriptor ring of `RING_LEN`.
     pub unsafe fn enable_tx(self, ring_addr: u32) -> Result<Channel<D, Enabled>, DmaError> {
         let win = D::window();
-        dmb();
         unsafe {
-            win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
-            win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
+            win.dma_reg(dma64::ADDRLOW).set(ring_addr);
+            win.dma_reg(dma64::ADDRHIGH).set(0);
             let burst = match D::BURST {
                 Burst::Bytes32 => D64TxCtrl::BL::Burst32,
                 Burst::Bytes64 => D64TxCtrl::BL::Burst64,
@@ -203,8 +197,8 @@ impl<D: TxDirection> Channel<D, Disabled> {
                 Burst::Bytes32 => D64TxCtrl::MR::Two,
                 Burst::Bytes64 => D64TxCtrl::MR::One,
             };
-            let ctrl = (D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + burst + reads).value;
-            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
+            win.dma_reg(dma64::TX_CONTROL)
+                .write(D64TxCtrl::XE::SET + D64TxCtrl::PD::SET + burst + reads);
         }
         wait_state::<D>(D64Status0::STATE::Value::Idle)?;
         Ok(Channel {
@@ -218,11 +212,10 @@ impl<D: RxDirection> Channel<D, Disabled> {
     /// Resets a DMA64 RX channel (`SDIO` or `D11`).
     ///
     /// # Safety
-    /// Caller must hold exclusive ownership of `D::BASE`.
+    /// Caller must hold exclusive ownership of `D`'s channel.
     pub unsafe fn reset_rx() -> Result<Self, DmaError> {
-        let win = D::window();
         unsafe {
-            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, 0);
+            D::window().dma_reg(dma64::RX_CONTROL).set(0);
         }
         wait_state::<D>(D64Status0::STATE::Value::Disabled)?;
         Ok(Self {
@@ -242,10 +235,9 @@ impl<D: RxDirection> Channel<D, Disabled> {
         rx_offset: usize,
     ) -> Result<Channel<D, Enabled>, DmaError> {
         let win = D::window();
-        dmb();
         unsafe {
-            win.write_dma32(D::BASE + dma64::ADDRLOW_OFFSET, ring_addr);
-            win.write_dma32(D::BASE + dma64::ADDRHIGH_OFFSET, 0);
+            win.dma_reg(dma64::ADDRLOW).set(ring_addr);
+            win.dma_reg(dma64::ADDRHIGH).set(0);
             let burst = match D::BURST {
                 Burst::Bytes32 => D64RxCtrl::BL::Burst32,
                 Burst::Bytes64 => D64RxCtrl::BL::Burst64,
@@ -254,13 +246,13 @@ impl<D: RxDirection> Channel<D, Disabled> {
                 true => D64RxCtrl::SH::SET,
                 false => D64RxCtrl::SH::CLEAR,
             };
-            let ctrl = (D64RxCtrl::RE::SET
-                + starts
-                + D64RxCtrl::PD::SET
-                + D64RxCtrl::RO.val(rx_offset as u32)
-                + burst)
-                .value;
-            win.write_dma32(D::BASE + dma64::CONTROL_OFFSET, ctrl);
+            win.dma_reg(dma64::RX_CONTROL).write(
+                D64RxCtrl::RE::SET
+                    + starts
+                    + D64RxCtrl::PD::SET
+                    + D64RxCtrl::RO.val(rx_offset as u32)
+                    + burst,
+            );
         }
         wait_state::<D>(D64Status0::STATE::Value::Idle)?;
         Ok(Channel {
@@ -273,29 +265,27 @@ impl<D: RxDirection> Channel<D, Disabled> {
 impl<D: Direction> Channel<D, Enabled> {
     #[inline]
     pub fn control(&self) -> u32 {
-        D::window().read32(D::BASE + dma64::CONTROL_OFFSET)
+        D::window().reg(dma64::CONTROL_RAW).get()
     }
 
     #[inline]
     pub fn status0(&self) -> u32 {
-        D::window().read32(D::BASE + dma64::STATUS0_OFFSET)
+        D::window().reg(dma64::STATUS0).get()
     }
 
     #[inline]
     pub fn status1(&self) -> u32 {
-        D::window().read32(D::BASE + dma64::STATUS1_OFFSET)
+        D::window().reg(dma64::STATUS1).get()
     }
 
     #[inline]
     pub fn curr_desc_offset(&self) -> usize {
-        let s0 = LocalRegisterCopy::<u32, D64Status0::Register>::new(self.status0());
-        s0.read(D64Status0::CURR_DESC) as usize
+        D::window().reg(dma64::STATUS0).read(D64Status0::CURR_DESC) as usize
     }
 
     #[inline]
     pub fn has_error(&self) -> bool {
-        let s1 = LocalRegisterCopy::<u32, D64Status1::Register>::new(self.status1());
-        s1.read(D64Status1::ERROR) != 0
+        D::window().reg(dma64::STATUS1).read(D64Status1::ERROR) != 0
     }
 
     /// Publishes descriptor/buffer writes with `dmb()` and updates `PTR`.
@@ -304,9 +294,8 @@ impl<D: Direction> Channel<D, Enabled> {
     /// All descriptors up to `ptr_off` must be valid and point to valid buffers.
     #[inline]
     pub unsafe fn write_ptr(&self, ptr_off: u16) {
-        dmb();
         unsafe {
-            D::window().write_dma32(D::BASE + dma64::PTR_OFFSET, ptr_off as u32);
+            D::window().dma_reg(dma64::PTR).set(ptr_off as u32);
         }
     }
 }
@@ -388,6 +377,16 @@ impl<const N: usize> Ring<N> {
         self.buf_base + usize::from(self.buffers[idx % N]) * BUF_SIZE
     }
 
+    /// Returns a mutable reference to slot `idx`'s buffer.
+    ///
+    /// # Safety
+    /// Descriptor `idx` must not currently be posted to the DMA hardware.
+    #[inline]
+    pub(crate) unsafe fn buffer_mut(&mut self, idx: usize) -> &mut [u8; BUF_SIZE] {
+        // SAFETY: caller guarantees hardware does not own descriptor `idx`.
+        unsafe { &mut *(self.buf_addr(idx) as *mut [u8; BUF_SIZE]) }
+    }
+
     #[inline]
     fn desc_ptr(&self, idx: usize) -> *mut Dma64Desc {
         (self.desc_base + (idx % N) * dma64::DESC_SIZE) as *mut Dma64Desc
@@ -404,10 +403,10 @@ impl<const N: usize> Ring<N> {
     pub unsafe fn write_desc(&mut self, idx: usize, ctrl1: u32, ctrl2: u32, buf_addr: u32) {
         let dst = self.desc_ptr(idx);
         unsafe {
-            ptr::write_volatile(&raw mut (*dst).addrlow, buf_addr);
-            ptr::write_volatile(&raw mut (*dst).addrhigh, 0);
-            ptr::write_volatile(&raw mut (*dst).ctrl1, ctrl1);
-            ptr::write_volatile(&raw mut (*dst).ctrl2, ctrl2);
+            shared_write(&raw mut (*dst).addrlow, buf_addr);
+            shared_write(&raw mut (*dst).addrhigh, 0);
+            shared_write(&raw mut (*dst).ctrl1, ctrl1);
+            shared_write(&raw mut (*dst).ctrl2, ctrl2);
         }
     }
 
@@ -419,13 +418,13 @@ impl<const N: usize> Ring<N> {
         let c2 = (BUF_SIZE as u32) & D64DescCtrl2::BC.mask;
         unsafe {
             // A stale length must never be read.
-            ptr::write_volatile(self.buf_addr(idx) as *mut u32, 0);
+            shared_write(self.buf_addr(idx) as *mut u32, 0);
             self.write_desc(idx, c1, c2, self.buf_addr(idx) as u32);
         }
     }
 
     fn read_desc(&self, idx: usize) -> Dma64Desc {
-        unsafe { ptr::read_volatile(self.desc_ptr(idx)) }
+        unsafe { shared_read(self.desc_ptr(idx)) }
     }
 
     /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
@@ -537,7 +536,7 @@ impl<const N: usize> FrameRing<N> {
     /// The length of a frame, once the hardware is done with it.
     pub fn received_len(&self, index: usize) -> Option<usize> {
         // The hardware writes the status, which starts with the length, after the data.
-        let len = unsafe { ptr::read_volatile(self.buffer(index).cast::<u16>()) };
+        let len = unsafe { shared_read(self.buffer(index).cast::<u16>()) };
         dmb();
         (len != 0).then_some(usize::from(len))
     }
@@ -580,7 +579,7 @@ impl<const N: usize> FrameRing<N> {
                 addrlow: address,
                 addrhigh: 0,
             };
-            unsafe { ptr::write_volatile(self.descriptors(index).add(piece), descriptor) };
+            unsafe { shared_write(self.descriptors(index).add(piece), descriptor) };
             address += len as u32;
         }
     }
@@ -604,11 +603,21 @@ pub const BUNDLE_HEADROOM: usize = 12;
 /// `brcmfmac` on a Pi 5 asks for parts that are multiples of this.
 const BUNDLE_ALIGN: usize = 8;
 
-/// Frames for the host that wait to go out together. They are in the buffers behind the next one,
-/// which is for the list of their lengths.
-struct Bundle {
-    lens: [u16; BUNDLE_LEN],
-    count: usize,
+struct JoinedMemory(UnsafeCell<[u8; BUF_SIZE]>);
+// Only `take_joined` hands out the buffer, once.
+unsafe impl Sync for JoinedMemory {}
+
+static JOINED: JoinedMemory = JoinedMemory(UnsafeCell::new([0; BUF_SIZE]));
+
+fn take_joined() -> &'static mut [u8; BUF_SIZE] {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    // One core, and nothing here runs from an interrupt.
+    assert!(
+        !TAKEN.load(Ordering::Relaxed),
+        "start_sdio_queues called more than once"
+    );
+    TAKEN.store(true, Ordering::Relaxed);
+    unsafe { &mut *JOINED.0.get() }
 }
 
 /// Writes the headers of a bundle.
@@ -627,7 +636,8 @@ pub struct ToHost<const N: usize> {
     ring: Ring<N>,
     /// The first free buffer.
     next: usize,
-    bundle: Bundle,
+    /// Lengths of frames waiting to go out together in a bundle.
+    bundle: Vec<u16, BUNDLE_LEN>,
 }
 
 /// The queue from the host.
@@ -653,8 +663,7 @@ pub unsafe fn start_sdio_queues<const N: usize>(
     to_memory: &'static RingMemory<N>,
     from_memory: &'static RingMemory<RING_LEN>,
 ) -> Result<(ToHost<N>, FromHost), DmaError> {
-    static mut JOINED: [u8; BUF_SIZE] = [0; BUF_SIZE];
-    let joined = &raw mut JOINED;
+    let joined = take_joined();
 
     let to_channel = unsafe { Channel::<Tx, Disabled>::reset_tx()? };
     let from_channel = unsafe { Channel::<Rx, Disabled>::reset_rx()? };
@@ -673,10 +682,7 @@ pub unsafe fn start_sdio_queues<const N: usize>(
             channel: to_channel,
             ring: to_ring,
             next: 0,
-            bundle: Bundle {
-                lens: [0; BUNDLE_LEN],
-                count: 0,
-            },
+            bundle: Vec::new(),
         },
         FromHost {
             channel: from_channel,
@@ -684,8 +690,7 @@ pub unsafe fn start_sdio_queues<const N: usize>(
             first: 0,
             offset,
             arrived: None,
-            // Only this function names it, and it runs once.
-            joined: unsafe { &mut *joined },
+            joined,
             retries: 0,
         },
     ))
@@ -714,7 +719,7 @@ impl<const N: usize> ToHost<N> {
     pub fn room(&self) -> usize {
         /// The gap, and what [`Self::replay`] may go back to: a bundle with its list.
         const KEPT: usize = BUNDLE_LEN + 2;
-        let waiting = match self.bundle.count {
+        let waiting = match self.bundle.len() {
             0 => 0,
             count => count + 1,
         };
@@ -767,45 +772,44 @@ impl<const N: usize> ToHost<N> {
         &mut self,
         fill: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<bool, SendError> {
-        if !self.has_room() || self.bundle.count == BUNDLE_LEN {
+        if !self.has_room() || self.bundle.is_full() {
             return Err(SendError::Full);
         }
-        let buffer = self.free_buffer(self.next + 1 + self.bundle.count);
+        let buffer = self.free_buffer(self.next + 1 + self.bundle.len());
         // Room for the padding.
         let room = BUF_SIZE - BUNDLE_ALIGN;
         let len = fill(&mut buffer[BUNDLE_HEADROOM..room]).ok_or(SendError::BadLength)?;
-        self.bundle.lens[self.bundle.count] = len as u16;
-        self.bundle.count += 1;
-        Ok(self.bundle.count == BUNDLE_LEN)
+        let _ = self.bundle.push(len as u16);
+        Ok(self.bundle.is_full())
     }
 
     /// Sends what waits. Returns whether there was something.
     pub fn send_collected(&mut self, headers: &mut impl Headers) -> bool {
-        let count = core::mem::take(&mut self.bundle.count);
+        let count = self.bundle.len();
         let list = self.next;
-        let mut lens = self.bundle.lens;
         match count {
             0 => return false,
             1 => {
                 // Without a list. Its buffer changes places with that of the frame.
                 self.ring.buffers.swap(list, (list + 1) % N);
-                let len = usize::from(lens[0]);
+                let len = usize::from(self.bundle[0]);
                 headers.frame(&mut self.free_buffer(list)[BUNDLE_HEADROOM..][..len]);
                 self.ring
                     .post_tx_part(list, BUNDLE_HEADROOM, len, true, true);
                 self.next = (list + 1) % N;
             }
             _ => {
+                let mut lens: Vec<u16, BUNDLE_LEN> = self.bundle.clone();
                 lens[0] += BUNDLE_HEADROOM as u16;
-                for len in &mut lens[..count] {
+                for len in &mut lens {
                     *len = len.next_multiple_of(BUNDLE_ALIGN as u16);
                 }
-                let total = lens[..count].iter().copied().map(usize::from).sum();
-                let len = headers.list(self.free_buffer(list), &lens[..count]);
+                let total = lens.iter().copied().map(usize::from).sum();
+                let len = headers.list(self.free_buffer(list), &lens);
                 self.ring.post_tx_desc(list, len);
-                for (n, &padded) in lens[..count].iter().enumerate() {
+                for (n, &padded) in lens.iter().enumerate() {
                     let index = list + 1 + n;
-                    let len = usize::from(self.bundle.lens[n]);
+                    let len = usize::from(self.bundle[n]);
                     let (front, frame) = self.free_buffer(index).split_at_mut(BUNDLE_HEADROOM);
                     let (frame, padding) = frame.split_at_mut(len);
                     padding[..BUNDLE_ALIGN].fill(0);
@@ -822,6 +826,7 @@ impl<const N: usize> ToHost<N> {
                 self.next = (list + 1 + count) % N;
             }
         }
+        self.bundle.clear();
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(self.next)) };
         true
     }
@@ -830,8 +835,8 @@ impl<const N: usize> ToHost<N> {
     fn free_buffer(&mut self, index: usize) -> &mut [u8] {
         // Order buffer writes after observing that the hardware is done with the buffer.
         dmb();
-        let buffer = self.ring.buf_addr(index) as *mut u8;
-        unsafe { core::slice::from_raw_parts_mut(buffer, BUF_SIZE) }
+        // SAFETY: `free_buffer` is only called for descriptors not currently posted to DMA.
+        unsafe { self.ring.buffer_mut(index) }
     }
 
     /// Starts the send queue over with the frame the host took last, followed by those it has not
@@ -929,7 +934,7 @@ impl FromHost {
         dmb();
         // Length and flags in one read, so that they belong together.
         let status = self.ring.buf_addr(self.first) as *const u32;
-        let status = unsafe { ptr::read_volatile(status) };
+        let status = unsafe { shared_read(status) };
         let len = (status & 0xFFFF) as usize;
         if len == 0 {
             self.retries = self.retries.saturating_add(1);

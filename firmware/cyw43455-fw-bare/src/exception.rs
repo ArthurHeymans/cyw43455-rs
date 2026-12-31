@@ -11,10 +11,11 @@
 
 use crate::console::{self, Trap};
 use crate::host;
-use core::arch::{asm, global_asm};
+use crate::mmio::{shared_publish, shared_write};
+use aarch32_cpu::register::{Cpsr, Dfar, Dfsr, Ifar, Ifsr};
+use core::arch::global_asm;
 use core::fmt;
 use core::panic::PanicInfo;
-use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::telemetry::{TELEMETRY_ADDR, Telemetry};
 use cyw43455_regs::sdiodev;
@@ -84,42 +85,8 @@ pub fn telemetry_ptr() -> *mut Telemetry {
     TELEMETRY_ADDR as *mut Telemetry
 }
 
-fn read_dfsr() -> u32 {
-    let v: u32;
-    unsafe {
-        asm!("mrc p15, 0, {v}, c5, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags))
-    };
-    v
-}
-
-fn read_dfar() -> u32 {
-    let v: u32;
-    unsafe {
-        asm!("mrc p15, 0, {v}, c6, c0, 0", v = out(reg) v, options(nomem, nostack, preserves_flags))
-    };
-    v
-}
-
-fn read_ifsr() -> u32 {
-    let v: u32;
-    unsafe {
-        asm!("mrc p15, 0, {v}, c5, c0, 1", v = out(reg) v, options(nomem, nostack, preserves_flags))
-    };
-    v
-}
-
-fn read_ifar() -> u32 {
-    let v: u32;
-    unsafe {
-        asm!("mrc p15, 0, {v}, c6, c0, 2", v = out(reg) v, options(nomem, nostack, preserves_flags))
-    };
-    v
-}
-
 pub fn read_cpsr() -> u32 {
-    let v: u32;
-    unsafe { asm!("mrs {v}, cpsr", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+    Cpsr::read().raw_value()
 }
 
 /// Tells the host that we crashed and why. `brcmfmac` then saves our memory and reloads us.
@@ -154,23 +121,23 @@ pub extern "C" fn cyw_exception_handler(kind: u32, lr: u32, spsr: u32) -> ! {
         4 => lr.wrapping_sub(8),                            // Data abort
         _ => lr,
     };
+    let cpsr = read_cpsr();
     unsafe {
-        ptr::write_volatile(&raw mut (*tel).exc_kind, U32::new(kind));
-        ptr::write_volatile(&raw mut (*tel).exc_pc, U32::new(pc));
-        ptr::write_volatile(&raw mut (*tel).exc_lr, U32::new(lr));
-        ptr::write_volatile(&raw mut (*tel).exc_spsr, U32::new(spsr));
-        ptr::write_volatile(&raw mut (*tel).exc_dfsr, U32::new(read_dfsr()));
-        ptr::write_volatile(&raw mut (*tel).exc_dfar, U32::new(read_dfar()));
-        ptr::write_volatile(&raw mut (*tel).exc_ifsr, U32::new(read_ifsr()));
-        ptr::write_volatile(&raw mut (*tel).exc_ifar, U32::new(read_ifar()));
-        ptr::write_volatile(&raw mut (*tel).cpsr, U32::new(read_cpsr()));
-        crate::mmio::dmb();
-        ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_FAULT));
+        shared_write(&raw mut (*tel).exc_kind, U32::new(kind));
+        shared_write(&raw mut (*tel).exc_pc, U32::new(pc));
+        shared_write(&raw mut (*tel).exc_lr, U32::new(lr));
+        shared_write(&raw mut (*tel).exc_spsr, U32::new(spsr));
+        shared_write(&raw mut (*tel).exc_dfsr, U32::new(Dfsr::read().raw_value()));
+        shared_write(&raw mut (*tel).exc_dfar, U32::new(Dfar::read().0));
+        shared_write(&raw mut (*tel).exc_ifsr, U32::new(Ifsr::read().raw_value()));
+        shared_write(&raw mut (*tel).exc_ifar, U32::new(Ifar::read().0));
+        shared_write(&raw mut (*tel).cpsr, U32::new(cpsr));
+        shared_publish(&raw mut (*tel).state, U32::new(STATE_FAULT));
     }
     let trap = Trap {
         kind,
         pc,
-        cpsr: read_cpsr(),
+        cpsr,
         spsr,
         r0_to_r13: [0; 14],
         lr,
@@ -183,10 +150,9 @@ pub fn halt_code(code: u32, line: u32) -> ! {
     stop_if_crashing();
     let tel = telemetry_ptr();
     unsafe {
-        ptr::write_volatile(&raw mut (*tel).exc_kind, U32::new(code));
-        ptr::write_volatile(&raw mut (*tel).exc_pc, U32::new(line));
-        crate::mmio::dmb();
-        ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_HALT));
+        shared_write(&raw mut (*tel).exc_kind, U32::new(code));
+        shared_write(&raw mut (*tel).exc_pc, U32::new(line));
+        shared_publish(&raw mut (*tel).state, U32::new(STATE_HALT));
     }
     crash(format_args!("halt {code:#x} at line {line}"), None)
 }
@@ -203,7 +169,7 @@ fn panic(info: &PanicInfo) -> ! {
     stop_if_crashing();
     let tel = telemetry_ptr();
     unsafe {
-        ptr::write_volatile(&raw mut (*tel).state, U32::new(STATE_PANIC));
+        shared_publish(&raw mut (*tel).state, U32::new(STATE_PANIC));
     }
     crash(format_args!("{info}"), None)
 }

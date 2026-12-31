@@ -1,0 +1,23 @@
+# Hardware and shared memory go through `mmio`: its accessors and `MmioRegister`
+# bracket each access with the device barriers (`dmb sy`) that raw volatile and
+# tock-registers' own unbarriered types omit.
+disallowed-methods = [
+  { path = "core::ptr::read_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "core::ptr::write_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "const_ptr::read_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "mut_ptr::read_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "mut_ptr::write_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "core::ptr::NonNull::read_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+  { path = "core::ptr::NonNull::write_volatile", reason = "use mmio::MmioWindow / mmio::shared_*" },
+]
+disallowed-types = [
+  { path = "tock_registers::registers::ReadWrite", reason = "use mmio::MmioRegister" },
+  { path = "tock_registers::registers::ReadOnly", reason = "use mmio::MmioRegister" },
+  { path = "tock_registers::registers::WriteOnly", reason = "use mmio::MmioRegister" },
+  { path = "tock_registers::registers::Aliased", reason = "use mmio::MmioRegister" },
+  { path = "tock_registers::registers::InMemoryRegister", reason = "use tock_registers::LocalRegisterCopy or mmio::MmioRegister" },
+  { path = "tock_registers::Mmio32", reason = "use mmio::MmioWindow" },
+  { path = "tock_registers::Mmio64", reason = "use mmio::MmioWindow" },
+  { path = "tock_registers::Mmio32Nullable", reason = "use mmio::MmioWindow" },
+  { path = "tock_registers::Mmio64Nullable", reason = "use mmio::MmioWindow" },
+]

@@ -9,3 +9,6 @@ cyw43455-regs = { path = "../cyw43455-regs" }
 heapless = { version = "0.9", default-features = false }
 tock-registers.workspace = true
 zerocopy.workspace = true
+
+[lints]
+workspace = true

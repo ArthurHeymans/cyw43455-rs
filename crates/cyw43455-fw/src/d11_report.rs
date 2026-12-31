@@ -1,7 +1,7 @@
 //! Shared `#![no_std]` D11 bring-up report and ucode/initvals staging header.
 
 use zerocopy::little_endian::{U16, U32};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 /// TCM SRAM staging address for host-supplied `ucode.bin` + `templateram.bin` + `initvals.bin`.
 /// Lives above SDIO RX buffers (`0x0024_4000`) and below main stack (`0x0025_E000`).
@@ -149,39 +149,7 @@ pub struct RxReport {
 
 impl Default for RxReport {
     fn default() -> Self {
-        Self {
-            magic: [0; 8],
-            state: U32::default(),
-            err_code: U32::default(),
-            rc_cal: [U32::default(); 3],
-            radio_pll_status: U32::default(),
-            channel_tuned: U32::default(),
-            freq_mhz: U32::default(),
-            maccontrol: U32::default(),
-            macintstatus: U32::default(),
-            psmdebug: U32::default(),
-            tsf_0: U32::default(),
-            tsf_1: U32::default(),
-            d11_rx_ctrl: U32::default(),
-            d11_rx_status0: U32::default(),
-            d11_rx_status1: U32::default(),
-            rx_frames: U32::default(),
-            beacon_frames: U32::default(),
-            mgmt_frames: U32::default(),
-            data_frames: U32::default(),
-            ctrl_frames: U32::default(),
-            fcs_ok_frames: U32::default(),
-            last_hw_len: U32::default(),
-            sample_len: U32::default(),
-            sample: [0; RX_SAMPLE_LEN],
-            sample_bcn_len: U32::default(),
-            sample_bcn: [0; RX_SAMPLE_LEN],
-            pll_ch: [U32::default(); 3],
-            dbg_phy: [U32::default(); 6],
-            dbg_rad: [U32::default(); 4],
-            d11_phydebug: U32::default(),
-            shm_dbgst: U32::default(),
-        }
+        Self::new_zeroed()
     }
 }
 

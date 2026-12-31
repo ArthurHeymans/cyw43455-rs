@@ -1,6 +1,94 @@
 #![no_std]
 
-use tock_registers::register_bitfields;
+use core::marker::PhantomData;
+use tock_registers::{RegisterLongName, register_bitfields};
+
+mod sealed {
+    pub trait MmioPrimitive: tock_registers::UIntLike {
+        const WIDTH: u32;
+    }
+
+    impl MmioPrimitive for u8 {
+        const WIDTH: u32 = 1;
+    }
+    impl MmioPrimitive for u16 {
+        const WIDTH: u32 = 2;
+    }
+    impl MmioPrimitive for u32 {
+        const WIDTH: u32 = 4;
+    }
+    impl MmioPrimitive for u64 {
+        const WIDTH: u32 = 8;
+    }
+}
+
+/// Sealed unsigned integer widths valid for typed MMIO registers (`u8`, `u16`, `u32`, `u64`).
+pub trait MmioPrimitive: sealed::MmioPrimitive {}
+impl MmioPrimitive for u8 {}
+impl MmioPrimitive for u16 {}
+impl MmioPrimitive for u32 {}
+impl MmioPrimitive for u64 {}
+
+/// Typed register descriptor within an MMIO window (offset, access width, and bitfield type).
+#[derive(Debug, PartialEq, Eq)]
+pub struct BarReg<T: MmioPrimitive, R: RegisterLongName = ()> {
+    offset: u32,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Clone for BarReg<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Copy for BarReg<T, R> {}
+
+impl<T: MmioPrimitive, R: RegisterLongName> BarReg<T, R> {
+    #[must_use]
+    pub(crate) const fn new(offset: u32) -> Self {
+        Self {
+            offset,
+            _reg: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+}
+
+/// Typed register descriptor for DMA-triggering registers (ring base addresses,
+/// control, doorbell `PTR`) whose writes must remain `unsafe`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DmaBarReg<T: MmioPrimitive, R: RegisterLongName = ()> {
+    offset: u32,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Clone for DmaBarReg<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Copy for DmaBarReg<T, R> {}
+
+impl<T: MmioPrimitive, R: RegisterLongName> DmaBarReg<T, R> {
+    #[must_use]
+    pub(crate) const fn new(offset: u32) -> Self {
+        Self {
+            offset,
+            _reg: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+}
 
 /// SDIO Function 1 backplane access registers and window geometry.
 pub mod sdio {
@@ -15,6 +103,10 @@ pub mod sdio {
     pub const BACKPLANE_ACCESS_4B_FLAG: u32 = 0x0000_8000;
 
     pub const CHIPCOMMON_BASE: u32 = 0x1800_0000;
+    pub const D11_BASE: u32 = 0x1800_1000;
+    pub const SDIODEV_BASE: u32 = 0x1800_4000;
+    pub const D11_WRAP_BASE: u32 = 0x1810_1000;
+    pub const EROM_BASE: u32 = 0x1810_A000;
     pub const CHIPID_BCM43455_C0: u32 = 0x1526_4345;
 }
 
@@ -50,6 +142,26 @@ pub mod chipcommon {
     pub const PLLCTL_ADDR_OFFSET: usize = 0x660;
     pub const PLLCTL_DATA_OFFSET: usize = 0x664;
 
+    use crate::BarReg;
+
+    pub const CHIPID: BarReg<u32> = BarReg::new(0x000);
+    pub const CAPABILITIES: BarReg<u32> = BarReg::new(0x004);
+    pub const CORECONTROL: BarReg<u32> = BarReg::new(0x008);
+    pub const EROMPTR: BarReg<u32> = BarReg::new(0x0FC);
+    pub const CLK_CTL_ST: BarReg<u32, ClockControlStatus::Register> = BarReg::new(0x1E0);
+    pub const PMU_CONTROL: BarReg<u32, PmuControl::Register> = BarReg::new(0x600);
+    pub const MIN_RES_MASK: BarReg<u32> = BarReg::new(0x618);
+    pub const MAX_RES_MASK: BarReg<u32> = BarReg::new(0x61C);
+    pub const RES_TABLE_SEL: BarReg<u32> = BarReg::new(0x620);
+    pub const RES_DEP_MASK: BarReg<u32> = BarReg::new(0x624);
+    pub const RES_UPDN_TIMER: BarReg<u32> = BarReg::new(0x628);
+    pub const CHIPCTL_ADDR: BarReg<u32> = BarReg::new(0x650);
+    pub const CHIPCTL_DATA: BarReg<u32> = BarReg::new(0x654);
+    pub const REGCTL_ADDR: BarReg<u32> = BarReg::new(0x658);
+    pub const REGCTL_DATA: BarReg<u32> = BarReg::new(0x65C);
+    pub const PLLCTL_ADDR: BarReg<u32> = BarReg::new(0x660);
+    pub const PLLCTL_DATA: BarReg<u32> = BarReg::new(0x664);
+
     tock_registers::register_bitfields! [u32,
         pub PmuControl [
             /// Crystal frequency code. 15 is 37.4 MHz.
@@ -64,19 +176,32 @@ pub mod chipcommon {
         pub ClockControlStatus [
             ALP_AVAILABLE OFFSET(16) NUMBITS(1) [],
             HT_AVAILABLE OFFSET(17) NUMBITS(1) []
+        ],
+        /// `chipcontrol` register 4 (`PMU_CHIPCTL_TPL_REG`): template RAM base is `TPL_BASE << 8`.
+        pub ChipCtlTpl [
+            TPL_BASE OFFSET(16) NUMBITS(10) []
         ]
     ];
 }
 
 /// AXI/BCMA wrapper offsets (relative to a core's `wrapbase`).
 pub mod bcma {
+    use crate::{BarReg, BcmaIoctl, BcmaResetCtl, D11Ioctl};
+
     pub const IOCTL_OFFSET: usize = 0x408;
     pub const RESET_CTL_OFFSET: usize = 0x800;
     pub const RESET_STATUS_OFFSET: usize = 0x804;
+
+    pub const IOCTL: BarReg<u32, BcmaIoctl::Register> = BarReg::new(0x408);
+    pub const D11_IOCTL: BarReg<u32, D11Ioctl::Register> = BarReg::new(0x408);
+    pub const RESET_CTL: BarReg<u32, BcmaResetCtl::Register> = BarReg::new(0x800);
+    pub const RESET_STATUS: BarReg<u32> = BarReg::new(0x804);
 }
 
 /// SDIO device core (`0x18004000`, `rev 21`) register offsets.
 pub mod sdiodev {
+    use crate::{BarReg, SdioInt};
+
     pub const CORECONTROL_OFFSET: usize = 0x000;
     pub const CORESTATUS_OFFSET: usize = 0x004;
     pub const INTSTATUS_OFFSET: usize = 0x020;
@@ -88,6 +213,36 @@ pub mod sdiodev {
     pub const TOHOSTMAILBOXDATA_OFFSET: usize = 0x04C;
     pub const XMT0_OFFSET: usize = 0x200;
     pub const RCV0_OFFSET: usize = 0x220;
+
+    pub const CORECONTROL: BarReg<u32, CoreControl::Register> = BarReg::new(0x000);
+    pub const CORESTATUS: BarReg<u32, CoreStatus::Register> = BarReg::new(0x004);
+    pub const INTSTATUS: BarReg<u32, SdioInt::Register> = BarReg::new(0x020);
+    pub const HOSTINTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x024);
+    pub const INTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x028);
+    pub const TOSBMAILBOX: BarReg<u32> = BarReg::new(0x040);
+    pub const TOHOSTMAILBOX: BarReg<u32, ToHostMailbox::Register> = BarReg::new(0x044);
+    pub const TOSBMAILBOXDATA: BarReg<u32> = BarReg::new(0x048);
+    pub const TOHOSTMAILBOXDATA: BarReg<u32, ToHostMailboxData::Register> = BarReg::new(0x04C);
+
+    tock_registers::register_bitfields! [u32,
+        pub CoreControl [
+            F2_READY OFFSET(2) NUMBITS(1) []
+        ],
+        pub CoreStatus [
+            F2_ENABLED OFFSET(2) NUMBITS(1) []
+        ],
+        pub ToHostMailbox [
+            FRAME_IND OFFSET(2) NUMBITS(1) [],
+            HOST_INT OFFSET(3) NUMBITS(1) []
+        ],
+        pub ToHostMailboxData [
+            NAK_HANDLED OFFSET(0) NUMBITS(1) [],
+            DEVICE_READY OFFSET(1) NUMBITS(1) [],
+            FIRMWARE_READY OFFSET(3) NUMBITS(1) [],
+            FIRMWARE_HALTED OFFSET(4) NUMBITS(1) [],
+            VERSION OFFSET(16) NUMBITS(16) []
+        ]
+    ];
 
     /// `tohostmailbox` bit notifying host of queued F2 frames (`I_HMB_FRAME_IND`).
     pub const HMB_FRAME_IND: u32 = 1 << 2;
@@ -118,28 +273,18 @@ pub mod sdiodev {
     pub const I_DEVICE_DMA_ACK: u32 = (1 << 16) | (1 << 24) | I_ERRORS;
 }
 
-/// Stock ARM Cortex-R4 MPU region descriptors from CYW43455C0 7.45.265 (`0x199FB0`).
-pub mod mpu {
-    /// Region 0: 4 GiB base 0x0, Shareable Device (AP=RW/RW, TEX=0, C=0, B=1, S=1).
-    pub const R0_DRBAR: u32 = 0x0000_0000;
-    pub const R0_DRSR: u32 = 0x0000_003F;
-    pub const R0_DRACR: u32 = 0x0000_0305;
-
-    /// Region 1: 256 MiB base 0x0, Normal WB Shareable (AP=RW/RW, TEX=1, C=1, B=1, S=1).
-    /// Covers mask ROM and TCM SRAM while leaving MMIO (`0x1800_0000..`) as Device.
-    pub const R1_DRBAR: u32 = 0x0000_0000;
-    pub const R1_DRSR: u32 = 0x0000_0037;
-    pub const R1_DRACR: u32 = 0x0000_030F;
-}
-
 /// 64-bit Broadcom DMA engine register offsets (relative to `XMT0`/`RCV0`).
 pub mod dma64 {
-    pub const CONTROL_OFFSET: usize = 0x00;
-    pub const PTR_OFFSET: usize = 0x04;
-    pub const ADDRLOW_OFFSET: usize = 0x08;
-    pub const ADDRHIGH_OFFSET: usize = 0x0C;
-    pub const STATUS0_OFFSET: usize = 0x10;
-    pub const STATUS1_OFFSET: usize = 0x14;
+    use crate::{BarReg, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, DmaBarReg};
+
+    pub const CONTROL_RAW: BarReg<u32> = BarReg::new(0x00);
+    pub const TX_CONTROL: DmaBarReg<u32, D64TxCtrl::Register> = DmaBarReg::new(0x00);
+    pub const RX_CONTROL: DmaBarReg<u32, D64RxCtrl::Register> = DmaBarReg::new(0x00);
+    pub const PTR: DmaBarReg<u32> = DmaBarReg::new(0x04);
+    pub const ADDRLOW: DmaBarReg<u32> = DmaBarReg::new(0x08);
+    pub const ADDRHIGH: DmaBarReg<u32> = DmaBarReg::new(0x0C);
+    pub const STATUS0: BarReg<u32, D64Status0::Register> = BarReg::new(0x10);
+    pub const STATUS1: BarReg<u32, D64Status1::Register> = BarReg::new(0x14);
 
     pub const RING_ALIGN: usize = 0x2000;
     pub const DESC_SIZE: usize = 16;
@@ -234,6 +379,94 @@ pub mod d11 {
     pub const SHM_UCODE_DBGST: u32 = 0x40;
     /// Safe scratch byte offset for SHM round-trip self-test (while PSM is stopped).
     pub const SHM_SELFTEST_OFF: u32 = 0x20;
+
+    use crate::{BarReg, D11ClkCtlSt, MacControl, PhyVersion, PsmMacControlH};
+
+    pub const MACCONTROL: BarReg<u32, MacControl::Register> = BarReg::new(0x120);
+    pub const MACCOMMAND: BarReg<u32> = BarReg::new(0x124);
+    pub const MACINTSTATUS: BarReg<u32, MacIntStatus::Register> = BarReg::new(0x128);
+    pub const MACINTMASK: BarReg<u32, MacIntStatus::Register> = BarReg::new(0x12C);
+    pub const TPLATEWRPTR: BarReg<u32> = BarReg::new(0x130);
+    pub const TPLATEWRDATA: BarReg<u32> = BarReg::new(0x134);
+    pub const PSMDEBUG: BarReg<u32> = BarReg::new(0x154);
+    pub const PHYDEBUG: BarReg<u32> = BarReg::new(0x158);
+    pub const MACHWCAP: BarReg<u32> = BarReg::new(0x15C);
+    pub const OBJADDR: BarReg<u32> = BarReg::new(0x160);
+    pub const OBJDATA: BarReg<u32> = BarReg::new(0x164);
+    pub const OBJDATA16: BarReg<u16> = BarReg::new(0x164);
+    pub const OBJDATA_HI: BarReg<u16> = BarReg::new(0x166);
+    pub const TXSTATUS: [BarReg<u32>; 4] = [
+        BarReg::new(0x170),
+        BarReg::new(0x174),
+        BarReg::new(0x178),
+        BarReg::new(0x17C),
+    ];
+    pub const TSF_TIMERLOW: BarReg<u32> = BarReg::new(0x180);
+    pub const TSF_TIMERHIGH: BarReg<u32> = BarReg::new(0x184);
+    pub const CLK_CTL_ST: BarReg<u32, D11ClkCtlSt::Register> = BarReg::new(0x1E0);
+    pub const RADIOREGADDR: BarReg<u16> = BarReg::new(0x3D8);
+    pub const RADIOREGDATA: BarReg<u16> = BarReg::new(0x3DA);
+    pub const PHYVERSION: BarReg<u16, PhyVersion::Register> = BarReg::new(0x3E0);
+    pub const PHYBBCONFIG: BarReg<u16> = BarReg::new(0x3E2);
+    pub const PHYANACORE: BarReg<u16> = BarReg::new(0x3E6);
+    pub const PHYREGADDR: BarReg<u16> = BarReg::new(0x3FC);
+    pub const PHYREGADDR_DATA: BarReg<u32> = BarReg::new(0x3FC);
+    pub const PHYREGDATA: BarReg<u16> = BarReg::new(0x3FE);
+    pub const XMTFIFODEF: BarReg<u16> = BarReg::new(0x406);
+    pub const RX_STATE: BarReg<u16> = BarReg::new(0x41A);
+    pub const RXFIFO_START: BarReg<u16> = BarReg::new(0x42C);
+    pub const RXFIFO_END: BarReg<u16> = BarReg::new(0x42E);
+    pub const RXFIFO_BASE: BarReg<u16> = BarReg::new(0x43A);
+    pub const RXFIFO_LIMIT: BarReg<u16> = BarReg::new(0x43C);
+    pub const PSM_MACCONTROL_H: BarReg<u16, PsmMacControlH::Register> = BarReg::new(0x482);
+    pub const TXE_CTL: BarReg<u16> = BarReg::new(0x500);
+    pub const TXE_PHYCTL: BarReg<u16> = BarReg::new(0x50C);
+    pub const TXFIFO_SZ: BarReg<u16> = BarReg::new(0x520);
+    pub const TXQ_CTL: BarReg<u16, TxqCtl::Register> = BarReg::new(0x530);
+    pub const TXQ_ARG0: BarReg<u16> = BarReg::new(0x532);
+    pub const TXQ_ARG1: BarReg<u16> = BarReg::new(0x534);
+    pub const TXQ_ARG2: BarReg<u16> = BarReg::new(0x536);
+    pub const FIFO_ALLOC_CMD: BarReg<u16, FifoAllocCmd::Register> = BarReg::new(0x540);
+    pub const FIFO_ALLOC_SZ: BarReg<u16> = BarReg::new(0x542);
+    pub const TXFIFO_CTL: BarReg<u16> = BarReg::new(0x548);
+    pub const TXFIFO_START: BarReg<u16> = BarReg::new(0x54A);
+    pub const TXFIFO_END: BarReg<u16> = BarReg::new(0x54C);
+    pub const TXFIFO_DEF: BarReg<u16> = BarReg::new(0x54E);
+    pub const TXFIFO_DEF2: BarReg<u16> = BarReg::new(0x550);
+    pub const SLOT_TIME: BarReg<u16> = BarReg::new(0x684);
+    pub const IFS_CONTROL: BarReg<u16, IfsControl::Register> = BarReg::new(0x688);
+    pub const MEDIUM_STATE: BarReg<u16> = BarReg::new(0x690);
+    pub const TXFIFO_EXTRA: BarReg<u16> = BarReg::new(0xB00);
+    pub const TXFIFO_EXTRA2: BarReg<u16> = BarReg::new(0xB04);
+
+    tock_registers::register_bitfields! [u32,
+        pub MacIntStatus [
+            MAC_SUSPENDED OFFSET(0) NUMBITS(1) [],
+            RX_FRAME OFFSET(16) NUMBITS(1) []
+        ]
+    ];
+
+    tock_registers::register_bitfields! [u16,
+        pub TxqCtl [
+            BUSY OFFSET(15) NUMBITS(1) []
+        ],
+        pub FifoAllocCmd [
+            BUSY OFFSET(0) NUMBITS(1) []
+        ],
+        pub IfsControl [
+            USE_QUEUES OFFSET(2) NUMBITS(1) []
+        ]
+    ];
+
+    tock_registers::register_bitfields! [u8,
+        /// D11 RX status header flags (`status[16]`).
+        pub RxStatusFlags [
+            FCS_ERROR OFFSET(0) NUMBITS(1) [],
+            PADDED OFFSET(2) NUMBITS(1) [],
+            DECRYPTED OFFSET(3) NUMBITS(1) [],
+            DECRYPT_ERROR OFFSET(4) NUMBITS(1) []
+        ]
+    ];
 }
 
 register_bitfields! [u32,
@@ -265,6 +498,7 @@ register_bitfields! [u32,
     ],
     /// PL-368 DMP slave address descriptor.
     pub DmpAddr [
+        EXT OFFSET(3) NUMBITS(1) [],
         SIZE_TYPE OFFSET(4) NUMBITS(2) [
             Sz4K = 0,
             Sz8K = 1,
@@ -534,6 +768,82 @@ pub mod tx {
             FRAMES OFFSET(8) NUMBITS(7) [],
             ACK_RECEIVED OFFSET(15) NUMBITS(1) [],
             FRAME_ID OFFSET(16) NUMBITS(16) []
+        ]
+    ];
+}
+
+register_bitfields! [u16,
+    /// Broadcom encoded channel specifier (`chanspec_t`).
+    pub Chanspec [
+        CHANNEL OFFSET(0) NUMBITS(8) [],
+        SIDEBAND OFFSET(8) NUMBITS(3) [],
+        BANDWIDTH OFFSET(11) NUMBITS(3) [
+            Bw20 = 2,
+            Bw40 = 3,
+            Bw80 = 4,
+        ],
+        BAND OFFSET(14) NUMBITS(2) [
+            Band5G = 3,
+            Band2G = 0,
+        ],
+    ],
+];
+
+/// Reused AC-PHY and Radio 20691 indirect register bitfields.
+pub mod acphy {
+    use tock_registers::register_bitfields;
+
+    register_bitfields! [u16,
+        /// PHY `0x001` baseband reset control.
+        pub Phy001 [
+            BB_RESET OFFSET(14) NUMBITS(1) []
+        ],
+        /// PHY `0x16A` classifier control.
+        pub Phy16A [
+            CLASSIFIER_HOLD OFFSET(14) NUMBITS(1) [],
+            CLASSIFIER_RESET OFFSET(15) NUMBITS(1) []
+        ],
+        /// PHY `0x19E` baseband / table clock gate.
+        pub Phy19E [
+            BB_MULT_EN OFFSET(0) NUMBITS(1) [],
+            TABLE_LOCK OFFSET(1) NUMBITS(1) [],
+            RX_ISOLATE OFFSET(6) NUMBITS(1) []
+        ],
+        /// PHY `0xD21` RX DC offset DAC (`I` and `Q` 6-bit fields).
+        pub PhyD21 [
+            DAC_I OFFSET(1) NUMBITS(6) [],
+            DAC_Q OFFSET(9) NUMBITS(6) []
+        ],
+        /// Radio `0x39` VCO status (bit 2 clears once VCO calibration settles).
+        pub RadioVcoStatus [
+            BUSY OFFSET(2) NUMBITS(1) []
+        ],
+        /// Radio `0x3B` PLL status.
+        pub RadioPllStatus [
+            LOCKED OFFSET(8) NUMBITS(1) []
+        ],
+        /// Radio `0xAB` clock/bandwidth mux.
+        pub RadioClkMux [
+            CLK_CODE OFFSET(1) NUMBITS(3) []
+        ],
+        /// Radio `0x97` bias calibration status.
+        pub RadioBiasCal [
+            DONE OFFSET(0) NUMBITS(1) [],
+            ENABLE OFFSET(1) NUMBITS(1) [],
+            CODE OFFSET(7) NUMBITS(4) []
+        ],
+        /// Radio `0x8E` RC calibration control.
+        pub RadioRcCalCtrl [
+            P1 OFFSET(5) NUMBITS(1) [],
+            P2 OFFSET(3) NUMBITS(2) []
+        ],
+        /// Radio `0x91` RC calibration status.
+        pub RadioRcCalStatus [
+            DONE OFFSET(0) NUMBITS(1) []
+        ],
+        /// Radio `0x92` / `0x93` RC calibration count.
+        pub RadioRcCalCount [
+            COUNT OFFSET(0) NUMBITS(13) []
         ]
     ];
 }

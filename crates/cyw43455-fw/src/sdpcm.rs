@@ -1,8 +1,17 @@
 //! SDPCM framing (4-byte hardware header + 8-byte software header) and the
 //! 8-byte SDIO RX DMA hardware status header used on CYW43455 Function 2.
 
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+register_bitfields! [u8,
+    ChanFlags [
+        CHANNEL OFFSET(0) NUMBITS(4) [],
+        FLAGS OFFSET(4) NUMBITS(4) [],
+        IS_LIST OFFSET(7) NUMBITS(1) [],
+    ],
+];
 
 pub const SDPCM_HW_HDR_LEN: usize = 4;
 pub const SDPCM_SW_HDR_LEN: usize = 8;
@@ -105,7 +114,7 @@ impl SdpcmHeader {
     }
 
     pub fn flags(self) -> u8 {
-        self.chan_flags >> 4
+        LocalRegisterCopy::<u8, ChanFlags::Register>::new(self.chan_flags).read(ChanFlags::FLAGS)
     }
 
     pub fn total_len(self) -> usize {
@@ -162,8 +171,8 @@ pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), 
     let too_short = Error::TooShort {
         actual: bundle.len(),
     };
-    let (&[a, b, c, d], rest) = bundle.split_first_chunk().ok_or(too_short)?;
-    let (len, cksum) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    let (hw, rest) = <[U16; 2]>::read_from_prefix(bundle).map_err(|_| too_short)?;
+    let [len, cksum] = hw.map(U16::get);
     if cksum != !len {
         return Err(Error::BadChecksum { len, cksum });
     }
@@ -184,10 +193,11 @@ pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), 
             data_offset,
             hdr_len,
         })?;
+    let flags_reg = LocalRegisterCopy::<u8, ChanFlags::Register>::new(channel_flags);
     let frame = Frame {
         seq,
-        channel: Channel::try_from(channel_flags)?,
-        flags: channel_flags >> 4,
+        channel: Channel::try_from(flags_reg.read(ChanFlags::CHANNEL))?,
+        flags: flags_reg.read(ChanFlags::FLAGS),
         max_seq,
         payload,
     };
@@ -227,22 +237,19 @@ pub fn write_header(
 
 /// Writes the frame that announces a bundle, whose parts have these lengths. Returns its length.
 pub fn write_list(frame: &mut [u8], seq: u8, max_seq: u8, lens: &[u16]) -> Result<usize, Error> {
-    /// This is a list, not a bundle.
-    const IS_LIST: u8 = 1 << 7;
     let too_small = Error::BufferTooSmall {
         needed: SDPCM_HDR_LEN + size_of_val(lens),
         actual: frame.len(),
     };
-    let (header, list) = frame
-        .split_at_mut_checked(SDPCM_HDR_LEN)
-        .filter(|(_, list)| list.len() >= size_of_val(lens))
-        .ok_or(too_small)?;
-    for (entry, len) in list.as_chunks_mut().0.iter_mut().zip(lens) {
-        *entry = len.to_le_bytes();
+    let (header, list) = frame.split_at_mut_checked(SDPCM_HDR_LEN).ok_or(too_small)?;
+    let (entries, _) =
+        <[U16]>::mut_from_prefix_with_elems(list, lens.len()).map_err(|_| too_small)?;
+    for (entry, &len) in entries.iter_mut().zip(lens) {
+        *entry = U16::new(len);
     }
     let len = write_header(header, seq, Channel::Glom, max_seq, size_of_val(lens))?;
     if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(header) {
-        header.chan_flags |= IS_LIST;
+        header.chan_flags |= ChanFlags::IS_LIST::SET.value;
     }
     Ok(len)
 }
