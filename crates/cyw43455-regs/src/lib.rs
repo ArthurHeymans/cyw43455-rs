@@ -103,6 +103,7 @@ pub mod sdio {
     pub const BACKPLANE_ACCESS_4B_FLAG: u32 = 0x0000_8000;
 
     pub const CHIPCOMMON_BASE: u32 = 0x1800_0000;
+    pub const ARMCR4_BASE: u32 = 0x1800_2000;
     pub const D11_BASE: u32 = 0x1800_1000;
     pub const SDIODEV_BASE: u32 = 0x1800_4000;
     pub const D11_WRAP_BASE: u32 = 0x1810_1000;
@@ -112,6 +113,11 @@ pub mod sdio {
 
 /// ARM Cortex-R4 wrapper control constants and known BCMA core IDs.
 pub mod armcr4 {
+    use crate::BarReg;
+
+    pub const CORECONTROL: BarReg<u32> = BarReg::new(0x000);
+    /// Which cores may interrupt the CPU, one bit each.
+    pub const INTERRUPT_MASK: BarReg<u32> = BarReg::new(0x018);
     pub const IOCTL_CPUHALT: u32 = 0x0020;
     pub const CORE_CHIPCOMMON: u32 = 0x800;
     pub const CORE_80211: u32 = 0x812;
@@ -151,6 +157,8 @@ pub mod chipcommon {
     pub const CLK_CTL_ST: BarReg<u32, ClockControlStatus::Register> = BarReg::new(0x1E0);
     pub const PMU_CONTROL: BarReg<u32, PmuControl::Register> = BarReg::new(0x600);
     pub const MIN_RES_MASK: BarReg<u32> = BarReg::new(0x618);
+    /// Counts the slow clock, which never stops.
+    pub const PMU_TIMER: BarReg<u32> = BarReg::new(0x614);
     pub const MAX_RES_MASK: BarReg<u32> = BarReg::new(0x61C);
     pub const RES_TABLE_SEL: BarReg<u32> = BarReg::new(0x620);
     pub const RES_DEP_MASK: BarReg<u32> = BarReg::new(0x624);
@@ -219,6 +227,8 @@ pub mod sdiodev {
     pub const INTSTATUS: BarReg<u32, SdioInt::Register> = BarReg::new(0x020);
     pub const HOSTINTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x024);
     pub const INTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x028);
+    /// After how many received frames, in the top byte, there is an interrupt.
+    pub const RX_INTERRUPT: BarReg<u32> = BarReg::new(0x100);
     pub const TOSBMAILBOX: BarReg<u32> = BarReg::new(0x040);
     pub const TOHOSTMAILBOX: BarReg<u32, ToHostMailbox::Register> = BarReg::new(0x044);
     pub const TOSBMAILBOXDATA: BarReg<u32> = BarReg::new(0x048);
@@ -267,6 +277,8 @@ pub mod sdiodev {
     /// Host-owned mailbox status bits in `intstatus` (`I_HMB_SW0..3`).
     /// Firmware must NEVER write-1-to-clear these bits.
     pub const I_HMB_SW_MASK: u32 = 0x0000_00F0;
+    /// Frames from the host arrived.
+    pub const I_RX: u32 = 1 << 16;
     /// DMA error bits (`I_PC | I_PD | I_DE | I_RU | I_RO | I_XU`).
     pub const I_ERRORS: u32 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
     /// Device-owned bits safe for firmware to W1C-acknowledge (`I_RI | I_XI | I_ERRORS`).
@@ -442,7 +454,9 @@ pub mod d11 {
     tock_registers::register_bitfields! [u32,
         pub MacIntStatus [
             MAC_SUSPENDED OFFSET(0) NUMBITS(1) [],
-            RX_FRAME OFFSET(16) NUMBITS(1) []
+            RX_FRAME OFFSET(16) NUMBITS(1) [],
+            /// The microcode woke up for a beacon, whether that comes or not.
+            BEACON_DUE OFFSET(25) NUMBITS(1) []
         ]
     ];
 

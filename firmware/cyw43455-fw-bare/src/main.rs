@@ -10,6 +10,7 @@ use cyw43455_fw::control::{Control, RevisionInfo};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::spectrum::Spectrum;
+use cyw43455_fw_bare::halt::Halt;
 use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
 use cyw43455_fw_bare::radio::{Addresses, Radio};
@@ -95,6 +96,7 @@ struct System {
     host: HostLink,
     firmware: Firmware,
     clock: Clock,
+    halt: Halt,
 }
 
 struct SystemPlace(UnsafeCell<MaybeUninit<System>>);
@@ -126,6 +128,7 @@ fn start() -> &'static mut System {
         host,
         firmware,
         clock: Clock::start(),
+        halt: Halt::start(),
     })
 }
 
@@ -135,14 +138,22 @@ pub extern "C" fn rust_main() -> ! {
         host,
         firmware,
         clock,
+        halt,
     } = start();
     loop {
         if host.has_left() {
             host::wait_for_reset();
         }
+        // Commands of the host may start something that takes time.
+        firmware.mac.set_time(clock.now());
         let room = firmware.mac.room();
         host.poll(firmware, room);
         let Firmware { control, mac } = &mut *firmware;
-        mac.poll(clock.now(), host, control);
+        mac.poll(host, control);
+        let is_quiet = mac.is_quiet() && host.is_quiet();
+        clock.skip(halt.poll(is_quiet, || {
+            host.acknowledge();
+            mac.acknowledge();
+        }));
     }
 }

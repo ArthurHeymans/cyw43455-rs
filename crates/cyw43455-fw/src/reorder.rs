@@ -221,6 +221,11 @@ impl<const LEN: usize> Sessions<LEN> {
         }
     }
 
+    /// Whether frames wait for others.
+    pub const fn is_waiting(&self) -> bool {
+        self.pool.free != u64::MAX
+    }
+
     /// Drops all frames that wait. The sessions go on.
     pub fn forget(&mut self, now: Millis) {
         for session in self.streams.iter_mut().flatten() {
@@ -284,7 +289,7 @@ mod tests {
         assert_eq!(receive(&mut sessions, 0, 0), [[0, 0], [0, 1]]);
         assert_eq!(sessions.end(0, 0), Some(1));
         assert_eq!(sessions.end(0, 0), None);
-        assert_eq!(sessions.pool.free, u64::MAX);
+        assert!(!sessions.is_waiting());
     }
 
     #[test]
@@ -307,6 +312,6 @@ mod tests {
         // No room any more, so number 0 is given up.
         assert_eq!(receive(&mut sessions, 5, 9).len(), 9);
         sessions.forget(0);
-        assert_eq!(sessions.pool.free, u64::MAX);
+        assert!(!sessions.is_waiting());
     }
 }

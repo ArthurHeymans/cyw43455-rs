@@ -178,6 +178,17 @@ impl Radio {
         }
     }
 
+    /// Clears what ends a halt of the CPU.
+    pub fn acknowledge(&mut self) {
+        self.core.acknowledge();
+    }
+
+    /// Whether nothing happens until a beacon is due.
+    pub fn is_quiet(&self) -> bool {
+        // In this order: no frame arrives once the microcode sleeps.
+        self.rest == Rest::Asleep && self.core.is_sleeping() && self.queues.rx.is_empty()
+    }
+
     pub fn is_awake(&self) -> bool {
         self.rest == Rest::Awake
     }

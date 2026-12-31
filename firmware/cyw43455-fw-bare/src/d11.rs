@@ -950,11 +950,11 @@ impl D11Core<Suspended> {
         let ifs = D11.reg(d11::IFS_CONTROL);
         ifs.set(ifs.get() & 0x0FFF);
         unsafe { D11.write16(0x69C, 1) };
-        // FUN_001c15f4 sets macintmask = 0x10000 (MI_DMAINT), d11[0x128] = 0x4000, d11[0x24] = 0x10000.
+        // Like 0x001C_15F4, but there the queue for received frames may interrupt us as well.
         D11.reg(d11::MACINTSTATUS).set(0x0000_4000);
         unsafe { D11.write32(0x024, 0x0001_0000) };
         D11.reg(d11::MACINTMASK)
-            .write(d11::MacIntStatus::RX_FRAME::SET);
+            .write(d11::MacIntStatus::BEACON_DUE::SET);
         // FUN_0004976c(1): enable SICF_MPCLKE (0x10). SICF_GMODE (0x2000) must stay set at
         // 2.4 GHz, or MACCONTROL does not take GMODE.
         let ioctl = D11_WRAP.reg(bcma::D11_IOCTL);
@@ -1130,6 +1130,7 @@ mod sleep {
     pub const AHEAD: [ShmOffset; 2] = [ShmOffset(0xEEE), ShmOffset(0xEF0)];
     pub const STATE: ShmOffset = ShmOffset(0x40);
     pub const STATE_ACTIVE: u16 = 2;
+    pub const STATE_ASLEEP: u16 = 4;
 }
 
 impl D11Core<RxEnabled> {
@@ -1143,6 +1144,18 @@ impl D11Core<RxEnabled> {
                 return u64::from(before) << 32 | u64::from(low);
             }
         }
+    }
+
+    /// Whether the microcode sleeps. Then no frame arrives. It ends that with an interrupt, unless
+    /// we wake it up.
+    pub fn is_sleeping(&self) -> bool {
+        ObjMem::read_shm16(sleep::STATE) == sleep::STATE_ASLEEP
+    }
+
+    /// Forgets that a beacon was due.
+    pub fn acknowledge(&mut self) {
+        D11.reg(d11::MACINTSTATUS)
+            .write(d11::MacIntStatus::BEACON_DUE::SET);
     }
 
     /// From now on, every frame tells the access point that we sleep.
