@@ -37,7 +37,8 @@ todo = "warn"
 unimplemented = "warn"
 
 [profile.release]
-opt-level = 3
+# Memory is short, and copying has its own assembly.
+opt-level = "s"
 lto = true
 panic = "abort"
 
