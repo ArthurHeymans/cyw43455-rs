@@ -65,6 +65,14 @@ impl Spectrum {
         }
     }
 
+    /// Center frequency in MHz of the tuned block.
+    pub const fn center_freq_mhz(self) -> u16 {
+        match self.width {
+            Width::Mhz20 => self.primary.freq_mhz(),
+            Width::Mhz80 => 5000 + 5 * self.center() as u16,
+        }
+    }
+
     /// As the host and the microcode encode it.
     pub const fn chanspec(self) -> u16 {
         const BAND_5G: u16 = 0xC000;

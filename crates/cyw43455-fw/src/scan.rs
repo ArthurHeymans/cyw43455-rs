@@ -46,6 +46,13 @@ impl Channel {
         matches!(self.0, 52..=144)
     }
 
+    /// Center frequency in MHz for every channel accepted by [`Channel::new`].
+    pub const fn freq_mhz(self) -> u16 {
+        match self.band() {
+            Band::Ghz2 => 2407 + 5 * self.0 as u16,
+            Band::Ghz5 => 5000 + 5 * self.0 as u16,
+        }
+    }
     /// The channel at 20 MHz, as the host and the microcode encode it.
     pub const fn chanspec(self) -> u16 {
         const WIDTH_20_MHZ: u16 = 0x1000;

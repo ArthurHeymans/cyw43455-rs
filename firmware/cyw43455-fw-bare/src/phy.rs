@@ -14,6 +14,7 @@ use cyw43455_fw::d11_report::{
     RxReport,
 };
 use cyw43455_fw::dot11::{self, Beacon, Management};
+use cyw43455_fw::pll::Radio20691Pll;
 use cyw43455_fw::power;
 use cyw43455_fw::scan::{Band, Channel};
 use cyw43455_fw::spectrum::{Spectrum, Width};
@@ -795,6 +796,7 @@ fn tune_channel(
     band_reset: bool,
 ) -> Result<(u16, u16), PhyError> {
     let entry = synthesizer_entry(spectrum).ok_or(PhyError::UnknownChannel)?;
+    let pll = Radio20691Pll::for_spectrum(spectrum);
     let channel = spectrum.primary();
     let pick = |ghz2: u16, ghz5: u16| match channel.band() {
         Band::Ghz2 => ghz2,
@@ -825,31 +827,35 @@ fn tune_channel(
         Band::Ghz5 => &phy_tables::BATCH_5G_PLL_CFG,
     });
 
-    // Exact Radio 20691 PLL register order from FUN_001D_1938 (entry.vals[i] == param_2[i+2]).
-    const PLL_WRITE_ORDER: [(u16, usize); 18] = [
-        (0x2C, 0),
-        (0x36, 1),
-        (0x37, 2),
-        (0x18, 3),
-        (0x19, 4),
-        (0xA6, 11),
-        (0x1D, 5),
-        (0x1E, 6),
-        (0x20, 7),
-        (0x1B, 8),
-        (0x1C, 9),
-        (0xA5, 10),
-        (0xBC, 12),
-        (0x55, 13),
-        (0x58, 14),
-        (0xAD, 15),
-        (0x6A, 16),
-        (0x70, 17),
+    // Exact Radio 20691 PLL register order from FUN_001D_1938: five synthesized divider
+    // and VCO-cal words followed by the 13 per-channel radio words (0xA6 precedes 0x1D).
+    let synth = [
+        (RadioReg::new(0x2C), pll.vcocal),
+        (RadioReg::new(0x36), pll.div_int),
+        (RadioReg::new(0x37), pll.div_frac),
+        (RadioReg::new(0x18), pll.div4_int),
+        (RadioReg::new(0x19), pll.div4_frac),
     ];
-    for &(reg, idx) in &PLL_WRITE_ORDER {
-        if let Ok(rr) = RadioReg::try_from(reg) {
-            phy.write_radio(rr, entry.vals[idx]);
-        }
+    for (reg, val) in synth {
+        phy.write_radio(reg, val);
+    }
+    const ANALOG_WRITE_ORDER: [(RadioReg, usize); 13] = [
+        (RadioReg::new(0xA6), 6),
+        (RadioReg::new(0x1D), 0),
+        (RadioReg::new(0x1E), 1),
+        (RadioReg::new(0x20), 2),
+        (RadioReg::new(0x1B), 3),
+        (RadioReg::new(0x1C), 4),
+        (RadioReg::new(0xA5), 5),
+        (RadioReg::new(0xBC), 7),
+        (RadioReg::new(0x55), 8),
+        (RadioReg::new(0x58), 9),
+        (RadioReg::new(0xAD), 10),
+        (RadioReg::new(0x6A), 11),
+        (RadioReg::new(0x70), 12),
+    ];
+    for &(reg, idx) in &ANALOG_WRITE_ORDER {
+        phy.write_radio(reg, entry.analog[idx]);
     }
     if let Ok(r26) = RadioReg::try_from(0x26) {
         phy.mod_radio(r26, 0x0010, 0x0000);
