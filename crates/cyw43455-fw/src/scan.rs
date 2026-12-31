@@ -41,6 +41,11 @@ impl Channel {
         }
     }
 
+    /// Whether only access points that look out for radar may open a network here.
+    pub const fn is_shared_with_radar(self) -> bool {
+        matches!(self.0, 52..=144)
+    }
+
     /// The channel at 20 MHz, as the host and the microcode encode it.
     pub const fn chanspec(self) -> u16 {
         const WIDTH_20_MHZ: u16 = 0x1000;

@@ -8,6 +8,7 @@ use crate::dot11::{Beacon, MacAddr, Role};
 use crate::event::EventCode;
 use crate::keys::KeyCommand;
 use crate::scan::{self, Channel, ScanCommand};
+use crate::spectrum::Spectrum;
 use crate::station::{JoinRequest, Station};
 use heapless::Vec;
 use zerocopy::little_endian::U32;
@@ -78,6 +79,9 @@ fn answer(out: &mut [u8], value: &[u8]) -> Result<(), CommandError> {
     Ok(())
 }
 
+const BAND_5G: u32 = 1;
+const BAND_2G: u32 = 2;
+
 impl Control {
     pub fn new(revision: RevisionInfo) -> Self {
         Self {
@@ -112,9 +116,9 @@ impl Control {
             (Direction::Get, Target::Number(number)) => {
                 self.get_number(number, station, out).map(|()| None)
             }
-            (Direction::Get, Target::Variable(name)) => {
-                self.get_variable(name, station, out).map(|()| None)
-            }
+            (Direction::Get, Target::Variable(name)) => self
+                .get_variable(name, command.argument, station, out)
+                .map(|()| None),
             (Direction::Set, Target::Number(number)) => self.set_number(number, command.argument),
             (Direction::Set, Target::Variable(name)) => self.set_variable(name, command.argument),
         }
@@ -134,8 +138,6 @@ impl Control {
 
         /// Selects the 802.11ac chanspec format.
         const INTERFACE_VERSION: u32 = 2;
-        const BAND_5G: u32 = 1;
-        const BAND_2G: u32 = 2;
 
         match number {
             GET_VERSION => answer(out, &INTERFACE_VERSION.to_le_bytes()),
@@ -170,11 +172,15 @@ impl Control {
     fn get_variable(
         &self,
         name: &[u8],
+        // What some of them are about, a number.
+        argument: &[u8],
         station: &Station,
         out: &mut [u8],
     ) -> Result<(), CommandError> {
-        const WIDTH_20_MHZ: u32 = 1;
+        const WIDTH_20_MHZ: u32 = 1 << 0;
+        const WIDTH_80_MHZ: u32 = 1 << 2;
         const CHANNEL_VALID: u32 = 0b11;
+        const CHANNEL_RADAR: u32 = 1 << 3;
         /// The host may listen on the channel but not start transmitting on it.
         const CHANNEL_PASSIVE: u32 = 1 << 5;
 
@@ -185,6 +191,9 @@ impl Control {
         ];
 
         let number = |value: u32| value.to_le_bytes();
+        let about = argument
+            .first_chunk()
+            .map_or(0, |bytes| u32::from_le_bytes(*bytes));
         let details = || station.details().ok_or(CommandError::NotAssociated);
         match name {
             b"cur_etheraddr" => answer(out, &station.address()),
@@ -203,11 +212,20 @@ impl Control {
             // `brcmfmac` reports our channel as one with 802.11n. If we said that we do not have
             // that, Linux would take it for a forbidden channel and leave the network.
             b"nmode" => answer(out, &number(1)),
-            b"vhtmode" => answer(out, &number(0)),
-            b"bw_cap" => answer(out, &number(WIDTH_20_MHZ)),
+            b"vhtmode" => answer(out, &number(1)),
+            // If these left out what we use, Linux would leave the network a minute later.
+            b"bw_cap" => answer(
+                out,
+                &number(match about {
+                    BAND_5G => WIDTH_20_MHZ | WIDTH_80_MHZ,
+                    _ => WIDTH_20_MHZ,
+                }),
+            ),
             b"rxchain" => answer(out, &number(1)),
             b"chanspecs" => {
-                let channels = Channel::all();
+                // The host wants the narrow ones first.
+                let narrow = Channel::all().map(Spectrum::narrow);
+                let channels = narrow.chain(Channel::all().filter_map(Spectrum::wide));
                 let (count, list) = out
                     .split_first_chunk_mut::<4>()
                     .ok_or(CommandError::BufferTooShort)?;
@@ -240,7 +258,13 @@ impl Control {
             b"assoc_req_ies" => answer(out, &details()?.request_elements),
             b"assoc_resp_ies" => answer(out, &details()?.response_elements),
             b"wme_ac_sta" => answer(out, &ACCESS_PARAMETERS),
-            b"per_chan_info" => answer(out, &number(CHANNEL_VALID | CHANNEL_PASSIVE)),
+            b"per_chan_info" => {
+                let radar = match Channel::from_chanspec(about as u16) {
+                    Some(channel) if channel.is_shared_with_radar() => CHANNEL_RADAR,
+                    _ => 0,
+                };
+                answer(out, &number(CHANNEL_VALID | CHANNEL_PASSIVE | radar))
+            }
             _ => Err(CommandError::Unsupported),
         }
     }
@@ -304,7 +328,7 @@ impl Control {
                 self.gets_bundles = argument.first().is_some_and(|&on| on != 0);
                 Ok(None)
             }
-            // We never bundle frames, so any alignment works.
+            // Our bundles have what a Pi 5 asks for.
             b"bus:txglomalign" => Ok(None),
             // Extra elements for probe requests, which we do not send, and for association
             // requests, where access points do not need them.
