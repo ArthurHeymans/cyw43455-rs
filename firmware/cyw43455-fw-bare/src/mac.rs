@@ -651,6 +651,9 @@ impl Mac {
     /// Does what is due now.
     pub fn poll(&mut self, now: Millis, host: &mut HostLink, control: &Control) {
         self.now = now;
+        if let Some(radio) = &mut self.radio {
+            radio.keep_receiver_going();
+        }
         self.send_notices(host, control);
         self.receive(host, control);
         self.take_tx_statuses();

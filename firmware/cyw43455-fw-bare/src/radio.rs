@@ -1,6 +1,9 @@
 //! The radio with its frame queues, tuned to a channel.
 
-use crate::d11::{BestEffort, D11Core, D11Error, D11Tx, RxEnabled, Suspended, Voice};
+use crate::boot::read_pmccntr;
+use crate::d11::{
+    BestEffort, CYCLES_PER_US, D11Core, D11Error, D11Tx, RxEnabled, Suspended, Voice,
+};
 use crate::d11_queue::{Received, RxQueue, TxQueue, TxQueueError};
 use crate::dma64::RingMemory;
 use crate::phy::{self, PhyError};
@@ -28,6 +31,15 @@ pub struct Addresses {
     pub access_point: Option<MacAddr>,
 }
 
+/// What the receiver makes of the channel.
+enum Listening {
+    Normal,
+    /// Since this time, in CPU cycles, it has heard nothing but energy.
+    Energy(u32),
+    /// It still does after a restart, so the energy is real.
+    Restarted,
+}
+
 pub struct Radio {
     core: D11Core<RxEnabled>,
     rx: RxQueue,
@@ -35,6 +47,7 @@ pub struct Radio {
     urgent: TxQueue<Voice, URGENT_LEN>,
     data: TxQueue<BestEffort, DATA_LEN>,
     channel: Channel,
+    listening: Listening,
 }
 
 impl Radio {
@@ -55,6 +68,7 @@ impl Radio {
             urgent,
             data,
             channel,
+            listening: Listening::Normal,
         })
     }
 
@@ -68,6 +82,7 @@ impl Radio {
         core.set_station_address(addresses.station);
         core.set_access_point(addresses.access_point);
         core.set_access_timing(true);
+        core.answer_at_basic_rates();
         Ok(core.enable_rx())
     }
 
@@ -106,6 +121,25 @@ impl Radio {
                 f(received);
             }
         })
+    }
+
+    /// Frees a receiver that got stuck. Call this often.
+    ///
+    /// After a strong frame, the receiver at times keeps the gain it had for that. Its own noise
+    /// then looks like a busy channel, for up to 60 ms, and we neither send nor answer.
+    pub fn keep_receiver_going(&mut self) {
+        /// Longer than what comes before the start of a frame is recognized.
+        const LIMIT: u32 = 150 * CYCLES_PER_US;
+        let now = read_pmccntr();
+        self.listening = match (self.core.hears_only_energy(), &self.listening) {
+            (false, _) => Listening::Normal,
+            (true, Listening::Normal) => Listening::Energy(now),
+            (true, &Listening::Energy(since)) if now.wrapping_sub(since) > LIMIT => {
+                self.core.restart_receiver();
+                Listening::Restarted
+            }
+            (true, _) => return,
+        };
     }
 
     /// How many more data frames can be queued.

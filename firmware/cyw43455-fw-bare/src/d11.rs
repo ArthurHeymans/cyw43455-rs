@@ -389,6 +389,19 @@ pub struct D11Core<S> {
 
 /// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
 /// Prevents PHY/radio register mutations while the MAC is live.
+fn read_phy(reg: PhyReg) -> u16 {
+    D11.write16(D11_BASE + d11::PHYREGADDR_OFFSET, reg.0);
+    let _ = D11.read16(D11_BASE + d11::PHYREGADDR_OFFSET);
+    D11.read16(D11_BASE + d11::PHYREGDATA_OFFSET)
+}
+
+fn write_phy(reg: PhyReg, val: u16) {
+    D11.write32(
+        D11_BASE + d11::PHYREGADDR_OFFSET,
+        u32::from(reg.0) | u32::from(val) << 16,
+    );
+}
+
 pub struct Phy<'a> {
     _core: &'a mut D11Core<Suspended>,
 }
@@ -404,17 +417,12 @@ impl Phy<'_> {
 
     /// Reads a 16-bit AC-PHY register via `phyregaddr` (`+0x3FC`) / `phyregdata` (`+0x3FE`).
     pub fn read_phy(&mut self, reg: PhyReg) -> u16 {
-        D11.write16(D11_BASE + d11::PHYREGADDR_OFFSET, reg.0);
-        let _ = D11.read16(D11_BASE + d11::PHYREGADDR_OFFSET);
-        D11.read16(D11_BASE + d11::PHYREGDATA_OFFSET)
+        read_phy(reg)
     }
 
     /// Writes a 16-bit AC-PHY register using stock's single 32-bit store (`0x001D_FB16`).
     pub fn write_phy(&mut self, reg: PhyReg, val: u16) {
-        D11.write32(
-            D11_BASE + d11::PHYREGADDR_OFFSET,
-            (reg.0 as u32) | ((val as u32) << 16),
-        );
+        write_phy(reg, val);
     }
 
     /// Read-modify-write a 16-bit AC-PHY register (`0x001E_3330`).
@@ -981,9 +989,10 @@ impl D11Core<Suspended> {
         D11.write32(D11_BASE + 0x128, 0x0000_4000);
         D11.write32(D11_BASE + 0x024, 0x0001_0000);
         D11.write32(D11_BASE + d11::MACINTMASK_OFFSET, 0x0001_0000);
-        // FUN_0004976c(1): enable SICF_MPCLKE (0x10) and clear bit 13 (0x2000) matching live 7.45.265 (0x0155).
+        // FUN_0004976c(1): enable SICF_MPCLKE (0x10). SICF_GMODE (0x2000) must stay set at
+        // 2.4 GHz, or MACCONTROL does not take GMODE.
         let ioctl = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
-        D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, (ioctl & !0x2000) | 0x10);
+        D11_WRAP.write32(D11_WRAP_BASE + bcma::IOCTL_OFFSET, ioctl | 0x2010);
         let _ = D11_WRAP.read32(D11_WRAP_BASE + bcma::IOCTL_OFFSET);
         // Stock 7.45.265 clears FORCE_ALP/FORCE_HT bits in clk_ctl_st (0x030B_0040).
         D11.write32(D11_BASE + d11::CLK_CTL_ST_OFFSET, 0x030B_0040);
@@ -1104,6 +1113,32 @@ impl D11Core<Suspended> {
 }
 
 impl D11Core<RxEnabled> {
+    /// Whether the channel counts as busy without a frame arriving: only its energy is above the
+    /// limit.
+    pub fn hears_only_energy(&self) -> bool {
+        const RX_STATE: usize = 0x41A;
+        /// Set while a frame arrives, and while we send. Bit 13 also flickers when the receiver
+        /// takes noise for a frame.
+        const RX_BUSY: u16 = 0x1880;
+        const MEDIUM_STATE: usize = 0x690;
+        const MEDIUM_BUSY: u16 = 0x1820;
+        const ENERGY_DETECT: PhyReg = PhyReg(0x34A);
+
+        D11.read16(D11_BASE + RX_STATE) & RX_BUSY == 0
+            && D11.read16(D11_BASE + MEDIUM_STATE) & MEDIUM_BUSY == MEDIUM_BUSY
+            && read_phy(ENERGY_DETECT) & 3 != 0
+    }
+
+    /// Makes the receiver start over, with its gain for an idle channel.
+    pub fn restart_receiver(&mut self) {
+        const BB_CONFIG: PhyReg = PhyReg(0x001);
+        const RESET_CCA: u16 = 1 << 14;
+        let config = read_phy(BB_CONFIG) & !RESET_CCA;
+        write_phy(BB_CONFIG, config | RESET_CCA);
+        delay_us(1);
+        write_phy(BB_CONFIG, config);
+    }
+
     pub fn psmdebug(&self) -> u32 {
         D11.read32(D11_BASE + d11::PSMDEBUG_OFFSET)
     }
@@ -1167,6 +1202,25 @@ impl D11Core<RxEnabled> {
 
 /// These work in any state once the microcode runs.
 impl<S> D11Core<S> {
+    /// Makes the hardware answer frames at a rate that every station knows: 6, 12 or 24 Mbps. By
+    /// default it answers at the rate of the frame, and access points miss some of that.
+    pub fn answer_at_basic_rates(&mut self) {
+        /// Where the microcode finds the entry of the rate for an answer, by the low bits of the
+        /// code that the frame's rate has in the SIGNAL field.
+        const ANSWERS: u32 = 0x1F0;
+        /// Codes of 6, 12 and 24 Mbps, each with those of the rates it answers.
+        const BASIC: [(u32, &[u32]); 3] = [(3, &[7]), (2, &[6]), (1, &[0, 4, 5])];
+        for (basic, others) in BASIC {
+            let Ok(offset) = ShmOffset::try_from(ANSWERS + 2 * basic) else {
+                continue;
+            };
+            let entry = ObjMem::read_shm16(offset);
+            for other in others {
+                self.write_shm16_checked(ANSWERS + 2 * other, entry);
+            }
+        }
+    }
+
     /// Sets how long stations wait before they send: short slots if everyone in the network
     /// knows them, and the default access parameters of the four queues.
     pub fn set_access_timing(&mut self, short_slots: bool) {
@@ -1190,6 +1244,11 @@ impl<S> D11Core<S> {
 
         let (register, slot_us) = if short_slots { SHORT } else { LONG };
         D11.write16(D11_BASE + SLOT_TIME, register);
+        const IFS_CONTROL: usize = 0x688;
+        /// Go by the parameters of the queues.
+        const USE_QUEUES: u16 = 1 << 2;
+        let control = D11.read16(D11_BASE + IFS_CONTROL);
+        D11.write16(D11_BASE + IFS_CONTROL, control | USE_QUEUES);
         self.write_shm16_checked(SHM_SLOT_TIME, slot_us);
         for (base, [min, max, slots, burst]) in
             (SHM_QUEUES..).step_by(QUEUE_LEN as usize).zip(QUEUES)
