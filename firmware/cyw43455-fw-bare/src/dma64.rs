@@ -4,7 +4,6 @@ use crate::mmio::{RegisterWindow, SDIODEV, dmb};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::num::NonZeroUsize;
 use core::ptr;
 use cyw43455_fw::sdpcm::{RX_HW_HDR_LEN, RXF_ERR_MASK};
 use cyw43455_regs::{
@@ -22,7 +21,7 @@ pub struct Dma64Desc {
 }
 
 /// Receive buffers for frames from the host.
-pub const RING_LEN: usize = 16;
+pub const RING_LEN: usize = 32;
 pub const BUF_SIZE: usize = 2048;
 
 const MAX_ZERO_LEN_RETRIES: u32 = 10_000;
@@ -83,9 +82,17 @@ pub struct Channel<D: Direction, S> {
     _state: PhantomData<S>,
 }
 
-enum RxState {
-    Header,
-    Discard { remaining: NonZeroUsize },
+/// A complete frame from the host, which starts with the oldest buffer and may fill several.
+struct Arrived {
+    /// With the status in front.
+    len: usize,
+    used: usize,
+}
+
+impl Arrived {
+    fn buffers(&self) -> usize {
+        self.len.div_ceil(BUF_SIZE)
+    }
 }
 
 /// What became of a received frame.
@@ -104,7 +111,6 @@ pub enum RxOutcome {
     Handled,
     Sent,
     RxError,
-    Dropped,
     Stalled,
 }
 
@@ -589,7 +595,9 @@ pub struct SdioDma<const N: usize> {
     tx_out: usize,
     rx_in: usize,
     rx_offset: usize,
-    rx_state: RxState,
+    arrived: Option<Arrived>,
+    /// For a part of a frame that continues in the first buffer.
+    joined: [u8; BUF_SIZE],
     zero_len_retries: u32,
 }
 
@@ -640,7 +648,8 @@ impl<const N: usize> SdioDma<N> {
             tx_out: 0,
             rx_in: 0,
             rx_offset,
-            rx_state: RxState::Header,
+            arrived: None,
+            joined: [0; BUF_SIZE],
             zero_len_retries: 0,
         })
     }
@@ -744,85 +753,98 @@ impl<const N: usize> SdioDma<N> {
         Ok(())
     }
 
-    /// Splits a pending RX frame and a free TX slot simultaneously without aliasing
-    /// or copying through a stack buffer. Always computes multi-descriptor discard
-    /// length before rejecting `flags != 0`, and never skips an unknown `hw_len == 0`.
-    pub fn process_rx_with_tx(
-        &mut self,
-        f: impl FnOnce(&[u8], &mut [u8]) -> Response,
-    ) -> RxOutcome {
-        if !self.tx_has_space() {
-            return RxOutcome::Empty;
-        }
-        let curr = self.rx.curr_desc_offset();
-        let Some(curr_idx) = self.rx_ring.idx_from_curr(curr) else {
-            return RxOutcome::Empty;
+    /// Whether the oldest frame from the host is complete.
+    fn next_arrived(&mut self) -> Result<Option<Arrived>, RxOutcome> {
+        let current = self.rx.curr_desc_offset();
+        let filled = match self.rx_ring.idx_from_curr(current) {
+            Some(current) => (current + RING_LEN - self.rx_in) % RING_LEN,
+            None => 0,
         };
-        if curr_idx == self.rx_in {
-            return RxOutcome::Empty;
+        if filled == 0 {
+            return Ok(None);
         }
         // Order buffer reads strictly after observing updated STATUS0.
         dmb();
-
-        let rx_idx = self.rx_in;
-        if let RxState::Discard { remaining } = self.rx_state {
-            let rem = remaining.get().saturating_sub(BUF_SIZE);
-            self.rx_state = match NonZeroUsize::new(rem) {
-                Some(r) => RxState::Discard { remaining: r },
-                None => RxState::Header,
-            };
-            self.repost_rx(rx_idx);
-            return RxOutcome::Dropped;
-        }
-
-        // Single aligned 32-bit volatile read loads (len, flags) atomically without tearing.
-        let hdr_ptr = self.rx_ring.buf_addr(rx_idx) as *const u32;
-        let word = unsafe { ptr::read_volatile(hdr_ptr) };
-        let hw_len = (word & 0xFFFF) as usize;
-        let hw_flags = ((word >> 16) as u16) & RXF_ERR_MASK;
-
-        if hw_len == 0 {
+        // Length and flags in one read, so that they belong together.
+        let status = self.rx_ring.buf_addr(self.rx_in) as *const u32;
+        let status = unsafe { ptr::read_volatile(status) };
+        let len = (status & 0xFFFF) as usize;
+        if len == 0 {
             self.zero_len_retries = self.zero_len_retries.saturating_add(1);
-            if self.zero_len_retries >= MAX_ZERO_LEN_RETRIES {
-                return RxOutcome::Stalled;
-            }
-            return RxOutcome::Empty;
+            return match self.zero_len_retries {
+                MAX_ZERO_LEN_RETRIES.. => Err(RxOutcome::Stalled),
+                _ => Ok(None),
+            };
         }
         self.zero_len_retries = 0;
-
-        // Compute multi-descriptor discard BEFORE checking flags so an errored
-        // oversize frame never leaves continuation payload descriptors in Header state.
-        let max_single = BUF_SIZE - self.rx_offset;
-        if hw_len > max_single {
-            let rem = self
-                .rx_offset
-                .saturating_add(hw_len)
-                .saturating_sub(BUF_SIZE);
-            if let Some(r) = NonZeroUsize::new(rem) {
-                self.rx_state = RxState::Discard { remaining: r };
-            }
-            self.repost_rx(rx_idx);
-            return RxOutcome::RxError;
-        }
-
-        if hw_flags != 0 {
-            self.repost_rx(rx_idx);
-            return RxOutcome::RxError;
-        }
-
-        let tx_idx = self.tx_out;
-        let raw_len = self.rx_offset + hw_len;
-        let rx_slice = unsafe {
-            core::slice::from_raw_parts(self.rx_ring.buf_addr(rx_idx) as *const u8, raw_len)
+        let arrived = Arrived {
+            len: self.rx_offset + len,
+            used: self.rx_offset,
         };
-        let tx_slice = unsafe {
-            core::slice::from_raw_parts_mut(self.tx_ring.buf_addr(tx_idx) as *mut u8, BUF_SIZE)
-        };
-        let response = f(rx_slice, tx_slice);
-        if matches!(response, Response::Later) {
+        if arrived.buffers() > filled {
+            return Ok(None);
+        }
+        if (status >> 16) as u16 & RXF_ERR_MASK != 0 {
+            self.release(&arrived);
+            return Err(RxOutcome::RxError);
+        }
+        Ok(Some(arrived))
+    }
+
+    fn release(&mut self, arrived: &Arrived) {
+        for _ in 0..arrived.buffers() {
+            self.repost_rx(self.rx_in);
+        }
+    }
+
+    /// Offers `f` what is left of the oldest frame from the host, or its next [`BUF_SIZE`] bytes,
+    /// and room for an answer. `f` also returns how much it used.
+    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut [u8]) -> (Response, usize)) -> RxOutcome {
+        if !self.tx_has_space() {
             return RxOutcome::Empty;
         }
-        self.repost_rx(rx_idx);
+        let mut arrived = match self.arrived.take() {
+            Some(arrived) => arrived,
+            None => match self.next_arrived() {
+                Ok(Some(arrived)) => arrived,
+                Ok(None) => return RxOutcome::Empty,
+                Err(outcome) => return outcome,
+            },
+        };
+        let start = self.rx_in * BUF_SIZE + arrived.used;
+        let len = (arrived.len - arrived.used).min(BUF_SIZE);
+        let until_end = (RING_LEN * BUF_SIZE).saturating_sub(start);
+        // The buffers follow each other in memory, but the last one is followed by the first.
+        let bytes = |start: usize, len: usize| unsafe {
+            let base = self.rx_ring.buf_addr(0) as *const u8;
+            core::slice::from_raw_parts(base.add(start), len)
+        };
+        let part = if len <= until_end {
+            bytes(start, len)
+        } else if until_end == 0 {
+            bytes(start - RING_LEN * BUF_SIZE, len)
+        } else {
+            let (front, back) = self.joined[..len].split_at_mut(until_end);
+            front.copy_from_slice(bytes(start, until_end));
+            back.copy_from_slice(bytes(0, len - until_end));
+            &self.joined[..len]
+        };
+        let answer = unsafe {
+            let buffer = self.tx_ring.buf_addr(self.tx_out) as *mut u8;
+            core::slice::from_raw_parts_mut(buffer, BUF_SIZE)
+        };
+        let (response, used) = f(part, answer);
+        arrived.used += match response {
+            Response::Later => 0,
+            // Whatever follows cannot be found.
+            Response::Malformed => arrived.len,
+            Response::Reply(_) | Response::Done => used,
+        };
+        if arrived.used < arrived.len {
+            self.arrived = Some(arrived);
+        } else {
+            self.release(&arrived);
+        }
         match response {
             Response::Reply(len) if self.commit_tx(len).is_ok() => RxOutcome::Sent,
             Response::Done => RxOutcome::Handled,

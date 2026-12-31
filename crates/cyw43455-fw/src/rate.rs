@@ -304,9 +304,12 @@ impl Record {
 
     fn goodput_with(&self, success: Share) -> u32 {
         const FRAME_BITS: u32 = 1500 * 8;
-        /// Waiting for the medium, preamble and ACK.
-        const OVERHEAD_US: u32 = 150;
-        let airtime_us = OVERHEAD_US + 2 * FRAME_BITS / u32::from(self.rate.units_of_500_kbps());
+        // Waiting for the medium, preamble and ACK. The frames of an aggregate share it.
+        let overhead_us = match self.rate {
+            Rate::Ht(..) | Rate::Vht80(..) => 10,
+            _ => 150,
+        };
+        let airtime_us = overhead_us + 2 * FRAME_BITS / u32::from(self.rate.units_of_500_kbps());
         // Hardly ever working rates only waste time.
         if success < ALL / 10 {
             return 0;

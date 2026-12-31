@@ -66,6 +66,8 @@ pub struct Control {
     /// The ciphers in use (`wsec`). The host reads it back.
     ciphers: [u8; 4],
     role: Role,
+    /// The host puts several frames into one transfer, with one more header each.
+    gets_bundles: bool,
 }
 
 /// Copies `value` to the start of the answer.
@@ -86,7 +88,12 @@ impl Control {
             key_management: [0; 4],
             ciphers: [0; 4],
             role: Role::default(),
+            gets_bundles: false,
         }
+    }
+
+    pub const fn gets_bundles(&self) -> bool {
+        self.gets_bundles
     }
 
     pub fn wants(&self, event: EventCode) -> bool {
@@ -293,6 +300,10 @@ impl Control {
             b"escan" => ScanCommand::parse(argument, self.passive_dwell_ms)
                 .map(|scan| Some(Request::Scan(scan)))
                 .ok_or(CommandError::BadArgument),
+            b"bus:rxglom" => {
+                self.gets_bundles = argument.first().is_some_and(|&on| on != 0);
+                Ok(None)
+            }
             // We never bundle frames, so any alignment works.
             b"bus:txglomalign" => Ok(None),
             // Extra elements for probe requests, which we do not send, and for association

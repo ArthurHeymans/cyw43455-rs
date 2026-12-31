@@ -961,8 +961,9 @@ static int run_f2_stress(struct load_ctx *ctx)
 		drop_after = get_unaligned_le32(ctx->tel1 + TEL_OFF_RX_DROPPED);
 		pr_info("cyw_load: TEST4 oversize-4100B errs %u->%u drops %u->%u\n",
 			errs_before, errs_after, drop_before, drop_after);
-		if (errs_after <= errs_before || (drop_after - drop_before) < 2) {
-			pr_err("cyw_load: 3-desc oversize did not drop all tail descriptors\n");
+		/* One frame, one error, even though it fills three buffers. */
+		if (errs_after != errs_before + 1 || drop_after != drop_before) {
+			pr_err("cyw_load: 3-desc oversize was not dropped as one frame\n");
 			err = -EIO;
 			goto out_dis;
 		}

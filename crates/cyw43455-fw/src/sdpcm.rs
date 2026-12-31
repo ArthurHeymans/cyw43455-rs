@@ -40,33 +40,11 @@ impl TryFrom<u8> for Channel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     TooShort { actual: usize },
-    BadRxFlags { flags: u16 },
-    HwLenMismatch { hw_len: usize, sdpcm_len: usize },
     BadChecksum { len: u16, cksum: u16 },
     BadLength { hdr_len: usize, buf_len: usize },
     BadDataOffset { data_offset: usize, hdr_len: usize },
     UnknownChannel(u8),
     BufferTooSmall { needed: usize, actual: usize },
-}
-
-/// 8-byte hardware status header prepended by SDIO DMA64 (`RO = 8`).
-/// Matches stock `FUN_0019b800`: word 0 is frame byte length, word 1 low nibble is error flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
-#[repr(C)]
-pub struct RxHwHeader {
-    pub len: U16,
-    pub flags: U16,
-    pub reserved: [u8; 4],
-}
-
-impl RxHwHeader {
-    pub fn frame_len(self) -> usize {
-        self.len.get() as usize
-    }
-
-    pub fn err_flags(self) -> u16 {
-        self.flags.get() & RXF_ERR_MASK
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -81,6 +59,20 @@ pub struct SdpcmHeader {
     pub flow_ctrl: u8,
     pub max_seq: u8,
     pub reserved: [u8; 2],
+}
+
+/// What follows the first 4 bytes of a frame if the host sends bundles. The length there is that
+/// of the whole bundle in the first frame of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct BundleHeader {
+    /// Without the first 4 bytes and without the padding.
+    len: U16,
+    reserved: u8,
+    is_last: u8,
+    reserved_2: U16,
+    /// Bytes between this frame and the next.
+    padding: U16,
 }
 
 /// Validated view over a decoded SDPCM frame.
@@ -163,36 +155,39 @@ pub fn decode(frame: &[u8]) -> Result<Frame<'_>, Error> {
     })
 }
 
-/// Parses a full RX DMA buffer containing the 8-byte `RxHwHeader` followed by SDPCM.
-/// Enforces `flags & 0xF == 0` and `hw.len == sdpcm.len`, matching stock `FUN_0019b800`.
-pub fn decode_rx(raw: &[u8]) -> Result<Frame<'_>, Error> {
-    if raw.len() < RX_HW_HDR_LEN + SDPCM_HDR_LEN {
-        return Err(Error::TooShort { actual: raw.len() });
-    }
-    let (hw, sdpcm) =
-        RxHwHeader::ref_from_prefix(raw).map_err(|_| Error::TooShort { actual: raw.len() })?;
-    let err_flags = hw.err_flags();
-    if err_flags != 0 {
-        return Err(Error::BadRxFlags { flags: err_flags });
-    }
-    let hw_len = hw.frame_len();
-    if hw_len < SDPCM_HDR_LEN || hw_len > sdpcm.len() {
-        return Err(Error::BadLength {
-            hdr_len: hw_len,
-            buf_len: sdpcm.len(),
-        });
-    }
-    let frame = decode(&sdpcm[..hw_len])?;
-    let (shdr, _) = SdpcmHeader::ref_from_prefix(sdpcm).map_err(|_| Error::TooShort {
-        actual: sdpcm.len(),
+/// Parses the first frame of what is left of a bundle. Also returns how much of the bundle it
+/// takes up.
+pub fn decode_bundled(bundle: &[u8]) -> Result<(Frame<'_>, usize), Error> {
+    const BUNDLED_HDR_LEN: usize = SDPCM_HDR_LEN + size_of::<BundleHeader>();
+    let too_short = Error::TooShort {
+        actual: bundle.len(),
+    };
+    let (_, rest) = bundle.split_at_checked(SDPCM_HW_HDR_LEN).ok_or(too_short)?;
+    let (header, software) = BundleHeader::ref_from_prefix(rest).map_err(|_| too_short)?;
+    let &[seq, channel_flags, _, data_offset, _, max_seq, ..] = software else {
+        return Err(too_short);
+    };
+    let hdr_len = SDPCM_HW_HDR_LEN + usize::from(header.len.get());
+    let data_offset = usize::from(data_offset);
+    let frame = bundle.get(..hdr_len).ok_or(Error::BadLength {
+        hdr_len,
+        buf_len: bundle.len(),
     })?;
-    if shdr.total_len() != hw_len {
-        return Err(Error::HwLenMismatch {
-            hw_len,
-            sdpcm_len: shdr.total_len(),
-        });
-    }
-    Ok(frame)
+    let payload = frame
+        .get(data_offset..)
+        .filter(|_| data_offset >= BUNDLED_HDR_LEN)
+        .ok_or(Error::BadDataOffset {
+            data_offset,
+            hdr_len,
+        })?;
+    let frame = Frame {
+        seq,
+        channel: Channel::try_from(channel_flags)?,
+        flags: channel_flags >> 4,
+        max_seq,
+        payload,
+    };
+    Ok((frame, hdr_len + usize::from(header.padding.get())))
 }
 
 /// Writes the header of a frame whose `payload_len` bytes already follow it. Returns the length
@@ -259,14 +254,6 @@ mod tests {
         b'o', b'-', b'r', b'u', b's', b't',
     ];
 
-    fn wrap_rx(sdpcm: &[u8], hw_len: u16, flags: u16) -> std::vec::Vec<u8> {
-        let mut raw = std::vec![0u8; RX_HW_HDR_LEN + sdpcm.len().max(hw_len as usize)];
-        raw[0..2].copy_from_slice(&hw_len.to_le_bytes());
-        raw[2..4].copy_from_slice(&flags.to_le_bytes());
-        raw[RX_HW_HDR_LEN..RX_HW_HDR_LEN + sdpcm.len()].copy_from_slice(sdpcm);
-        raw
-    }
-
     #[test]
     fn decodes_captured_pi5_sdpcm_frame() {
         let frame = decode(CAPTURED_PI5_SDPCM).unwrap();
@@ -274,25 +261,6 @@ mod tests {
         assert_eq!(frame.channel, Channel::Data);
         assert_eq!(frame.flags, 0);
         assert_eq!(frame.payload, b"ping-from-pi5-to-rust");
-    }
-
-    #[test]
-    fn rejects_bad_rx_hw_flags() {
-        let raw = wrap_rx(CAPTURED_PI5_SDPCM, 33, 0x0001); // RXF_CRC
-        assert_eq!(decode_rx(&raw), Err(Error::BadRxFlags { flags: 1 }));
-    }
-
-    #[test]
-    fn rejects_hw_len_mismatch() {
-        // hw_len=34 passes SDPCM bounds (33 <= 34) and hits HwLenMismatch.
-        let raw = wrap_rx(CAPTURED_PI5_SDPCM, 34, 0);
-        assert_eq!(
-            decode_rx(&raw),
-            Err(Error::HwLenMismatch {
-                hw_len: 34,
-                sdpcm_len: 33,
-            })
-        );
     }
 
     #[test]

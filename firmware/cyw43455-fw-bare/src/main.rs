@@ -82,6 +82,10 @@ impl Handler for Firmware {
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NoRoom> {
         self.mac.transmit(frame)
     }
+
+    fn gets_bundles(&self) -> bool {
+        self.control.gets_bundles()
+    }
 }
 
 #[unsafe(no_mangle)]

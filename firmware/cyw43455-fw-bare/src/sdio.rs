@@ -85,24 +85,25 @@ impl F2Echo {
         let mut last_len = self.last_len;
         let mut last_seq = self.last_seq;
 
-        let outcome = self.dma.process_rx_with_tx(|raw, tx_buf| {
+        let outcome = self.dma.receive(|raw, tx_buf| {
             last_len = raw.len() as u32;
-            let Ok(frame) = sdpcm::decode_rx(raw) else {
-                return Response::Malformed;
+            let Ok(frame) = sdpcm::decode(raw) else {
+                return (Response::Malformed, 0);
             };
             last_seq = frame.seq as u32;
             if frame.channel == Channel::Test && frame.payload == b"FAULT" {
                 trigger_fault = true;
-                return Response::Done;
+                return (Response::Done, raw.len());
             }
-            sdpcm::encode(
+            let response = sdpcm::encode(
                 tx_buf,
                 tx_seq,
                 frame.channel,
                 frame.seq.wrapping_add(8),
                 frame.payload,
             )
-            .map_or(Response::Malformed, Response::Reply)
+            .map_or(Response::Malformed, Response::Reply);
+            (response, raw.len())
         });
 
         self.last_len = last_len;
@@ -126,9 +127,6 @@ impl F2Echo {
             }
             RxOutcome::RxError => {
                 self.rx_errors = self.rx_errors.wrapping_add(1);
-            }
-            RxOutcome::Dropped => {
-                self.rx_dropped = self.rx_dropped.wrapping_add(1);
             }
             RxOutcome::Stalled => {
                 crate::halt_always!(0xD002);

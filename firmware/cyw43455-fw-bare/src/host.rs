@@ -55,6 +55,8 @@ pub trait Handler {
     fn command(&mut self, command: &Command, out: &mut [u8]) -> Result<(), CommandError>;
     /// Sends an Ethernet frame.
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NoRoom>;
+    /// Whether the host sends its frames in bundles.
+    fn gets_bundles(&self) -> bool;
 }
 
 /// The frame must be offered again later.
@@ -84,7 +86,7 @@ pub struct HostLink {
 
 impl HostLink {
     /// Frames the host may have on the way. Fewer than the receive ring has buffers.
-    const WINDOW: u8 = 8;
+    const WINDOW: u8 = 16;
     /// The least the host may always send, so that commands get through. If it sends data
     /// instead, that waits, but not for long.
     const WINDOW_FOR_COMMANDS: u8 = 2;
@@ -145,9 +147,13 @@ impl HostLink {
         self.update_credit(room);
         let (sequence, credit) = (self.sequence, self.credit);
         let mut expected = self.expected;
-        let outcome = self.dma.process_rx_with_tx(|raw, out| {
-            let Ok(frame) = sdpcm::decode_rx(raw) else {
-                return Response::Malformed;
+        let outcome = self.dma.receive(|raw, out| {
+            let decoded = match handler.gets_bundles() {
+                true => sdpcm::decode_bundled(raw),
+                false => sdpcm::decode(raw).map(|frame| (frame, raw.len())),
+            };
+            let Ok((frame, used)) = decoded else {
+                return (Response::Malformed, 0);
             };
             let next = frame.seq.wrapping_add(1);
             if frame.channel != Channel::Control {
@@ -155,30 +161,32 @@ impl HostLink {
                     Some(ethernet) if frame.channel == Channel::Data => {
                         match handler.transmit(ethernet) {
                             Ok(()) => Response::Done,
-                            Err(NoRoom) => return Response::Later,
+                            Err(NoRoom) => return (Response::Later, 0),
                         }
                     }
-                    _ => Response::Malformed,
+                    // The frames after it are fine.
+                    _ => Response::Done,
                 };
                 expected = next;
-                return response;
+                return (response, used);
             }
             expected = next;
             let (header, payload) = out.split_at_mut(SDPCM_HDR_LEN);
-            bcdc::reply(frame.payload, payload, |command, out| {
+            let response = bcdc::reply(frame.payload, payload, |command, out| {
                 handler.command(command, out)
             })
             .ok()
             .and_then(|len| {
                 sdpcm::write_header(header, sequence, Channel::Control, credit, len).ok()
             })
-            .map_or(Response::Malformed, Response::Reply)
+            .map_or(Response::Malformed, Response::Reply);
+            (response, used)
         });
         self.expected = expected;
         match outcome {
             RxOutcome::Sent => self.announce(),
             RxOutcome::Empty | RxOutcome::Handled => {}
-            RxOutcome::RxError | RxOutcome::Dropped => log!("host: dropped a bad frame"),
+            RxOutcome::RxError => log!("host: dropped a bad frame"),
             RxOutcome::Stalled => halt_always!(0xD002),
         }
         // Every frame we send carries the credit. Without any, send an empty one.
