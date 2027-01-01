@@ -55,11 +55,12 @@ impl Halt {
 
     /// Halts the CPU until an interrupt, if it `is_quiet`: if there is nothing to do until the host
     /// or the radio reports something. Call this once per round of the main loop. Returns for how
-    /// many microseconds the cycle counter stood still.
+    /// many microseconds the cycle counter stood still. The slow clock wraps after 35 hours, and time
+    /// beyond that is lost.
     ///
     /// `acknowledge` clears the pending interrupts. That is one round before the halt, so that
     /// the next round handles what they were for, and what comes later ends the halt.
-    pub fn poll(&mut self, is_quiet: bool, acknowledge: impl FnOnce()) -> u32 {
+    pub fn poll(&mut self, is_quiet: bool, acknowledge: impl FnOnce()) -> u64 {
         if !is_quiet || !self.ready {
             if is_quiet {
                 acknowledge();
@@ -74,6 +75,6 @@ impl Halt {
         let ticks = slow_ticks().wrapping_sub(ticks);
         let counted_us = read_pmccntr().wrapping_sub(cycles) / CYCLES_PER_US;
         let passed_us = u64::from(ticks) * 1_000_000 / u64::from(self.slow_ticks_per_s);
-        (passed_us as u32).saturating_sub(counted_us)
+        passed_us.saturating_sub(u64::from(counted_us))
     }
 }

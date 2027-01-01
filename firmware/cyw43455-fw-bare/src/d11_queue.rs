@@ -153,6 +153,8 @@ pub struct TxQueue<D: D11Tx, const N: usize> {
 pub enum TxQueueError {
     Full,
     TooLong,
+    /// The radio does not wake up.
+    Asleep,
 }
 
 impl<D: D11Tx, const N: usize> TxQueue<D, N> {
