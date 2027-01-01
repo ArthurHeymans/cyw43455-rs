@@ -4,8 +4,8 @@
 //! carries out the returned [`Action`]s.
 
 use crate::dot11::{
-    Beacon, Header, Kind, MacAddr, Management, Reason, center_of_80_mhz, element, find_element,
-    is_group,
+    Beacon, ChannelSwitch, Header, Kind, MacAddr, Management, Reason, center_of_80_mhz, element,
+    find_element, is_group,
 };
 use crate::rate::{Rate, Rates};
 use crate::scan::{Channel, ChannelSet};
@@ -22,6 +22,8 @@ pub type Millis = u32;
 
 /// How long a link lives without a sign of the access point.
 pub const LINK_TIMEOUT_MS: Millis = 5000;
+/// How often to ask a silent access point for a sign.
+const ASK_INTERVAL_MS: Millis = 100;
 /// How many beacons we may sleep through. The access point keeps frames for that long.
 pub const LISTEN_INTERVAL: u16 = 10;
 
@@ -225,7 +227,44 @@ enum State {
     Authenticating(AccessPoint, Attempt),
     Associating(AccessPoint, Attempt),
     /// With the time we last heard the access point.
-    Linked(AccessPoint, Millis),
+    Linked(AccessPoint, Millis, Option<Move>),
+}
+
+/// How far we are with following the access point to another channel.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    /// It announced that.
+    Announced {
+        to: Channel,
+        due: Millis,
+        silent: bool,
+        interval: Interval,
+    },
+    /// We are there since that time, but have not heard the access point yet. Before that, we
+    /// may at most [ask](Station::ask) for it.
+    Arriving(Channel, Millis, Interval),
+}
+
+/// The time between two beacons, in units of 1024 us. Not zero.
+#[derive(Clone, Copy, Debug)]
+struct Interval(u16);
+
+impl Interval {
+    /// What nearly all access points use, for one that does not say.
+    const USUAL: Self = Self(100);
+
+    fn of(beacon: &Beacon) -> Self {
+        match beacon.interval {
+            0 => Self::USUAL,
+            units => Self(units),
+        }
+    }
+
+    /// The time for so many halves of it.
+    fn halves(self, count: Millis) -> Millis {
+        // 512 / 1000. Fits for the largest interval and every count in a beacon.
+        (Millis::from(self.0) * count * 64).div_ceil(125)
+    }
 }
 
 /// What we know about the network we joined last.
@@ -244,6 +283,10 @@ pub struct Station {
     address: MacAddr,
     state: State,
     details: Details,
+    /// When we last asked the access point for a sign.
+    asked: Millis,
+    /// Whether the access point may still announce the move that brought us here.
+    just_moved: bool,
     /// The security element for the association request, from the host.
     pub security: Vec<u8, 64>,
 }
@@ -265,6 +308,8 @@ impl Station {
             address,
             state: State::Idle,
             details: Details::default(),
+            asked: 0,
+            just_moved: false,
             security: Vec::new(),
         }
     }
@@ -286,7 +331,7 @@ impl Station {
     /// The access point, once linked.
     pub fn link(&self) -> Option<&AccessPoint> {
         match &self.state {
-            State::Linked(ap, _) => Some(ap),
+            State::Linked(ap, ..) => Some(ap),
             _ => None,
         }
     }
@@ -294,7 +339,7 @@ impl Station {
     /// The access point we talk to, linked or not yet.
     pub fn access_point(&self) -> Option<&AccessPoint> {
         match &self.state {
-            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, _) => {
+            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, ..) => {
                 Some(ap)
             }
             State::Idle | State::Finding { .. } => None,
@@ -305,7 +350,8 @@ impl Station {
     pub fn spectrum(&self) -> Spectrum {
         match &self.state {
             State::Finding { channel, .. } => Spectrum::narrow(*channel),
-            State::Linked(ap, _) => ap.spectrum,
+            State::Linked(_, _, Some(Move::Arriving(to, ..))) => Spectrum::narrow(*to),
+            State::Linked(ap, ..) => ap.spectrum,
             _ => Spectrum::narrow(
                 self.access_point()
                     .map_or(Channel::FIRST, |ap| ap.spectrum.primary()),
@@ -336,11 +382,31 @@ impl Station {
         actions([Action::Listen(Spectrum::narrow(channel))])
     }
 
+    /// Whether the access point moves to another channel, and we follow.
+    pub const fn is_moving(&self) -> bool {
+        matches!(self.state, State::Linked(_, _, Some(_)))
+    }
+
+    /// Whether a linked station may send now.
+    pub const fn may_send(&self) -> bool {
+        !matches!(
+            self.state,
+            State::Linked(
+                _,
+                _,
+                Some(Move::Arriving(..) | Move::Announced { silent: true, .. })
+            )
+        )
+    }
+
     /// Ends the link or the attempt to get one.
     pub fn leave(&mut self) -> Actions {
+        if !self.may_send() {
+            return self.lose_link();
+        }
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle | State::Finding { .. } => Actions::new(),
-            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, _) => {
+            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, ..) => {
                 actions([
                     self.dismissal(&ap, Reason::LEAVING),
                     Action::Report(Report::LinkDown(ap.bssid)),
@@ -353,8 +419,16 @@ impl Station {
     pub fn radio_lost(&mut self) -> Actions {
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle => Actions::new(),
-            State::Linked(ap, _) => actions([Action::Report(Report::LinkDown(ap.bssid))]),
+            State::Linked(ap, ..) => actions([Action::Report(Report::LinkDown(ap.bssid))]),
             _ => self.fail(JoinError::Refused),
+        }
+    }
+
+    /// Ends the link without a word to the access point.
+    fn lose_link(&mut self) -> Actions {
+        match core::mem::replace(&mut self.state, State::Idle) {
+            State::Linked(ap, ..) => actions([Action::Report(Report::LinkDown(ap.bssid))]),
+            _ => Actions::new(),
         }
     }
 
@@ -405,6 +479,20 @@ impl Station {
         self.request(ap, Kind::AssociationRequest, body)
     }
 
+    /// Asks the access point for a sign, now and then. On most channels, we only listen.
+    fn ask(&mut self, now: Millis) -> Actions {
+        let Some(ap) = self.link().copied() else {
+            return Actions::new();
+        };
+        if !self.spectrum().primary().allows_questions()
+            || now.wrapping_sub(self.asked) < ASK_INTERVAL_MS
+        {
+            return Actions::new();
+        }
+        self.asked = now;
+        actions([self.request(&ap, Kind::ProbeRequest, self.network_elements())])
+    }
+
     /// Notes what the access point says about itself, and asks to authenticate.
     fn begin(&mut self, beacon: &Beacon, ap: AccessPoint, rssi: i16, now: Millis) -> Actions {
         let State::Finding { request, .. } = &self.state else {
@@ -425,8 +513,8 @@ impl Station {
         actions([self.authentication(&ap)])
     }
 
-    /// What we ask `ap` for.
-    fn request_elements(&self, ap: &AccessPoint) -> Vec<u8, 256> {
+    /// The name and the rates of the network.
+    fn network_elements(&self) -> Vec<u8, 256> {
         let mut elements = Vec::<u8, 256>::new();
         let mut add = |id: u8, data: &[u8]| {
             // An element of ours is at most 34 bytes long, and the security element 64.
@@ -441,6 +529,12 @@ impl Station {
                 add(id, rates);
             }
         }
+        elements
+    }
+
+    /// What we ask `ap` for.
+    fn request_elements(&self, ap: &AccessPoint) -> Vec<u8, 256> {
+        let mut elements = self.network_elements();
         let _ = elements.extend_from_slice(&self.security);
         if ap.rates.has_aggregates() {
             let _ = match ap.spectrum.width() {
@@ -473,7 +567,7 @@ impl Station {
             };
             let is_wanted = request.bssid.is_none_or(|bssid| bssid == beacon.bssid)
                 && beacon.is_on(*channel)
-                && !beacon.is_leaving_channel()
+                && beacon.channel_switch().is_none()
                 && beacon.ssid() == request.ssid.as_slice()
                 && self.has_wanted_security(&beacon);
             let rates = Rates::from_elements(beacon.elements, channel.band());
@@ -496,7 +590,7 @@ impl Station {
         }
 
         let ap = match &self.state {
-            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, _) => *ap,
+            State::Authenticating(ap, _) | State::Associating(ap, _) | State::Linked(ap, ..) => *ap,
             State::Idle | State::Finding { .. } => return Actions::new(),
         };
         let is_for_us = header.receiver == self.address || is_group(header.receiver);
@@ -504,24 +598,11 @@ impl Station {
             return Actions::new();
         }
         match (&mut self.state, frame) {
-            // We must not send here any longer, and may not send on the new channel before we
-            // hear the access point there. The host looks for it. The same if the network got
-            // narrower.
-            (State::Linked(..), Management::Beacon(beacon))
-                if beacon.is_leaving_channel()
-                    || ap.spectrum.width() == Width::Mhz80
-                        && center_of_80_mhz(beacon.elements) != Some(ap.spectrum.center()) =>
-            {
-                self.state = State::Idle;
-                actions([Action::Report(Report::LinkDown(ap.bssid))])
+            (State::Linked(..), Management::Beacon(beacon)) => {
+                self.receive_beacon(&beacon, rssi, now)
             }
-            (_, Management::Beacon(beacon)) if beacon.is_leaving_channel() => {
+            (_, Management::Beacon(beacon)) if beacon.channel_switch().is_some() => {
                 self.fail(JoinError::NotFound)
-            }
-            (State::Linked(_, heard), Management::Beacon(_)) => {
-                *heard = now;
-                self.details.rssi = rssi;
-                Actions::new()
             }
             (State::Linked(..), Management::Dismissal(kind, reason)) => {
                 self.state = State::Idle;
@@ -573,7 +654,7 @@ impl Station {
                     self.state = State::Associating(narrow, Attempt::first(now));
                     return actions([self.association(&narrow)]);
                 }
-                self.state = State::Linked(AccessPoint { id, ..ap }, now);
+                self.state = State::Linked(AccessPoint { id, ..ap }, now, None);
                 let reports = [Report::LinkUp(ap.bssid), Report::Joined(ap.bssid)];
                 match ap.spectrum.width() {
                     Width::Mhz20 => actions(reports.map(Action::Report)),
@@ -587,9 +668,100 @@ impl Station {
         }
     }
 
+    /// Handles a beacon of the access point we are linked to.
+    fn receive_beacon(&mut self, beacon: &Beacon, rssi: i16, now: Millis) -> Actions {
+        let State::Linked(ap, heard, movement) = &mut self.state else {
+            return Actions::new();
+        };
+        let expected = match *movement {
+            Some(Move::Arriving(to, ..)) => to,
+            _ => ap.spectrum.primary(),
+        };
+        if !beacon.is_on(expected) {
+            return Actions::new();
+        }
+        let switch = beacon.channel_switch();
+        let mut arrived = None;
+        if let Some(Move::Arriving(to, since, interval)) = *movement {
+            // If only the width changes, an answer does not show whether that has happened.
+            let is_over = now.wrapping_sub(since) >= interval.halves(2);
+            if beacon.is_answer && to == ap.spectrum.primary() && !is_over {
+                return Actions::new();
+            }
+            // An answer names the new channel already before the move.
+            let is_early = |switch: ChannelSwitch| {
+                switch.to == Some(to) && (beacon.is_answer || switch.count > 1)
+            };
+            if switch.is_some_and(is_early) {
+                return Actions::new();
+            }
+            let spectrum = match ap.spectrum.width() {
+                Width::Mhz20 => Some(Spectrum::narrow(to)),
+                // The access point thinks that we can do as much as before.
+                Width::Mhz80 => Spectrum::wide(to)
+                    .filter(|wide| center_of_80_mhz(beacon.elements) == Some(wide.center())),
+            };
+            let Some(spectrum) = spectrum else {
+                // An answer may leave out the width.
+                return match beacon.is_answer {
+                    true => Actions::new(),
+                    false => self.lose_link(),
+                };
+            };
+            ap.spectrum = spectrum;
+            self.details.interval = beacon.interval;
+            self.details.capability = beacon.capability;
+            self.details.beacon_elements = beacon.elements_up_to(768).iter().copied().collect();
+            arrived = Some(Action::Listen(spectrum));
+            self.just_moved = true;
+        } else if beacon.is_answer && (movement.is_some() || switch.is_none()) {
+            // It may be older than the last beacon, and say nothing about a move.
+            *heard = now;
+            return Actions::new();
+        }
+
+        let here = ap.spectrum.primary();
+        // An answer may leave out what the beacons still say.
+        self.just_moved &= switch.is_some() || beacon.is_answer;
+        let is_old = |switch: &ChannelSwitch| {
+            switch.to == Some(here) && switch.count <= 1 && self.just_moved
+        };
+        let switch = switch.filter(|switch| !is_old(switch));
+        let is_narrower = ap.spectrum.width() == Width::Mhz80
+            && center_of_80_mhz(beacon.elements) != Some(ap.spectrum.center());
+        *movement = match switch {
+            None if is_narrower => return self.lose_link(),
+            None => None,
+            Some(ChannelSwitch { to, silent, count }) => {
+                let can_follow = |to: &Channel| {
+                    to.band() == here.band()
+                        && (ap.spectrum.width() == Width::Mhz20 || Spectrum::wide(*to).is_some())
+                };
+                let Some(to) = to.filter(can_follow) else {
+                    return self.lose_link();
+                };
+                // After the last beacon here, or if we miss that, half an interval later.
+                let interval = Interval::of(beacon);
+                let due = match Millis::from(count) {
+                    0 | 1 => now,
+                    count => now.wrapping_add(interval.halves(2 * count - 1)),
+                };
+                Some(Move::Announced {
+                    to,
+                    due,
+                    silent,
+                    interval,
+                })
+            }
+        };
+        *heard = now;
+        self.details.rssi = rssi;
+        arrived.into_iter().collect()
+    }
+
     /// Notes that the access point is there. Call it for data frames.
     pub fn heard(&mut self, now: Millis) {
-        if let State::Linked(_, heard) = &mut self.state {
+        if let State::Linked(_, heard, _) = &mut self.state {
             *heard = now;
         }
     }
@@ -626,13 +798,39 @@ impl Station {
                 *attempt = next;
                 actions([self.association(&ap)])
             }
-            State::Linked(ap, heard) if now.wrapping_sub(*heard) >= LINK_TIMEOUT_MS => {
+            State::Linked(_, _, movement)
+                if let Some(Move::Announced {
+                    to, due, interval, ..
+                }) = *movement
+                    && now.wrapping_sub(due) < Millis::MAX / 2 =>
+            {
+                *movement = Some(Move::Arriving(to, now, interval));
+                actions([Action::Listen(Spectrum::narrow(to))])
+            }
+            State::Linked(_, _, Some(Move::Arriving(_, since, interval))) => {
+                // The access point itself may move up to an interval after its last beacon.
+                let there = interval.halves(2);
+                match now.wrapping_sub(*since) {
+                    LINK_TIMEOUT_MS.. => self.lose_link(),
+                    waited if waited >= there => self.ask(now),
+                    _ => Actions::new(),
+                }
+            }
+            State::Linked(_, heard, Some(Move::Announced { silent: true, .. }))
+                if now.wrapping_sub(*heard) >= LINK_TIMEOUT_MS =>
+            {
+                self.lose_link()
+            }
+            State::Linked(ap, heard, _) if now.wrapping_sub(*heard) >= LINK_TIMEOUT_MS => {
                 let ap = *ap;
                 self.state = State::Idle;
                 actions([
                     self.dismissal(&ap, Reason::INACTIVITY),
                     Action::Report(Report::LinkDown(ap.bssid)),
                 ])
+            }
+            State::Linked(_, heard, None) if now.wrapping_sub(*heard) >= LINK_TIMEOUT_MS / 2 => {
+                self.ask(now)
             }
             _ => Actions::new(),
         }
@@ -783,24 +981,284 @@ mod tests {
         }
     }
 
+    /// The recorded beacon with the announcement of a move.
+    fn leaving(silent: bool, channel: u8, count: u8) -> Vec<u8, 512> {
+        let mut beacon = Vec::from_slice(BEACON).unwrap();
+        let element = [element::CHANNEL_SWITCH, 3, silent.into(), channel, count];
+        beacon.extend_from_slice(&element).unwrap();
+        beacon
+    }
+
+    /// The recorded beacon as it would come from another channel.
+    fn beacon_on(channel: u8) -> Vec<u8, 512> {
+        let parameter = BEACON.windows(2).position(|w| w == [3, 1]).unwrap() + 2;
+        let mut beacon = changed(BEACON, parameter, &[channel]);
+        let operation = BEACON
+            .windows(2)
+            .position(|w| w == [element::HT_OPERATION, 22]);
+        if let Some(operation) = operation {
+            beacon[operation + 2] = channel;
+        }
+        beacon
+    }
+
     #[test]
-    fn stays_away_from_a_channel_that_the_access_point_leaves() {
-        /// Stop sending, channel 100, in five beacons.
-        const ANNOUNCEMENT: [u8; 5] = [element::CHANNEL_SWITCH, 3, 1, 100, 5];
-        let mut leaving = Vec::<u8, 512>::from_slice(BEACON).unwrap();
-        leaving.extend_from_slice(&ANNOUNCEMENT).unwrap();
-        let mut station = linked();
-        assert_eq!(
-            hear(&mut station, &leaving, 10),
-            [Action::Report(Report::LinkDown(AP))]
-        );
-        assert!(station.link().is_none());
-        assert_eq!(hear(&mut joining(), &leaving, 10), []);
+    fn does_not_join_an_access_point_that_leaves() {
+        assert_eq!(hear(&mut joining(), &leaving(true, 6, 5), 10), []);
         let mut station = joining();
         hear(&mut station, BEACON, 10);
         assert_eq!(
-            hear(&mut station, &leaving, 20),
+            hear(&mut station, &leaving(true, 6, 5), 20),
             failed(JoinError::NotFound)
+        );
+    }
+
+    #[test]
+    fn follows_the_access_point() {
+        let channel = Channel::new(6).unwrap();
+        for silent in [false, true] {
+            let mut station = linked();
+            assert_eq!(hear(&mut station, &leaving(silent, 6, 3), 1000), []);
+            assert_eq!(station.may_send(), !silent);
+            assert_eq!(station.poll(1100), []);
+            // The last beacon here.
+            hear(&mut station, &leaving(silent, 6, 1), 1200);
+            let actions = station.poll(1200);
+            assert_eq!(actions[0], Action::Listen(Spectrum::narrow(channel)));
+            assert!(!station.may_send());
+            assert_eq!(station.spectrum(), Spectrum::narrow(channel));
+            // We hear neighbouring channels too.
+            assert_eq!(hear(&mut station, BEACON, 1250), []);
+            // Some access points go on to announce where they are.
+            let mut still = beacon_on(6);
+            still
+                .extend_from_slice(&[element::CHANNEL_SWITCH, 3, 1, 6, 0])
+                .unwrap();
+            assert_eq!(
+                hear(&mut station, &still, 1300),
+                [Action::Listen(Spectrum::narrow(channel))]
+            );
+            assert!(station.may_send() && !station.is_moving());
+            assert_eq!(station.link().unwrap().spectrum.primary(), channel);
+            assert_eq!(hear(&mut station, &still, 1400), []);
+            assert!(!station.is_moving());
+            // Once it has stopped, the same is a new announcement.
+            hear(&mut station, &beacon_on(6), 1500);
+            hear(&mut station, &still, 1600);
+            assert!(!station.may_send());
+        }
+    }
+
+    #[test]
+    fn leaves_also_without_the_last_beacons() {
+        let mut station = linked();
+        hear(&mut station, &leaving(true, 6, 3), 1000);
+        assert_eq!(station.poll(1255), []);
+        // Once the access point must be there too, we ask for it now and then.
+        let polls = [
+            (1256, false),
+            (1358, false),
+            (1359, true),
+            (1458, false),
+            (1459, true),
+            (6255, true),
+        ];
+        for (now, asks) in polls {
+            let actions = station.poll(now);
+            let is_question = |action: &Action| {
+                matches!(action, Action::Send(frame)
+                if frame.header.kind == Kind::ProbeRequest as u8
+                    && frame.header.receiver == AP
+                    && frame.body[..14] == *b"\x00\x0Ctest network")
+            };
+            assert_eq!(actions.iter().any(is_question), asks);
+        }
+        // Nobody there. We may not say goodbye.
+        assert_eq!(station.poll(6256), [Action::Report(Report::LinkDown(AP))]);
+    }
+
+    #[test]
+    fn an_answer_does_not_cancel_a_move() {
+        let answer = changed(BEACON, 0, &[Kind::ProbeResponse as u8]);
+        for unrelated in [&answer, &beacon_on(2)] {
+            let mut station = linked();
+            hear(&mut station, &leaving(true, 6, 3), 1000);
+            assert_eq!(hear(&mut station, unrelated, 1100), []);
+            assert!(!station.may_send());
+            assert!(!station.poll(1256).is_empty());
+            // But it is enough to arrive.
+            let there = changed(&beacon_on(6), 0, &[Kind::ProbeResponse as u8]);
+            assert_eq!(hear(&mut station, &there, 1300).len(), 1);
+            assert!(station.may_send());
+        }
+    }
+
+    #[test]
+    fn is_silent_while_only_the_width_changes() {
+        let mut station = linked();
+        for (count, now) in [(3, 1000), (2, 1102), (1, 1204)] {
+            hear(&mut station, &leaving(true, 1, count), now);
+            assert!(!station.may_send());
+        }
+        assert!(!station.poll(1204).is_empty());
+        hear(&mut station, BEACON, 1300);
+        assert!(station.may_send() && station.link().is_some());
+    }
+
+    #[test]
+    fn is_silent_however_late_it_hears_of_it() {
+        // Only the last beacon.
+        let mut station = linked();
+        hear(&mut station, &leaving(true, 1, 1), 1000);
+        assert!(!station.may_send());
+        station.poll(1000);
+        // An answer from before the change, and one from after it.
+        let answer = changed(BEACON, 0, &[Kind::ProbeResponse as u8]);
+        hear(&mut station, &answer, 1010);
+        assert!(!station.may_send());
+        hear(&mut station, &answer, 1103);
+        assert!(station.may_send());
+
+        // Only an answer.
+        let mut station = linked();
+        let answer = changed(&leaving(true, 6, 2), 0, &[Kind::ProbeResponse as u8]);
+        hear(&mut station, &answer, 3000);
+        assert!(!station.may_send());
+    }
+
+    #[test]
+    fn counts_in_the_interval_of_the_announcement() {
+        /// Offset of the interval in a beacon.
+        const INTERVAL: usize = 32;
+        for (units, due, there) in [(200, 308, 205), (0, 154, 103), (u16::MAX, 100_662, 67_108)] {
+            let mut station = linked();
+            let beacon = changed(&leaving(false, 6, 2), INTERVAL, &units.to_le_bytes());
+            hear(&mut station, &beacon, 0);
+            let Some(Move::Announced {
+                due: at, interval, ..
+            }) = (match station.state {
+                State::Linked(_, _, movement) => movement,
+                _ => None,
+            })
+            else {
+                panic!("no move");
+            };
+            assert_eq!((at, interval.halves(2)), (due, there));
+        }
+        assert!(Interval(u16::MAX).halves(2 * 255 - 1) > 17_000_000);
+    }
+
+    #[test]
+    fn an_answer_from_before_the_move_is_no_arrival() {
+        let mut station = linked();
+        hear(&mut station, &leaving(false, 6, 1), 1000);
+        station.poll(1000);
+        // As recorded: it names the new channel, and still announces the move.
+        let mut early = changed(&beacon_on(6), 0, &[Kind::ProbeResponse as u8]);
+        early
+            .extend_from_slice(&[element::CHANNEL_SWITCH, 3, 0, 6, 1])
+            .unwrap();
+        assert_eq!(hear(&mut station, &early, 1050), []);
+        assert!(!station.may_send());
+        hear(&mut station, &beacon_on(6), 1200);
+        assert!(station.may_send());
+    }
+
+    #[test]
+    fn only_asks_where_that_is_allowed() {
+        for (number, asks) in [
+            (36, true),
+            (52, false),
+            (144, false),
+            (149, false),
+            (13, false),
+        ] {
+            let to = Channel::new(number).unwrap();
+            let mut station = linked();
+            let State::Linked(_, _, movement) = &mut station.state else {
+                panic!("not linked");
+            };
+            *movement = Some(Move::Announced {
+                to,
+                due: 1000,
+                silent: false,
+                interval: Interval::USUAL,
+            });
+            let listen = Action::Listen(Spectrum::narrow(to));
+            assert_eq!(
+                station.poll(1000).as_slice(),
+                core::slice::from_ref(&listen)
+            );
+            assert_eq!(!station.poll(5000).is_empty(), asks);
+            // The access point needs a while.
+            assert_eq!(hear(&mut station, &beacon_on(number), 5500), [listen]);
+            assert!(station.may_send());
+            // It answered, but sends no beacons.
+            assert_eq!(station.poll(7999), []);
+            assert_eq!(!station.poll(8000).is_empty(), asks);
+        }
+    }
+
+    #[test]
+    fn follows_twice_in_a_row() {
+        let mut station = linked();
+        hear(&mut station, &leaving(true, 6, 0), Millis::MAX);
+        // Time wraps.
+        assert!(!station.poll(0).is_empty());
+        let mut moves_on = beacon_on(6);
+        moves_on
+            .extend_from_slice(&[element::CHANNEL_SWITCH, 3, 1, 11, 1])
+            .unwrap();
+        assert_eq!(hear(&mut station, &moves_on, 100).len(), 1);
+        assert!(!station.may_send());
+        let channel = Channel::new(11).unwrap();
+        assert_eq!(
+            station.poll(100)[0],
+            Action::Listen(Spectrum::narrow(channel))
+        );
+        hear(&mut station, &beacon_on(11), 200);
+        assert!(station.may_send());
+    }
+
+    #[test]
+    fn says_nothing_when_it_must_be_silent() {
+        let silenced = || {
+            let mut station = linked();
+            hear(&mut station, &leaving(true, 6, 200), 1000);
+            station
+        };
+        let lost = [Action::Report(Report::LinkDown(AP))];
+        assert_eq!(silenced().poll(6000), lost);
+        assert_eq!(silenced().leave(), lost);
+    }
+
+    #[test]
+    fn stays_if_the_access_point_does() {
+        let mut station = linked();
+        hear(&mut station, &leaving(true, 6, 3), 1000);
+        hear(&mut station, BEACON, 1100);
+        assert!(station.may_send());
+        assert_eq!(station.poll(1300), []);
+    }
+
+    #[test]
+    fn does_not_follow_everywhere() {
+        // Another band, and a channel that does not exist.
+        for channel in [36, 200] {
+            let mut station = linked();
+            assert_eq!(
+                hear(&mut station, &leaving(true, channel, 5), 10),
+                [Action::Report(Report::LinkDown(AP))]
+            );
+        }
+        // Channel 5 at 6 GHz, which the short element cannot say.
+        let mut to_6_ghz = leaving(false, 5, 5);
+        to_6_ghz
+            .extend_from_slice(&[element::EXTENDED_CHANNEL_SWITCH, 4, 0, 131, 5, 5])
+            .unwrap();
+        assert_eq!(
+            hear(&mut linked(), &to_6_ghz, 10),
+            [Action::Report(Report::LinkDown(AP))]
         );
     }
 
@@ -863,7 +1321,9 @@ mod tests {
 
         let mut station = linked();
         assert_eq!(hear(&mut station, BEACON, 4000), []);
-        assert_eq!(station.poll(8000), []);
+        assert_eq!(station.poll(6499), []);
+        let actions = station.poll(8000);
+        assert_eq!(sent(&actions).header.kind, Kind::ProbeRequest as u8);
         let actions = station.poll(9000);
         assert_eq!(sent(&actions).header.kind, Kind::Deauthentication as u8);
         assert!(station.link().is_none());

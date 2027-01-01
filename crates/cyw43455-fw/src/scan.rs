@@ -43,6 +43,11 @@ impl Channel {
         }
     }
 
+    /// Whether stations may ask for access points here, as far as we know in every country.
+    pub const fn allows_questions(self) -> bool {
+        matches!(self.0, 1..=11 | 36..=48)
+    }
+
     /// Whether only access points that look out for radar may open a network here.
     pub const fn is_shared_with_radar(self) -> bool {
         matches!(self.0, 52..=144)

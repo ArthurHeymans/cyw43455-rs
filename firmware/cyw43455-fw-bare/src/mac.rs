@@ -406,6 +406,8 @@ pub struct Mac {
     /// What the host wants: whether to sleep, and after how long without traffic.
     saves_power: bool,
     idle_time: Millis,
+    /// Since when frames of the host wait because we may not send, if so.
+    quiet: Option<Millis>,
     /// When a frame was last done, or there was none to send.
     progress: Millis,
     now: Millis,
@@ -427,6 +429,7 @@ impl Mac {
             notices: Deque::new(),
             saves_power: false,
             idle_time: Self::IDLE_TIME_MS,
+            quiet: None,
             progress: 0,
             now: 0,
         }
@@ -512,7 +515,7 @@ impl Mac {
         let Some(radio) = self.radio.take() else {
             return;
         };
-        match radio.tune(spectrum, addresses) {
+        match radio.tune(spectrum, addresses, self.station.may_send()) {
             Ok(radio) => self.radio = Some(radio),
             Err(error) => log!("radio: {error:?}"),
         }
@@ -548,6 +551,10 @@ impl Mac {
     fn go_home(&mut self) {
         self.tune(self.station.spectrum());
         if let Some(radio) = &mut self.radio {
+            if self.station.is_moving() {
+                // They are for the channel that the access point leaves.
+                radio.cancel_held();
+            }
             radio.release();
         }
         self.progress = self.now;
@@ -566,6 +573,16 @@ impl Mac {
                 Action::Listen(spectrum) => {
                     self.finish_sending();
                     self.tune(spectrum);
+                    if let Some(link) = &mut self.link {
+                        link.power.moved(self.now);
+                    }
+                    if let (Some(link), Some(ap)) = (&mut self.link, self.station.link())
+                        && link.ap != *ap
+                    {
+                        // It moved.
+                        link.ap = *ap;
+                        self.greet_as_bridge();
+                    }
                 }
                 Action::Send(frame) => {
                     let Some(radio) = &mut self.radio else {
@@ -665,7 +682,7 @@ impl Mac {
         if self.radio.is_none() {
             return Err(CommandError::Failed);
         }
-        if self.scan.is_some() || self.station.is_joining() {
+        if self.scan.is_some() || self.station.is_joining() || self.station.is_moving() {
             return Err(CommandError::Busy);
         }
         self.scan = Some(Scan {
@@ -745,6 +762,7 @@ impl Mac {
     /// How many frames [`Self::transmit`] can take. Without a link it drops them.
     pub fn room(&mut self) -> usize {
         match (&self.link, &mut self.radio) {
+            (Some(_), _) if !self.station.may_send() => 0,
             (Some(_), Some(radio)) => radio.room(),
             _ => usize::MAX,
         }
@@ -755,6 +773,15 @@ impl Mac {
         let (Some(radio), Some(link)) = (&mut self.radio, &mut self.link) else {
             return Ok(());
         };
+        if !self.station.may_send() {
+            let since = *self.quiet.get_or_insert(self.now);
+            /// The host waits 2.5 s for an answer to a command, which may be behind this frame.
+            const PATIENCE_MS: Millis = 1000;
+            return match self.now.wrapping_sub(since) < PATIENCE_MS {
+                true => Err(NoRoom),
+                false => Ok(()),
+            };
+        }
         if radio.room() == 0 {
             return Err(NoRoom);
         }
@@ -781,6 +808,13 @@ impl Mac {
         self.send_notices(host, control);
         self.receive(host, control);
         self.take_tx_statuses();
+        if self.station.may_send() {
+            self.quiet = None;
+        }
+        if self.station.is_moving() {
+            // The host only expects `Aborted` if it asked for that.
+            self.end_scan(EventStatus::Failed);
+        }
         if !self.is_away() {
             let actions = self.station.poll(self.now);
             self.perform(actions);
@@ -802,6 +836,9 @@ impl Mac {
         else {
             return;
         };
+        if !self.station.may_send() {
+            return;
+        }
         let station = self.station.address();
         let sent = radio.send_urgent(&TxFrame {
             header: Header::bridge_greeting(station, link.ap.bssid),
@@ -833,9 +870,18 @@ impl Mac {
             (false, true) => link.power.woke_up(self.now),
             _ => {}
         }
+        if !self.station.may_send() {
+            // The access point learns later that we are awake.
+            link.power.woke_up(self.now);
+            if !radio.wake() {
+                self.radio = None;
+            }
+            return;
+        }
         // The other stations behind a bridge do not expect to wait.
         let allowed = self.saves_power
             && self.scan.is_none()
+            && !self.station.is_moving()
             && self.role == Role::Station
             && link.port.is_open()
             && dot11::STATION_IDS.contains(&link.ap.id);
@@ -868,6 +914,9 @@ impl Mac {
 
     /// Sends a frame about aggregates to the access point.
     fn send_block_ack(&mut self, frame: BlockAck) {
+        if !self.station.may_send() {
+            return;
+        }
         let (Some(link), Some(radio)) = (&self.link, &mut self.radio) else {
             return;
         };
@@ -891,7 +940,9 @@ impl Mac {
         self.sessions.poll(self.now, |frame, seal| {
             deliver(&mut link.port, frame, seal, station, host);
         });
-        if let Some(request) = link.ask_to_aggregate(self.now) {
+        if self.station.may_send()
+            && let Some(request) = link.ask_to_aggregate(self.now)
+        {
             self.send_block_ack(request);
         }
     }
@@ -959,7 +1010,8 @@ impl Mac {
                     answer = link
                         .as_mut()
                         .filter(|link| header.transmitter == link.ap.bssid)
-                        .filter(|_| header.receiver == address)
+                        .filter(|link| channel == link.ap.spectrum.primary())
+                        .filter(|_| header.receiver == address && station.may_send())
                         .and_then(|link| link.negotiate(frame, sessions, now));
                     return;
                 }
@@ -976,7 +1028,10 @@ impl Mac {
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {
                     scan.report(&beacon, channel, rssi, host, station.address());
                 }
-                actions = station.receive(&header, management, rssi, now);
+                // In a scan, we may hear the access point on a channel it is not on.
+                if station.link().is_none() || channel == station.spectrum().primary() {
+                    actions = station.receive(&header, management, rssi, now);
+                }
             });
             self.perform(actions);
             if let Some(answer) = answer {

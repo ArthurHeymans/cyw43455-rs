@@ -128,7 +128,12 @@ impl Radio {
     }
 
     /// Moves to another channel. What was received before is dropped.
-    pub fn tune(mut self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
+    pub fn tune(
+        mut self,
+        spectrum: Spectrum,
+        addresses: Addresses,
+        may_send: bool,
+    ) -> Result<Self, PhyError> {
         if !self.wake() {
             return Err(PhyError::MacSuspendTimeout);
         }
@@ -139,12 +144,12 @@ impl Radio {
         Self::prepare(&mut core, spectrum, addresses)?;
         let mut corrected = self.corrected;
         // Only the dense schemes that need a wide block need this. The station only asks for one
-        // when it has a link there, so we may send. After a failure, the rate control leaves out
-        // what does not arrive, and the next change of channel tries again.
+        // when it has a link there. After a failure, or if we may not send now, the rate control
+        // leaves out what does not arrive, and the next change of channel tries again.
         if spectrum.width() == Width::Mhz80 {
             let phy = &mut core.phy();
             if corrected != Some(spectrum) {
-                corrected = predistortion::measure(phy).then_some(spectrum);
+                corrected = (may_send && predistortion::measure(phy)).then_some(spectrum);
                 log!("radio: amplifier corrected: {}", corrected.is_some());
             }
             if corrected.is_some() {
