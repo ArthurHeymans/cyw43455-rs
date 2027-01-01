@@ -114,6 +114,9 @@ pub fn init() -> Result<(), HtClockTimeout> {
             + PmuControl::NO_ILP_ON_WAIT::SET
             + PmuControl::PLL_CONTROL_UPDATE::SET,
     );
+    // Stock leaves a request for the HT clock here, which survives a reload. Then the clock would
+    // never stop.
+    CHIPCOMMON.reg(cc::RES_REQUEST_TIMER).set(0);
     CHIPCOMMON.reg(cc::MAX_RES_MASK).set(MAX_RESOURCES);
     CHIPCOMMON.reg(cc::MIN_RES_MASK).set(HT_RESOURCES);
 
