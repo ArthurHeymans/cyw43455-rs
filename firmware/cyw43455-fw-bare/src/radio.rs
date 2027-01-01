@@ -74,7 +74,7 @@ pub struct Radio {
     rest: Rest,
 }
 
-/// Whether the radio sleeps between beacons.
+/// Whether the radio sleeps, between beacons or until we need it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rest {
     Awake,
@@ -129,7 +129,9 @@ impl Radio {
 
     /// Moves to another channel. What was received before is dropped.
     pub fn tune(mut self, spectrum: Spectrum, addresses: Addresses) -> Result<Self, PhyError> {
-        self.wake();
+        if !self.wake() {
+            return Err(PhyError::MacSuspendTimeout);
+        }
         let mut core = self
             .core
             .disable_rx()
@@ -162,7 +164,9 @@ impl Radio {
 
     /// Queues a frame that tells the access point that we sleep. Any other frame takes that back.
     pub fn announce_sleep(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
-        self.wake();
+        if !self.wake() {
+            return Err(TxQueueError::Asleep);
+        }
         self.rest = Rest::Announced;
         self.core.announce_sleep();
         self.queues.urgent.send(frame, false)
@@ -178,12 +182,21 @@ impl Radio {
         }
     }
 
+    /// Sleeps until there is something to do. Only without an access point.
+    pub fn sleep_until_needed(&mut self) {
+        if self.rest == Rest::Awake && self.is_idle() {
+            self.rest = Rest::Asleep;
+            self.core.sleep_until_woken();
+            pmu::set_sleeping(true);
+        }
+    }
+
     /// Clears what ends a halt of the CPU.
     pub fn acknowledge(&mut self) {
         self.core.acknowledge();
     }
 
-    /// Whether nothing happens until a beacon is due.
+    /// Whether nothing happens until a beacon is due, or until we wake the radio up.
     pub fn is_quiet(&self) -> bool {
         // In this order: no frame arrives once the microcode sleeps.
         self.rest == Rest::Asleep && self.core.is_sleeping() && self.queues.rx.is_empty()
@@ -193,32 +206,42 @@ impl Radio {
         self.rest == Rest::Awake
     }
 
-    pub fn wake(&mut self) {
+    /// Returns whether the radio is awake now. If not, it is of no use any more.
+    #[must_use]
+    pub fn wake(&mut self) -> bool {
         if self.rest == Rest::Awake {
-            return;
+            return true;
         }
         pmu::set_sleeping(false);
         if !self.core.wake() {
             log!("radio: does not wake up");
+            return false;
         }
         self.rest = Rest::Awake;
+        true
     }
 
     /// Loads a key into the hardware.
     pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
-        self.wake();
+        if !self.wake() {
+            return;
+        }
         self.core.set_key(slot, peer, key);
     }
 
     /// Stops using a key for received frames.
     pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) {
-        self.wake();
+        if !self.wake() {
+            return;
+        }
         self.core.remove_key(slot, peer);
     }
 
     /// Changes whose frames to receive, on the channel we are on.
     pub fn set_access_point(&mut self, bssid: Option<MacAddr>) {
-        self.wake();
+        if !self.wake() {
+            return;
+        }
         self.core.set_access_point(bssid);
     }
 
@@ -296,12 +319,16 @@ impl Radio {
 
     /// Queues a frame ahead of data.
     pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
-        self.wake();
+        if !self.wake() {
+            return Err(TxQueueError::Asleep);
+        }
         self.queues.urgent.send(frame, false)
     }
 
     pub fn send_data(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
-        self.wake();
+        if !self.wake() {
+            return Err(TxQueueError::Asleep);
+        }
         self.queues.data.send(frame, true)
     }
 

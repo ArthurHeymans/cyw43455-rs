@@ -868,7 +868,7 @@ const MICROCODE_SETTINGS: [(ShmOffset, u16); 14] = [
     (ShmOffset(0x44), 3),
     (ShmOffset(0x46), 2),
     (ShmOffset(0x4C), 0x0524),
-    (ShmOffset(0x5E), 0x0110),
+    (HOST_FLAGS, 0x0110),
     (ShmOffset(0x60), 0x0020),
     (ShmOffset(0x62), 0x1288),
     (ShmOffset(0x78), 0x4060),
@@ -1076,10 +1076,9 @@ impl D11Core<Suspended> {
 
     /// Tells the MAC and its microcode which band they work in.
     pub fn set_band(&mut self, band: Band) {
-        const SHM_HOST_FLAGS: ShmOffset = ShmOffset(0x5E);
         /// Stock only sets this at 2.4 GHz.
         const FLAG_2G: u16 = 1 << 4;
-        let mut flags = ObjMem::read_shm16(SHM_HOST_FLAGS) & !FLAG_2G;
+        let mut flags = ObjMem::read_shm16(HOST_FLAGS) & !FLAG_2G;
         let control = D11.reg(d11::MACCONTROL);
         match band {
             Band::Ghz2 => {
@@ -1088,7 +1087,7 @@ impl D11Core<Suspended> {
             }
             Band::Ghz5 => control.modify(MacControl::GMODE::CLEAR),
         }
-        ObjMem::write_shm16(SHM_HOST_FLAGS, flags);
+        ObjMem::write_shm16(HOST_FLAGS, flags);
     }
 
     /// Enables D11 MAC RX in promiscuous monitor mode, clearing `macintstatus = 1`
@@ -1116,6 +1115,9 @@ impl D11Core<Suspended> {
     }
 }
 
+/// Where the microcode learns what it should do.
+const HOST_FLAGS: ShmOffset = ShmOffset(0x5E);
+
 /// What the microcode knows about the beacons of the access point, in its memory.
 mod sleep {
     use super::ShmOffset;
@@ -1129,6 +1131,8 @@ mod sleep {
     /// the microcode updates with each beacon. It corrects the time of the next beacon as well.
     pub const AHEAD: [ShmOffset; 2] = [ShmOffset(0xEEE), ShmOffset(0xEF0)];
     pub const STATE: ShmOffset = ShmOffset(0x40);
+    /// In [`HOST_FLAGS`](super::HOST_FLAGS): sleep until we wake it up.
+    pub const NO_BEACONS: u16 = 1 << 9;
     pub const STATE_ACTIVE: u16 = 2;
     pub const STATE_ASLEEP: u16 = 4;
 }
@@ -1191,6 +1195,14 @@ impl D11Core<RxEnabled> {
         D11.reg(d11::MACCONTROL).modify(MacControl::WAKE::CLEAR);
     }
 
+    /// Lets the microcode sleep until [`Self::wake`]. Only without an access point.
+    pub fn sleep_until_woken(&mut self) {
+        let flags = ObjMem::read_shm16(HOST_FLAGS);
+        ObjMem::write_shm16(HOST_FLAGS, flags | sleep::NO_BEACONS);
+        D11.reg(d11::MACCONTROL)
+            .modify(MacControl::HPS::SET + MacControl::WAKE::CLEAR);
+    }
+
     /// Wakes the microcode up, and stops telling the access point that we sleep. That takes up to
     /// 0.5 ms. Returns whether it woke up.
     pub fn wake(&mut self) -> bool {
@@ -1206,6 +1218,8 @@ impl D11Core<RxEnabled> {
             is_active
         });
         ObjMem::write_shm16(sleep::INTERVAL, 0);
+        let flags = ObjMem::read_shm16(HOST_FLAGS);
+        ObjMem::write_shm16(HOST_FLAGS, flags & !sleep::NO_BEACONS);
         woke
     }
 

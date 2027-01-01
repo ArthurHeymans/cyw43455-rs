@@ -43,9 +43,12 @@ impl Clock {
         }
     }
 
-    /// Adds time that the cycle counter missed, up to 26 s.
-    pub fn skip(&mut self, us: u32) {
-        self.cycles = self.cycles.wrapping_sub(us.wrapping_mul(CYCLES_PER_US));
+    /// Adds time that the cycle counter missed.
+    pub fn skip(&mut self, us: u64) {
+        const US_PER_MS: u64 = 1000;
+        self.now = self.now.wrapping_add((us / US_PER_MS) as Millis);
+        let rest = (us % US_PER_MS) as u32 * CYCLES_PER_US;
+        self.cycles = self.cycles.wrapping_sub(rest);
     }
 
     pub fn now(&mut self) -> Millis {
@@ -583,7 +586,6 @@ impl Mac {
                     log!("station: {report:02x?}");
                     match (report, self.station.link()) {
                         (Report::LinkUp(_), Some(&ap)) => {
-                            self.sessions.clear();
                             let secured = self.station.is_secured();
                             self.link =
                                 Some(Link::new(ap, secured, self.role, self.last_sent, self.now));
@@ -638,6 +640,7 @@ impl Mac {
 
     /// Stops passing data. What waits for our return to the access point is not sent any more.
     fn end_link(&mut self) {
+        self.sessions.clear();
         if let Some(link) = self.link.take() {
             self.last_sent = link.port.last_sent();
             // Or repeated frames of this link would pass as part of the next one.
@@ -724,7 +727,8 @@ impl Mac {
         self.scan.as_ref().is_some_and(|scan| !scan.at_home)
     }
 
-    /// Whether there is nothing to do until a beacon is due or the host wants something.
+    /// Whether there is nothing to do until a beacon is due, if there is a link, or the host wants
+    /// something.
     pub fn is_quiet(&self) -> bool {
         self.notices.is_empty()
             && !self.sessions.is_waiting()
@@ -815,11 +819,16 @@ impl Mac {
     fn poll_power(&mut self) {
         let Some(radio) = &mut self.radio else { return };
         let Some(link) = &mut self.link else {
-            radio.wake();
+            if self.scan.is_none() && !self.station.is_joining() {
+                radio.sleep_until_needed();
+            }
             return;
         };
         match (link.power.is_awake(), radio.is_awake()) {
-            (true, false) => radio.wake(),
+            (true, false) if !radio.wake() => {
+                self.radio = None;
+                return;
+            }
             // Such as a scan or a new key.
             (false, true) => link.power.woke_up(self.now),
             _ => {}
