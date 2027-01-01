@@ -5,9 +5,9 @@
 
 use crate::boot::read_pmccntr;
 use crate::d11::{CYCLES_PER_US, delay_us};
-use crate::mmio::{ARMCR4, CHIPCOMMON};
+use crate::mmio::{ARMCR4, ARMCR4_WRAP, CHIPCOMMON};
 use core::arch::asm;
-use cyw43455_regs::{armcr4, chipcommon};
+use cyw43455_regs::{armcr4, armcr4_wrap, chipcommon};
 use tock_registers::{Read, Write};
 
 /// The slow clock, about 34 kHz. It differs from chip to chip.
@@ -37,6 +37,9 @@ impl Halt {
         const STOP_CLOCK: u32 = 0b110;
         const CALIBRATION_MS: u32 = 10;
 
+        ARMCR4_WRAP
+            .reg(armcr4_wrap::INTERRUPT_LINES)
+            .modify(armcr4_wrap::InterruptLines::D11::Microcode);
         ARMCR4.reg(armcr4::INTERRUPT_MASK).set(D11_CORE | SDIO_CORE);
         let control = ARMCR4.reg(armcr4::CORECONTROL);
         control.set(control.get() | STOP_CLOCK);

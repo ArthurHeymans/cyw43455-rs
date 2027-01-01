@@ -289,6 +289,8 @@ pub unsafe fn shared_publish<T: Copy>(ptr: *mut T, value: T) {
 }
 
 pub static ARMCR4: MmioWindow = unsafe { MmioWindow::new(sdio::ARMCR4_BASE as usize, 0x1000) };
+pub static ARMCR4_WRAP: MmioWindow =
+    unsafe { MmioWindow::new(sdio::ARMCR4_WRAP_BASE as usize, 0x1000) };
 pub static CHIPCOMMON: MmioWindow =
     unsafe { MmioWindow::new(sdio::CHIPCOMMON_BASE as usize, 0x1000) };
 pub static SDIODEV: MmioWindow = unsafe { MmioWindow::new(sdio::SDIODEV_BASE as usize, 0x1000) };

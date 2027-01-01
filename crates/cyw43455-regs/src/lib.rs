@@ -104,6 +104,8 @@ pub mod sdio {
 
     pub const CHIPCOMMON_BASE: u32 = 0x1800_0000;
     pub const ARMCR4_BASE: u32 = 0x1800_2000;
+    /// What connects the CPU to the other cores.
+    pub const ARMCR4_WRAP_BASE: u32 = 0x1810_2000;
     pub const D11_BASE: u32 = 0x1800_1000;
     pub const SDIODEV_BASE: u32 = 0x1800_4000;
     pub const D11_WRAP_BASE: u32 = 0x1810_1000;
@@ -111,7 +113,25 @@ pub mod sdio {
     pub const CHIPID_BCM43455_C0: u32 = 0x1526_4345;
 }
 
-/// ARM Cortex-R4 wrapper control constants and known BCMA core IDs.
+/// The wrapper of the ARM core (`ARMCR4_WRAP_BASE`), which connects it to the other cores.
+pub mod armcr4_wrap {
+    use crate::BarReg;
+
+    /// On which line each of the first four cores interrupts the CPU. No reset clears this.
+    pub const INTERRUPT_LINES: BarReg<u32, InterruptLines::Register> = BarReg::new(0x000);
+
+    tock_registers::register_bitfields! [u32,
+        pub InterruptLines [
+            /// The core has two lines. After power-on, this is 9.
+            D11 OFFSET(8) NUMBITS(5) [
+                /// What the microcode reports.
+                Microcode = 1
+            ]
+        ]
+    ];
+}
+
+/// Registers of the ARM Cortex-R4 core, and known BCMA core IDs.
 pub mod armcr4 {
     use crate::BarReg;
 
