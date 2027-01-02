@@ -21,7 +21,9 @@ use cyw43455_fw::power_save::{PowerSave, Schedule, Step};
 use cyw43455_fw::rate::RateControl;
 use cyw43455_fw::scan::{self, Channel, ChannelSet, ScanCommand, ScanRequest};
 use cyw43455_fw::spectrum::Spectrum;
-use cyw43455_fw::station::{AccessPoint, Action, Actions, JoinError, Millis, Report, Station};
+use cyw43455_fw::station::{
+    ANSWER_MS, AccessPoint, Action, Actions, JoinError, Millis, Report, Ssid, Station, Unnamed,
+};
 use cyw43455_fw::tx::{FrameId, Qos, TxFrame, TxOutcome};
 use heapless::{Deque, Vec};
 
@@ -63,9 +65,15 @@ impl Clock {
 struct Scan {
     sync_id: u16,
     remaining: ChannelSet,
+    /// Networks that may be hidden.
+    ssids: Vec<Ssid, 10>,
+    /// Hidden networks here, and how many of the names we already asked each of them for.
+    unnamed: Vec<(Unnamed, usize), 4>,
+    /// When we last did that.
+    asked: Option<Millis>,
     dwell_ms: Millis,
-    /// When we got to the current channel.
-    since: Millis,
+    /// When we got to the current channel, once the radio is there.
+    since: Option<Millis>,
     /// Between two channels, a linked station goes back to its access point.
     at_home: bool,
     /// Whether we heard its beacon since then.
@@ -82,20 +90,48 @@ impl Scan {
     /// 102 ms. The host gives up on the scan after 10 s.
     const BEACON_MS: Millis = 110;
 
-    const fn go_home(&mut self, now: Millis) {
+    const fn go_home(&mut self) {
         self.at_home = true;
         self.heard_home = false;
-        self.since = now;
+        self.since = None;
+    }
+
+    /// Whether there is time left to ask someone here and wait for the answer.
+    fn may_ask(&self, now: Millis) -> bool {
+        let is_early = |since| now.wrapping_sub(since) < self.dwell_ms;
+        !self.at_home && self.since.is_some_and(is_early)
     }
 
     /// Whether it is time for the next channel.
-    const fn is_over(&self, now: Millis) -> bool {
+    fn is_over(&mut self, now: Millis) -> bool {
+        let waits = |asked| now.wrapping_sub(asked) < ANSWER_MS;
         let stay = match (self.at_home, self.heard_home) {
+            (false, _) if self.asked.is_some_and(waits) => self.dwell_ms + ANSWER_MS,
             (false, _) => self.dwell_ms,
             (true, true) => Self::HOME_MS,
             (true, false) => Self::BEACON_MS,
         };
-        now.wrapping_sub(self.since) >= stay
+        now.wrapping_sub(*self.since.get_or_insert(now)) >= stay
+    }
+
+    fn is_known_by_name(&self, bssid: MacAddr) -> bool {
+        self.known.contains(&(bssid, true))
+    }
+
+    /// Notes a hidden network that we can ask for its name.
+    fn note_unnamed(&mut self, beacon: &Beacon, channel: Channel) {
+        let is_noted = |(noted, _): &(Unnamed, usize)| noted.bssid == beacon.bssid;
+        if self.at_home
+            || self.ssids.is_empty()
+            || self.is_known_by_name(beacon.bssid)
+            || self.unnamed.iter().any(is_noted)
+        {
+            return;
+        }
+        if let Some(unnamed) = Unnamed::from_beacon(beacon, channel) {
+            // If there are more, we may hear them again.
+            let _ = self.unnamed.push((unnamed, 0));
+        }
     }
 
     /// A hidden access point is new again once we hear its name.
@@ -644,7 +680,7 @@ impl Mac {
             if let Some(scan) = &mut self.scan
                 && !scan.at_home
             {
-                scan.go_home(self.now);
+                scan.go_home();
                 self.go_home();
             }
             self.finish_sending();
@@ -708,8 +744,11 @@ impl Mac {
         self.scan = Some(Scan {
             sync_id: request.sync_id,
             remaining: request.channels,
+            ssids: request.ssids,
+            unnamed: Vec::new(),
+            asked: None,
             dwell_ms: request.dwell_ms,
-            since: self.now,
+            since: None,
             at_home: false,
             heard_home: false,
             known: Vec::new(),
@@ -721,12 +760,45 @@ impl Mac {
     fn scan_next_channel(&mut self) {
         let Some(scan) = &mut self.scan else { return };
         scan.at_home = false;
-        scan.since = self.now;
+        scan.since = None;
+        scan.unnamed.clear();
         match scan.remaining.pop() {
             Some(channel) => self.go_away(channel),
             None => {
                 log!("scan {:#06x}: {} found", scan.sync_id, scan.known.len());
                 self.end_scan(EventStatus::Success);
+            }
+        }
+    }
+
+    /// Asks hidden networks whether they are among those the host looks for.
+    fn ask_for_names(&mut self) {
+        let (Some(scan), Some(radio)) = (&mut self.scan, &mut self.radio) else {
+            return;
+        };
+        // Later, there is no time for an answer.
+        if !scan.may_ask(self.now) || !self.station.may_send() {
+            return;
+        }
+        let station = self.station.address();
+        for (unnamed, asked) in &mut scan.unnamed {
+            while let Some(ssid) = scan.ssids.get(*asked) {
+                let question = unnamed.question(station, ssid);
+                let sent = radio.send_away(&TxFrame {
+                    header: question.header,
+                    fourth: None,
+                    body: &[&question.body],
+                    rates: [question.rate; 3],
+                    spectrum: radio.spectrum(),
+                    sealed: false,
+                    qos: None,
+                });
+                if sent.is_err() {
+                    // The queue is full. We go on in the next round.
+                    return;
+                }
+                *asked += 1;
+                scan.asked = Some(self.now);
             }
         }
     }
@@ -747,7 +819,7 @@ impl Mac {
             return;
         }
         if linked && !scan.at_home {
-            scan.go_home(self.now);
+            scan.go_home();
             self.go_home();
         } else {
             self.scan_next_channel();
@@ -836,6 +908,7 @@ impl Mac {
             self.poll_link(host);
             self.poll_power();
         }
+        self.ask_for_names();
         self.poll_scan();
         self.check_sending();
         if self.radio.is_none() {
@@ -1044,6 +1117,7 @@ impl Mac {
                     }
                 }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {
+                    scan.note_unnamed(&beacon, channel);
                     scan.report(&beacon, channel, rssi, host, station.address());
                 }
                 // In a scan, we may hear the access point on a channel it is not on.
@@ -1070,6 +1144,10 @@ impl Mac {
                     let (Some(link), Some(frame)) = (&mut self.link, frame) else {
                         continue;
                     };
+                    if frame.is_away {
+                        // It says nothing about our access point.
+                        continue;
+                    }
                     if let (Some(series), TxOutcome::Acked | TxOutcome::NotAcked) =
                         (frame.series, status.outcome)
                     {
