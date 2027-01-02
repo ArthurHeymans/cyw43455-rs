@@ -3,13 +3,12 @@
 #![no_std]
 #![no_main]
 
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use cyw43455_fw::bcdc::{Command, CommandError};
 use cyw43455_fw::control::{Control, RevisionInfo};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::scan::Channel;
 use cyw43455_fw::spectrum::Spectrum;
+use cyw43455_fw_bare::TakeOnce;
 use cyw43455_fw_bare::halt::Halt;
 use cyw43455_fw_bare::host::{self, Handler, HostLink, NoRoom};
 use cyw43455_fw_bare::mac::{Clock, Mac};
@@ -99,13 +98,8 @@ struct System {
     halt: Halt,
 }
 
-struct SystemPlace(UnsafeCell<MaybeUninit<System>>);
-
-// Only `start` uses it, once.
-unsafe impl Sync for SystemPlace {}
-
 /// Not on the stack, which is small and lies next to buffers of the radio.
-static SYSTEM: SystemPlace = SystemPlace(UnsafeCell::new(MaybeUninit::uninit()));
+static SYSTEM: TakeOnce<System> = TakeOnce::new();
 
 // Not part of `rust_main`, whose stack frame stays.
 #[inline(never)]
@@ -123,13 +117,15 @@ fn start() -> &'static mut System {
         control: Control::new(revision()),
         mac: Mac::new(start_radio(), NO_ADDRESS, sessions),
     };
-    // `take_sessions` works only once, so this does not run again.
-    unsafe { &mut *SYSTEM.0.get() }.write(System {
+    let Some(system) = SYSTEM.take_with(System {
         host,
         firmware,
         clock: Clock::start(),
         halt: Halt::start(),
-    })
+    }) else {
+        halt_always!(0xD005)
+    };
+    system
 }
 
 #[unsafe(no_mangle)]

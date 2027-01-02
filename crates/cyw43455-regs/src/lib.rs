@@ -90,6 +90,38 @@ impl<T: MmioPrimitive, R: RegisterLongName> DmaBarReg<T, R> {
     }
 }
 
+/// Typed register descriptor for write-1-to-clear status registers (`INTSTATUS`,
+/// `MACINTSTATUS`). Exposes reads and explicit clear writes, never read-modify-write,
+/// so firmware cannot accidentally clear host-owned bits.
+#[derive(Debug, PartialEq, Eq)]
+pub struct W1cBarReg<T: MmioPrimitive, R: RegisterLongName = ()> {
+    offset: u32,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Clone for W1cBarReg<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: MmioPrimitive, R: RegisterLongName> Copy for W1cBarReg<T, R> {}
+
+impl<T: MmioPrimitive, R: RegisterLongName> W1cBarReg<T, R> {
+    #[must_use]
+    pub(crate) const fn new(offset: u32) -> Self {
+        Self {
+            offset,
+            _reg: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+}
+
 /// SDIO Function 1 backplane access registers and window geometry.
 pub mod sdio {
     pub const FUNC1_SBADDR_LOW: u32 = 0x1000A;
@@ -208,14 +240,14 @@ pub mod bcma {
 
 /// SDIO device core (`0x18004000`, `rev 21`) registers.
 pub mod sdiodev {
-    use crate::{BarReg, SdioInt};
+    use crate::{BarReg, SdioInt, W1cBarReg};
 
     pub const XMT0_OFFSET: usize = 0x200;
     pub const RCV0_OFFSET: usize = 0x220;
 
     pub const CORECONTROL: BarReg<u32, CoreControl::Register> = BarReg::new(0x000);
     pub const CORESTATUS: BarReg<u32, CoreStatus::Register> = BarReg::new(0x004);
-    pub const INTSTATUS: BarReg<u32, SdioInt::Register> = BarReg::new(0x020);
+    pub const INTSTATUS: W1cBarReg<u32, SdioInt::Register> = W1cBarReg::new(0x020);
     pub const HOSTINTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x024);
     pub const INTMASK: BarReg<u32, SdioInt::Register> = BarReg::new(0x028);
     /// After how many received frames, in the top byte, there is an interrupt.
@@ -326,11 +358,11 @@ pub mod d11 {
     /// Safe scratch byte offset for SHM round-trip self-test (while PSM is stopped).
     pub const SHM_SELFTEST_OFF: u32 = 0x20;
 
-    use crate::{BarReg, D11ClkCtlSt, MacControl, PhyVersion, PsmMacControlH};
+    use crate::{BarReg, D11ClkCtlSt, MacControl, PhyVersion, PsmMacControlH, W1cBarReg};
 
     pub const MACCONTROL: BarReg<u32, MacControl::Register> = BarReg::new(0x120);
     pub const MACCOMMAND: BarReg<u32> = BarReg::new(0x124);
-    pub const MACINTSTATUS: BarReg<u32, MacIntStatus::Register> = BarReg::new(0x128);
+    pub const MACINTSTATUS: W1cBarReg<u32, MacIntStatus::Register> = W1cBarReg::new(0x128);
     pub const MACINTMASK: BarReg<u32, MacIntStatus::Register> = BarReg::new(0x12C);
     pub const TPLATEWRPTR: BarReg<u32> = BarReg::new(0x130);
     pub const TPLATEWRDATA: BarReg<u32> = BarReg::new(0x134);

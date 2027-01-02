@@ -820,8 +820,8 @@ impl D11Core<Loaded> {
         self,
         initvals: &InitTable<'_>,
     ) -> Result<(D11Core<Suspended>, u16, u32), D11Error> {
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
-        macintstatus.set(0xFFFF_FFFF);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
+        macintstatus.clear(0xFFFF_FFFF);
         D11.reg(d11::MACCONTROL).write(
             MacControl::IHR_EN::SET
                 + MacControl::WAKE::SET
@@ -976,7 +976,7 @@ impl D11Core<Suspended> {
         ifs.set(ifs.get() & 0x0FFF);
         unsafe { D11.write16(0x69C, 1) };
         // Like 0x001C_15F4, but there the queue for received frames may interrupt us as well.
-        D11.reg(d11::MACINTSTATUS).set(0x0000_4000);
+        D11.w1c_reg(d11::MACINTSTATUS).clear(0x0000_4000);
         unsafe { D11.write32(0x024, 0x0001_0000) };
         D11.reg(d11::MACINTMASK)
             .write(d11::MacIntStatus::BEACON_DUE::SET);
@@ -1129,11 +1129,11 @@ impl D11Core<Suspended> {
             + MacControl::DISCARD_PMQ::SET)
             .value
             | gmode;
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
-        macintstatus.set(0xFFFF_FFFF);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
+        macintstatus.clear(0xFFFF_FFFF);
         D11.reg(d11::MACCONTROL).set(mc);
         // Stock 0x1BFF24 explicitly clears stale MACSSPNDD (bit 0).
-        macintstatus.write(d11::MacIntStatus::MAC_SUSPENDED::SET);
+        macintstatus.clear_bits(d11::MacIntStatus::MAC_SUSPENDED::SET);
         D11Core {
             _state: PhantomData,
         }
@@ -1183,8 +1183,8 @@ impl D11Core<RxEnabled> {
 
     /// Forgets that a beacon was due.
     pub fn acknowledge(&mut self) {
-        D11.reg(d11::MACINTSTATUS)
-            .write(d11::MacIntStatus::BEACON_DUE::SET);
+        D11.w1c_reg(d11::MACINTSTATUS)
+            .clear_bits(d11::MacIntStatus::BEACON_DUE::SET);
     }
 
     /// From now on, every frame tells the access point that we sleep.
@@ -1285,7 +1285,7 @@ impl D11Core<RxEnabled> {
     }
 
     pub fn macintstatus(&self) -> u32 {
-        D11.reg(d11::MACINTSTATUS).get()
+        D11.w1c_reg(d11::MACINTSTATUS).get()
     }
 
     /// Pops one completed frame from the TX status FIFO (`wlc_bmac_txstatus`, `0x001B_FDBC`).
@@ -1321,7 +1321,7 @@ impl D11Core<RxEnabled> {
                 + MacControl::DISCARD_PMQ::SET
                 + MacControl::PSM_RUN::SET,
         );
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
         for _ in 0..50_000 {
             if macintstatus.is_set(d11::MacIntStatus::MAC_SUSPENDED) {
                 return Ok(D11Core {

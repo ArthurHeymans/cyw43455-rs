@@ -1,11 +1,11 @@
 //! Broadcom DMA64 descriptor ring and typestate channel driver for SDIO core rev 21.
 
+use crate::TakeOnce;
 use crate::mmio::{MmioWindow, SDIODEV, dmb, shared_read, shared_write};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::sdpcm::{RX_HW_HDR_LEN, RXF_ERR_MASK};
 use cyw43455_regs::{
     D64DescCtrl1, D64DescCtrl2, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, dma64, sdiodev,
@@ -637,21 +637,12 @@ pub const BUNDLE_HEADROOM: usize = 12;
 /// `brcmfmac` on a Pi 5 asks for parts that are multiples of this.
 const BUNDLE_ALIGN: usize = 8;
 
-struct JoinedMemory(UnsafeCell<[u8; BUF_SIZE]>);
-// Only `take_joined` hands out the buffer, once.
-unsafe impl Sync for JoinedMemory {}
-
-static JOINED: JoinedMemory = JoinedMemory(UnsafeCell::new([0; BUF_SIZE]));
+static JOINED: TakeOnce<[u8; BUF_SIZE]> = TakeOnce::new();
 
 fn take_joined() -> &'static mut [u8; BUF_SIZE] {
-    static TAKEN: AtomicBool = AtomicBool::new(false);
-    // One core, and nothing here runs from an interrupt.
-    assert!(
-        !TAKEN.load(Ordering::Relaxed),
-        "start_sdio_queues called more than once"
-    );
-    TAKEN.store(true, Ordering::Relaxed);
-    unsafe { &mut *JOINED.0.get() }
+    JOINED
+        .take_zeroed()
+        .expect("start_sdio_queues called more than once")
 }
 
 /// Writes the headers of a bundle.

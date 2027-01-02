@@ -13,7 +13,7 @@ use core::arch::asm;
 use core::marker::PhantomData;
 use core::ptr;
 
-use cyw43455_regs::{BarReg, DmaBarReg, MmioPrimitive, sdio};
+use cyw43455_regs::{BarReg, DmaBarReg, MmioPrimitive, W1cBarReg, sdio};
 use tock_registers::fields::FieldValue;
 use tock_registers::{DataType, Read, Register, RegisterLongName, UIntLike, Write};
 
@@ -149,6 +149,60 @@ impl<T: UIntLike, R: RegisterLongName> Read for MmioDmaRegister<T, R> {
     }
 }
 
+/// Typed, barrier-aware handle to a write-1-to-clear status register (`INTSTATUS`,
+/// `MACINTSTATUS`). Deliberately does not implement `Write`, so `.modify()` cannot
+/// compile and accidentally clear host-owned status bits.
+pub struct MmioW1cRegister<T: UIntLike, R: RegisterLongName = ()> {
+    address: usize,
+    _reg: PhantomData<(T, R)>,
+}
+
+impl<T: UIntLike, R: RegisterLongName> Clone for MmioW1cRegister<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Copy for MmioW1cRegister<T, R> {}
+
+impl<T: UIntLike, R: RegisterLongName> MmioW1cRegister<T, R> {
+    /// # Safety
+    /// `address` must be a permanently mapped, naturally aligned MMIO register of width `T`.
+    pub const unsafe fn new(address: usize) -> Self {
+        Self {
+            address,
+            _reg: PhantomData,
+        }
+    }
+
+    /// Writes `mask` to clear the 1-bits in the status register.
+    #[inline(always)]
+    pub fn clear(self, mask: T) {
+        dmb();
+        unsafe { ptr::write_volatile(self.address as *mut T, mask) };
+        dmb();
+    }
+
+    /// Writes a typed `tock-registers` bitmask to clear the selected status bits.
+    #[inline(always)]
+    pub fn clear_bits(self, field: FieldValue<T, R>) {
+        self.clear(field.value);
+    }
+}
+
+impl<T: UIntLike, R: RegisterLongName> Register for MmioW1cRegister<T, R> {
+    type DataType = RegData<T, R>;
+}
+
+impl<T: UIntLike, R: RegisterLongName> Read for MmioW1cRegister<T, R> {
+    #[inline(always)]
+    fn get(self) -> T {
+        let val = unsafe { ptr::read_volatile(self.address as *const T) };
+        dmb();
+        val
+    }
+}
+
 /// Bounded MMIO register window `[base, base + size)`.
 #[derive(Clone, Copy)]
 pub struct MmioWindow {
@@ -223,6 +277,17 @@ impl MmioWindow {
         let addr = self.register_address(reg.offset(), T::WIDTH);
         // SAFETY: window bounds and natural alignment verified above.
         unsafe { MmioDmaRegister::new(addr) }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn w1c_reg<T: MmioPrimitive, R: RegisterLongName>(
+        self,
+        reg: W1cBarReg<T, R>,
+    ) -> MmioW1cRegister<T, R> {
+        let addr = self.register_address(reg.offset(), T::WIDTH);
+        // SAFETY: window bounds and natural alignment verified above.
+        unsafe { MmioW1cRegister::new(addr) }
     }
 
     #[inline]

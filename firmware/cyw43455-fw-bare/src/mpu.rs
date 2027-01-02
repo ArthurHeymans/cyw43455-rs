@@ -1,20 +1,26 @@
-//! ARM Cortex-R4 MPU initialization matching stock CYW43455C0 7.45.265 (`0x199FB0`).
+//! ARM Cortex-R4 MPU initialization matching stock CYW43455C0 7.45.265 (`0x199FB0`),
+//! plus a 1 KiB no-access stack guard at the bottom of the 20 KiB main stack.
 //!
 //! Region 0: 4 GiB base 0x0, Shareable Device (catches all MMIO at `0x1800_0000..`).
 //! Region 1: 256 MiB base 0x0, Normal WB Shareable (`DRACR=0x030F`: TEX=1, C=1, B=1, S=1,
 //! AP=RW/RW; overrides mask ROM + TCM SRAM).
+//! Region 2: 1 KiB base `0x0025_9000`, NoAccess/XN (guard between `.late_buffers` ending
+//! at `0x0025_9000` and the main stack growing down from `0x0025_E000`).
 
 pub use aarch32_cpu::asm::{dsb, isb};
 use aarch32_cpu::pmsav7::{AccessPerms, Config, MemAttr, Mpu, Region, RegionSize};
 use aarch32_cpu::register::Sctlr;
 use core::arch::asm;
 
-/// Programs stock's two MPU regions and enables `SCTLR.M` with `DSB; ISB`.
+/// Bottom of the 20 KiB main stack (`0x0025_9000..0x0025_E000`), immediately above `.late_buffers`.
+const STACK_GUARD_BASE: *mut u8 = 0x0025_9000 as *mut u8;
+
+/// Programs stock's two MPU regions plus the stack guard and enables `SCTLR.M` with `DSB; ISB`.
 /// Returns the updated `SCTLR` value.
 pub fn init() -> u32 {
     // SAFETY: called once during single-core early boot.
     let mut mpu = unsafe { Mpu::new() };
-    if mpu.num_dregions() < 2 {
+    if mpu.num_dregions() < 3 {
         crate::halt_always!(0xE010);
     }
 
@@ -43,6 +49,15 @@ pub fn init() -> u32 {
             no_exec: false,
             mem_attr: MemAttr::WriteBackWriteAlloc { shareable: true },
             access_perms: AccessPerms::ReadWrite,
+        },
+        Region {
+            base: STACK_GUARD_BASE,
+            size: RegionSize::_1K,
+            subregion_mask: 0,
+            enabled: true,
+            no_exec: true,
+            mem_attr: MemAttr::WriteBackWriteAlloc { shareable: true },
+            access_perms: AccessPerms::NoAccess,
         },
     ];
     if mpu
