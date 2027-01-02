@@ -65,17 +65,15 @@ mod tests {
     use std::path::PathBuf;
 
     /// Verifies all 59 entries in stock 7.45.265 `chan_info_20691` (`0x20131C` in RAM)
-    /// when `dumps/ram.bin` is present locally. CI skips when the gitignored dump is absent.
+    /// against `dumps/ram.bin`. Run with `--ignored` when local dumps are present.
     #[test]
+    #[ignore = "requires local dumps/ram.bin"]
     fn matches_stock_7_45_265_chan_info_table() {
         const TABLE_OFF: usize = 0x20131C - 0x198000;
         const ENTRY_LEN: usize = 40;
         const ENTRY_COUNT: usize = 59;
 
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dumps/ram.bin");
-        if !path.exists() {
-            return;
-        }
         let ram = std::fs::read(path).unwrap();
         let table = &ram[TABLE_OFF..TABLE_OFF + ENTRY_COUNT * ENTRY_LEN];
 

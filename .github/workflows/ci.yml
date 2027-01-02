@@ -34,5 +34,7 @@ jobs:
         run: |
           cargo clippy --manifest-path firmware/cyw43455-fw-bare/Cargo.toml --target thumbv7r-none-eabi -- -D warnings
           cargo clippy --manifest-path firmware/cyw43455-fw-stub/Cargo.toml --target thumbv7r-none-eabi -- -D warnings
-      - name: Build flat firmware binary
-        run: cargo xtask firmware
+      - name: Build ARM binaries
+        run: |
+          cargo xtask firmware
+          cargo build --manifest-path firmware/cyw43455-fw-bare/Cargo.toml --release --target thumbv7r-none-eabi --bin selftest

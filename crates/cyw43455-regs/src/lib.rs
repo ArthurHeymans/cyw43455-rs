@@ -145,28 +145,10 @@ pub mod armcr4 {
     pub const CORE_ARM_CR4: u32 = 0x83E;
 }
 
-/// ChipCommon MMIO register offsets (relative to `sdio::CHIPCOMMON_BASE`).
+/// ChipCommon MMIO registers (relative to `sdio::CHIPCOMMON_BASE`).
 pub mod chipcommon {
-    pub const CHIPID_OFFSET: usize = 0x000;
-    pub const CAPABILITIES_OFFSET: usize = 0x004;
-    pub const CORECONTROL_OFFSET: usize = 0x008;
-    pub const UART0_OFFSET: usize = 0x300;
-    pub const EROMPTR_OFFSET: usize = 0x0FC;
-    pub const CLK_CTL_ST_OFFSET: usize = 0x1E0;
-    pub const PMU_CONTROL_OFFSET: usize = 0x600;
-    pub const MIN_RES_MASK_OFFSET: usize = 0x618;
-    pub const MAX_RES_MASK_OFFSET: usize = 0x61C;
-    pub const RES_TABLE_SEL_OFFSET: usize = 0x620;
-    pub const RES_DEP_MASK_OFFSET: usize = 0x624;
-    pub const RES_UPDN_TIMER_OFFSET: usize = 0x628;
-    pub const CHIPCTL_ADDR_OFFSET: usize = 0x650;
-    pub const CHIPCTL_DATA_OFFSET: usize = 0x654;
     /// `chipcontrol` register index holding template RAM base (`bits[25:16] << 8`).
     pub const PMU_CHIPCTL_TPL_REG: u32 = 4;
-    pub const REGCTL_ADDR_OFFSET: usize = 0x658;
-    pub const REGCTL_DATA_OFFSET: usize = 0x65C;
-    pub const PLLCTL_ADDR_OFFSET: usize = 0x660;
-    pub const PLLCTL_DATA_OFFSET: usize = 0x664;
 
     use crate::BarReg;
 
@@ -214,13 +196,9 @@ pub mod chipcommon {
     ];
 }
 
-/// AXI/BCMA wrapper offsets (relative to a core's `wrapbase`).
+/// AXI/BCMA wrapper registers (relative to a core's `wrapbase`).
 pub mod bcma {
     use crate::{BarReg, BcmaIoctl, BcmaResetCtl, D11Ioctl};
-
-    pub const IOCTL_OFFSET: usize = 0x408;
-    pub const RESET_CTL_OFFSET: usize = 0x800;
-    pub const RESET_STATUS_OFFSET: usize = 0x804;
 
     pub const IOCTL: BarReg<u32, BcmaIoctl::Register> = BarReg::new(0x408);
     pub const D11_IOCTL: BarReg<u32, D11Ioctl::Register> = BarReg::new(0x408);
@@ -228,19 +206,10 @@ pub mod bcma {
     pub const RESET_STATUS: BarReg<u32> = BarReg::new(0x804);
 }
 
-/// SDIO device core (`0x18004000`, `rev 21`) register offsets.
+/// SDIO device core (`0x18004000`, `rev 21`) registers.
 pub mod sdiodev {
     use crate::{BarReg, SdioInt};
 
-    pub const CORECONTROL_OFFSET: usize = 0x000;
-    pub const CORESTATUS_OFFSET: usize = 0x004;
-    pub const INTSTATUS_OFFSET: usize = 0x020;
-    pub const HOSTINTMASK_OFFSET: usize = 0x024;
-    pub const INTMASK_OFFSET: usize = 0x028;
-    pub const TOSBMAILBOX_OFFSET: usize = 0x040;
-    pub const TOHOSTMAILBOX_OFFSET: usize = 0x044;
-    pub const TOSBMAILBOXDATA_OFFSET: usize = 0x048;
-    pub const TOHOSTMAILBOXDATA_OFFSET: usize = 0x04C;
     pub const XMT0_OFFSET: usize = 0x200;
     pub const RCV0_OFFSET: usize = 0x220;
 
@@ -276,10 +245,6 @@ pub mod sdiodev {
         ]
     ];
 
-    /// `tohostmailbox` bit notifying host of queued F2 frames (`I_HMB_FRAME_IND`).
-    pub const HMB_FRAME_IND: u32 = 1 << 2;
-    /// `tohostmailbox` bit telling the host to read `tohostmailboxdata`.
-    pub const HMB_HOST_INT: u32 = 1 << 3;
     /// `tohostmailboxdata` contents.
     pub const HMB_DATA_NAK_HANDLED: u32 = 1 << 0;
     pub const HMB_DATA_DEVICE_READY: u32 = 1 << 1;
@@ -288,8 +253,6 @@ pub mod sdiodev {
     pub const HMB_DATA_VERSION_SHIFT: u32 = 16;
     /// Protocol version both sides must use.
     pub const SDPCM_VERSION: u32 = 4;
-    /// `corestatus` bit indicating Function 2 is enabled by the host.
-    pub const CORESTATUS_F2_ENABLED: u32 = 1 << 2;
 
     /// The host could not read a frame (`SMB_NAK`), in `intstatus`. It then ignores every frame
     /// until it gets [`HMB_DATA_NAK_HANDLED`].
@@ -324,58 +287,8 @@ pub mod dma64 {
     pub const DESC_SIZE: usize = 16;
 }
 
-/// D11 MAC core register offsets (`0x1800_1000`, `corerev 54`).
+/// D11 MAC core registers (`0x1800_1000`, `corerev 54`).
 pub mod d11 {
-    pub const MACCONTROL_OFFSET: usize = 0x120;
-    pub const MACCOMMAND_OFFSET: usize = 0x124;
-    pub const MACINTSTATUS_OFFSET: usize = 0x128;
-    pub const MACINTMASK_OFFSET: usize = 0x12C;
-    pub const TPLATEWRPTR_OFFSET: usize = 0x130;
-    pub const TPLATEWRDATA_OFFSET: usize = 0x134;
-    pub const PSMDEBUG_OFFSET: usize = 0x154;
-    pub const PHYDEBUG_OFFSET: usize = 0x158;
-    pub const MACHWCAP_OFFSET: usize = 0x15C;
-    pub const OBJADDR_OFFSET: usize = 0x160;
-    pub const OBJDATA_OFFSET: usize = 0x164;
-    pub const OBJDATA_HI_OFFSET: usize = 0x166;
-    pub const TSF_TIMERLOW_OFFSET: usize = 0x180;
-    pub const TSF_TIMERHIGH_OFFSET: usize = 0x184;
-    pub const CLK_CTL_ST_OFFSET: usize = 0x1E0;
-    pub const RADIOREGADDR_OFFSET: usize = 0x3D8;
-    pub const RADIOREGDATA_OFFSET: usize = 0x3DA;
-    pub const PHYVERSION_OFFSET: usize = 0x3E0;
-    pub const PHYBBCONFIG_OFFSET: usize = 0x3E2;
-    pub const PHYANACORE_OFFSET: usize = 0x3E6;
-    pub const PHYREGADDR_OFFSET: usize = 0x3FC;
-    pub const PHYREGDATA_OFFSET: usize = 0x3FE;
-    pub const XMTFIFODEF_OFFSET: usize = 0x406;
-    pub const RXFIFO_START_OFFSET: usize = 0x42C;
-    pub const RXFIFO_END_OFFSET: usize = 0x42E;
-    pub const RXFIFO_BASE_OFFSET: usize = 0x43A;
-    pub const RXFIFO_LIMIT_OFFSET: usize = 0x43C;
-    pub const PSM_MACCONTROL_H_OFFSET: usize = 0x482;
-    pub const TXE_CTL_OFFSET: usize = 0x500;
-    pub const TXE_PHYCTL_OFFSET: usize = 0x50C;
-    pub const TXFIFO_SZ_OFFSET: usize = 0x520;
-    pub const TXQ_CTL_OFFSET: usize = 0x530;
-    pub const TXQ_CTL_BUSY: u16 = 1 << 15;
-    pub const TXQ_ARG0_OFFSET: usize = 0x532;
-    pub const TXQ_ARG1_OFFSET: usize = 0x534;
-    pub const TXQ_ARG2_OFFSET: usize = 0x536;
-    pub const FIFO_ALLOC_CMD_OFFSET: usize = 0x540;
-    pub const FIFO_ALLOC_BUSY: u16 = 1 << 0;
-    pub const FIFO_ALLOC_SZ_OFFSET: usize = 0x542;
-    pub const TXFIFO_CTL_OFFSET: usize = 0x548;
-    pub const TXFIFO_START_OFFSET: usize = 0x54A;
-    pub const TXFIFO_END_OFFSET: usize = 0x54C;
-    pub const TXFIFO_DEF_OFFSET: usize = 0x54E;
-    pub const TXFIFO_DEF2_OFFSET: usize = 0x550;
-    pub const TXFIFO_EXTRA_OFFSET: usize = 0xB00;
-    pub const TXFIFO_EXTRA2_OFFSET: usize = 0xB04;
-
-    /// D11 TX status FIFO: four words, popped by reading them (`wlc_bmac_txstatus`, `0x001B_FDBC`).
-    pub const TXSTATUS_OFFSET: usize = 0x170;
-
     /// D11 DMA64 RX FIFO 0 (`0x1800_1220`).
     pub const RCV0_OFFSET: usize = 0x220;
     /// D11 DMA64 TX FIFO 0 (`0x1800_1200`). Each further FIFO is one stride up.
@@ -394,7 +307,6 @@ pub mod d11 {
 
     /// BCMA wrapper IOCTL flags for D11 (`0x1810_1408`).
     pub const IOCTL_PHYCLOCKEN: u32 = 0x04;
-    pub const IOCTL_PHYRESET: u32 = 0x08;
     pub const IOCTL_GMODE: u32 = 0x2000;
 
     /// `objaddr` (`+0x160`) selectors and auto-increment flags.

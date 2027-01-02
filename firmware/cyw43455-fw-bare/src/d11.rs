@@ -380,8 +380,6 @@ pub struct D11Core<S> {
     _state: PhantomData<S>,
 }
 
-/// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
-/// Prevents PHY/radio register mutations while the MAC is live.
 fn read_phy(reg: PhyReg) -> u16 {
     D11.reg(d11::PHYREGADDR).set(reg.0);
     let _ = D11.reg(d11::PHYREGADDR).get();
@@ -393,6 +391,8 @@ fn write_phy(reg: PhyReg, val: u16) {
         .set(u32::from(reg.0) | u32::from(val) << 16);
 }
 
+/// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
+/// Prevents PHY/radio register mutations while the MAC is live.
 pub struct Phy<'a> {
     _core: &'a mut D11Core<Suspended>,
 }
@@ -785,9 +785,6 @@ impl D11Core<Clocked> {
 }
 
 impl D11Core<Loaded> {
-    /// Releases the D11 PSM matching stock `0x0004_A7AC`:
-    /// clears `macintstatus`, sets `maccontrol = IHR_EN | WAKE | INFRA | PSM_RUN`
-    /// (`0x0402_0402`), and polls `macintstatus` bit 0 (`MACSSPNDD`) up to 1 second.
     /// Releases the D11 PSM matching stock `0x0004_A7AC`, reads `M_UCODE_DBGST` before
     /// initvals overwrite it, clears AMT slots 0..63 (`0x0004_8334`), and applies the
     /// validated `InitTable` (`0x0004_881C`). Returns `(core, dbgst_pre, iv_applied)`.

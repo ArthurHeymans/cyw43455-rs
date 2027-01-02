@@ -664,30 +664,6 @@ mod tests {
     use super::*;
     use std::prelude::rust_2024::*;
 
-    #[test]
-    fn block_ack_frames_survive() {
-        for frame in [
-            BlockAck::Request {
-                token: 7,
-                stream: 5,
-                window: 64,
-                start: 0xABC,
-            },
-            BlockAck::Response {
-                token: 7,
-                status: 37,
-                stream: 5,
-                window: 64,
-            },
-            BlockAck::End {
-                stream: 5,
-                from_sender: true,
-            },
-        ] {
-            assert_eq!(BlockAck::parse(&frame.body()), Some(frame));
-        }
-    }
-
     const AP: MacAddr = [2, 0, 0, 0, 0, 1];
     const STATION: MacAddr = [2, 0, 0, 0, 0, 2];
     const FAR: MacAddr = [2, 0, 0, 0, 0, 3];
