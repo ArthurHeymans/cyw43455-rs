@@ -23,7 +23,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           tag_version="${GITHUB_REF_NAME#v}"
-          for manifest in Cargo.toml firmware/cyw43455-fw-bare/Cargo.toml firmware/cyw43455-fw-stub/Cargo.toml; do
+          for manifest in Cargo.toml firmware/cyw43455-fw-bare/Cargo.toml; do
             ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -n1)"
             if [ "$tag_version" != "$ver" ]; then
               echo "Tag $GITHUB_REF_NAME does not match $manifest version $ver" >&2

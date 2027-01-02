@@ -17,7 +17,6 @@ pub mod scan;
 pub mod sdpcm;
 pub mod spectrum;
 pub mod station;
-pub mod symbols;
 pub mod telemetry;
 pub mod tx;
 
@@ -65,21 +64,9 @@ pub struct MemoryMap {
     pub initvals_size: u32,
     pub hndrte_reclaim_0_start: RamAddr,
     pub hndrte_reclaim_0_end: RamAddr,
-    /// Conflict-free region placed past the stock firmware tail (requires
-    /// bumping `symbols::HEAP_START_LITERAL` to `patch_start + patch_size`).
-    pub patch_base: RamAddr,
-    pub patch_size: u32,
 }
 
 impl MemoryMap {
-    pub const fn patch_start(&self) -> RamAddr {
-        self.patch_base
-    }
-
-    pub const fn heap_start_after_patch(&self) -> RamAddr {
-        RamAddr(self.patch_base.0 + self.patch_size)
-    }
-
     pub const fn ram_offset(&self, addr: RamAddr) -> Option<usize> {
         if addr.0 >= self.ram_start.0 {
             let off = addr.0 - self.ram_start.0;
@@ -120,8 +107,6 @@ pub const BCM43455C0_7_45_265: MemoryMap = MemoryMap {
     initvals_size: 0x0014F8,
     hndrte_reclaim_0_start: RamAddr(0x21F060),
     hndrte_reclaim_0_end: RamAddr(0x22CAD4),
-    patch_base: RamAddr(0x22D000),
-    patch_size: 0x004000,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
