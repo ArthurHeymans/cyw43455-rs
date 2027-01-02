@@ -97,6 +97,66 @@ pub struct ManagementFrame {
     pub rate: Rate,
 }
 
+/// How long the answer to a question may take.
+pub const ANSWER_MS: Millis = 20;
+
+/// An access point that does not tell the name of its network. It answers who knows the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unnamed {
+    pub bssid: MacAddr,
+    rate: Rate,
+    /// The elements with its rates.
+    rates: Vec<u8, 68>,
+}
+
+impl Unnamed {
+    /// `None` if `beacon` tells the name, or comes from another channel. We only ask who we
+    /// hear, so we may send there.
+    pub fn from_beacon(beacon: &Beacon, channel: Channel) -> Option<Self> {
+        let is_hidden = !beacon.is_answer && !beacon.is_named() && !is_group(beacon.bssid);
+        (is_hidden && beacon.is_on(channel) && beacon.channel_switch().is_none()).then_some(())?;
+        Some(Self {
+            bssid: beacon.bssid,
+            rate: Rates::from_elements(beacon.elements, channel.band())?.basic,
+            rates: rate_elements(beacon.elements),
+        })
+    }
+
+    /// Asks whether the network is `ssid`.
+    pub fn question(&self, station: MacAddr, ssid: &Ssid) -> ManagementFrame {
+        ManagementFrame {
+            header: Header::management(Kind::ProbeRequest, station, self.bssid),
+            body: network_elements(ssid, &self.rates),
+            rate: self.rate,
+        }
+    }
+}
+
+/// The elements with rates among `elements`.
+fn rate_elements(elements: &[u8]) -> Vec<u8, 68> {
+    let mut rates = Vec::new();
+    for id in [element::RATES, element::EXTENDED_RATES] {
+        if let Some(data) = find_element(elements, id).filter(|data| data.len() <= 32) {
+            // Fits: two elements of up to 34 bytes.
+            let _ = rates.extend_from_slice(&[id, data.len() as u8]);
+            let _ = rates.extend_from_slice(data);
+        }
+    }
+    rates
+}
+
+/// The name of a network and its rates, as elements.
+fn network_elements(ssid: &Ssid, rates: &[u8]) -> Vec<u8, 256> {
+    [element::SSID, ssid.len() as u8]
+        .iter()
+        .chain(ssid)
+        .chain(rates)
+        .copied()
+        // Fits: 34 and up to 68 bytes.
+        .take(256)
+        .collect()
+}
+
 /// What we can do with 802.11n: receive aggregates of up to 64 KB with frames 4 us apart, one
 /// stream, 20 MHz, short guard intervals, LDPC coding.
 const HT_CAPABILITIES: [u8; 28] = {
@@ -223,6 +283,8 @@ enum State {
         channel: Channel,
         remaining: ChannelSet,
         since: Millis,
+        /// When we last asked a hidden network.
+        asked: Option<Millis>,
     },
     Authenticating(AccessPoint, Attempt),
     Associating(AccessPoint, Attempt),
@@ -378,6 +440,7 @@ impl Station {
             channel,
             remaining,
             since: now,
+            asked: None,
         };
         actions([Action::Listen(Spectrum::narrow(channel))])
     }
@@ -515,21 +578,8 @@ impl Station {
 
     /// The name and the rates of the network.
     fn network_elements(&self) -> Vec<u8, 256> {
-        let mut elements = Vec::<u8, 256>::new();
-        let mut add = |id: u8, data: &[u8]| {
-            // An element of ours is at most 34 bytes long, and the security element 64.
-            let _ = elements.extend_from_slice(&[id, data.len() as u8]);
-            let _ = elements.extend_from_slice(data);
-        };
-        add(element::SSID, &self.details.ssid);
-        for id in [element::RATES, element::EXTENDED_RATES] {
-            if let Some(rates) =
-                find_element(&self.details.beacon_elements, id).filter(|r| r.len() <= 32)
-            {
-                add(id, rates);
-            }
-        }
-        elements
+        let rates = rate_elements(&self.details.beacon_elements);
+        network_elements(&self.details.ssid, &rates)
     }
 
     /// What we ask `ap` for.
@@ -559,25 +609,34 @@ impl Station {
         now: Millis,
     ) -> Actions {
         if let State::Finding {
-            request, channel, ..
-        } = &self.state
+            request,
+            channel,
+            asked,
+            ..
+        } = &mut self.state
         {
             let Management::Beacon(beacon) = frame else {
                 return Actions::new();
             };
-            let is_wanted = request.bssid.is_none_or(|bssid| bssid == beacon.bssid)
-                && beacon.is_on(*channel)
+            let channel = *channel;
+            let is_wanted = request.bssid.is_none_or(|bssid| bssid == beacon.bssid);
+            if let Some(unnamed) = Unnamed::from_beacon(&beacon, channel).filter(|_| is_wanted) {
+                *asked = Some(now);
+                return actions([Action::Send(unnamed.question(self.address, &request.ssid))]);
+            }
+            let is_wanted = is_wanted
+                && beacon.is_on(channel)
                 && beacon.channel_switch().is_none()
-                && beacon.ssid() == request.ssid.as_slice()
-                && self.has_wanted_security(&beacon);
+                && beacon.ssid() == request.ssid.as_slice();
+            let is_wanted = is_wanted && self.has_wanted_security(&beacon);
             let rates = Rates::from_elements(beacon.elements, channel.band());
             let Some(rates) = rates.filter(|_| is_wanted) else {
                 return Actions::new();
             };
             let qos = beacon.has_qos();
             let rates = if qos { rates } else { rates.without_fast() };
-            let (spectrum, rates) = wide(*channel, rates, beacon.elements)
-                .unwrap_or((Spectrum::narrow(*channel), rates));
+            let (spectrum, rates) =
+                wide(channel, rates, beacon.elements).unwrap_or((Spectrum::narrow(channel), rates));
             let ap = AccessPoint {
                 bssid: beacon.bssid,
                 spectrum,
@@ -773,8 +832,11 @@ impl Station {
                 channel,
                 remaining,
                 since,
+                asked,
                 ..
-            } if now.wrapping_sub(*since) >= Self::FIND_DWELL_MS => {
+            } if now.wrapping_sub(*since) >= Self::FIND_DWELL_MS
+                && asked.is_none_or(|asked| now.wrapping_sub(asked) >= ANSWER_MS) =>
+            {
                 let Some(next) = remaining.pop() else {
                     return self.fail(JoinError::NotFound);
                 };
@@ -1259,6 +1321,51 @@ mod tests {
         assert_eq!(
             hear(&mut linked(), &to_6_ghz, 10),
             [Action::Report(Report::LinkDown(AP))]
+        );
+    }
+
+    #[test]
+    fn asks_a_hidden_network_for_its_name() {
+        /// The element with the name, in a beacon.
+        const NAME: core::ops::Range<usize> = 36..50;
+        let blanked = changed(BEACON, NAME.start + 2, &[0; 12]);
+        let empty = [
+            &BEACON[..NAME.start],
+            &[element::SSID, 0],
+            &BEACON[NAME.end..],
+        ]
+        .concat();
+        for hidden in [&blanked[..], &empty] {
+            let mut station = joining();
+            let actions = hear(&mut station, hidden, 10);
+            let question = sent(&actions);
+            assert_eq!(question.header.kind, Kind::ProbeRequest as u8);
+            assert_eq!(question.header.receiver, AP);
+            // The name, and the rates of the access point.
+            assert_eq!(question.body, BEACON[NAME.start..NAME.end + 10]);
+            // It answers with the name, and we go on as with any other.
+            let answer = changed(BEACON, 0, &[Kind::ProbeResponse as u8]);
+            let actions = hear(&mut station, &answer, 12);
+            assert_eq!(sent(&actions).header.kind, Kind::Authentication as u8);
+            hear(&mut station, AUTHENTICATION, 14);
+            hear(&mut station, ASSOCIATION, 16);
+            assert_eq!(hear(&mut station, hidden, 110), []);
+            assert_eq!(station.details().unwrap().ssid, b"test network");
+        }
+
+        // We wait for the answer, but not for long.
+        let mut station = joining();
+        hear(&mut station, &blanked, 249);
+        assert_eq!(station.poll(268), []);
+        assert_eq!(station.poll(269), failed(JoinError::NotFound));
+
+        // Nobody whom the host does not want, and no access point of another channel.
+        let other = changed(&blanked, 16, &[2, 0, 0, 0, 0, 9]);
+        assert_eq!(hear(&mut joining(), &other, 10), []);
+        let channel = BEACON.windows(2).position(|w| w == [3, 1]).unwrap() + 2;
+        assert_eq!(
+            hear(&mut joining(), &changed(&blanked, channel, &[2]), 10),
+            []
         );
     }
 

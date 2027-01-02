@@ -39,6 +39,10 @@ pub struct RevisionInfo {
 
 /// Work a command asks the rest of the firmware to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived, and there is no heap"
+)]
 pub enum Request {
     Scan(ScanCommand),
     SetAddress(MacAddr),
@@ -423,6 +427,7 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::bcdc;
     use zerocopy::FromZeros;
@@ -445,8 +450,36 @@ mod tests {
             panic!("no scan: {action:?}");
         };
         assert_eq!((request.sync_id, request.dwell_ms), (0x1234, 110));
+        // It has one name, which is empty and stands for every network.
+        assert!(request.ssids.is_empty());
         // The driver left out 12 and 13, which its country did not allow.
         let expected = Channel::all().filter(|channel| !matches!(channel.number(), 12 | 13));
         assert!(core::iter::from_fn(|| request.channels.pop()).eq(expected));
+    }
+
+    #[test]
+    fn takes_the_names_of_hidden_networks() {
+        /// Offset of the argument, and of the names behind the 36 channels in it.
+        const ARGUMENT: usize = 22;
+        const NAMES: usize = 72 + 72;
+        let parse = |names: &[&[u8]], count: u8| {
+            let mut argument = ESCAN_COMMAND[ARGUMENT..][..NAMES].to_vec();
+            argument[70] = count;
+            for name in names {
+                argument.extend((name.len() as u32).to_le_bytes());
+                argument.extend(*name);
+                argument.extend(std::iter::repeat_n(0, 32_usize.saturating_sub(name.len())));
+            }
+            match ScanCommand::parse(&argument, 110) {
+                Some(ScanCommand::Start(request)) => request.ssids,
+                other => panic!("no scan: {other:?}"),
+            }
+        };
+        // As `wpa_supplicant` asks for a hidden network and all others.
+        assert_eq!(parse(&[b"test network", b""], 2), [b"test network"]);
+        // Fewer than it says, more than we take, and one that is too long.
+        assert_eq!(parse(&[b"a"], 9), [b"a"]);
+        assert_eq!(parse(&[&b"a"[..]; 12], 12).len(), 10);
+        assert!(parse(&[&[1; 33]], 1).is_empty());
     }
 }

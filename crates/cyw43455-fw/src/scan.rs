@@ -1,7 +1,9 @@
 //! Scan requests from the host ("escan") and the results we report.
 
 use crate::dot11::{Beacon, MacAddr};
+use crate::station::Ssid;
 use cyw43455_regs::Chanspec;
+use heapless::Vec;
 use tock_registers::LocalRegisterCopy;
 use zerocopy::little_endian::{I16, U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -105,21 +107,44 @@ impl ChannelSet {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanRequest {
     /// The host's number for this scan. Every result repeats it.
     pub sync_id: u16,
     pub channels: ChannelSet,
+    /// Networks that may be hidden, so that we have to ask for them.
+    pub ssids: Vec<Ssid, 10>,
     pub dwell_ms: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived, and there is no heap"
+)]
 pub enum ScanCommand {
     Start(ScanRequest),
     Abort,
 }
 
-/// Fixed part of version 1 of the request. Channels and SSIDs follow.
+/// `brcmf_ssid_le`.
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct ListedSsid {
+    len: U32,
+    name: [u8; 32],
+}
+
+impl ListedSsid {
+    /// `None` if it is empty, which stands for every network.
+    fn ssid(&self) -> Option<Ssid> {
+        let name = self.name.get(..usize::try_from(self.len.get()).ok()?)?;
+        Vec::from_slice(name).ok().filter(|ssid| !ssid.is_empty())
+    }
+}
+
+/// Fixed part of version 1 of the request. Channels follow, then, after padding to four bytes,
+/// the networks.
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct EscanParams {
@@ -158,9 +183,17 @@ impl ScanCommand {
             ABORT => return Some(Self::Abort),
             _ => return None,
         }
-        let (listed, _) =
-            <[U16]>::ref_from_prefix_with_elems(rest, usize::from(params.channel_count.get()))
-                .ok()?;
+        let channel_count = usize::from(params.channel_count.get());
+        let (listed, _) = <[U16]>::ref_from_prefix_with_elems(rest, channel_count).ok()?;
+        let names = rest.get(channel_count.next_multiple_of(2) * size_of::<U16>()..);
+        let names = names.map_or(&[][..], |names| {
+            let (names, _) = names.as_chunks::<{ size_of::<ListedSsid>() }>();
+            &names[..names.len().min(params.ssid_count.get().into())]
+        });
+        let ssids = names.iter().filter_map(|name| {
+            let name: &ListedSsid = zerocopy::transmute_ref!(name);
+            name.ssid()
+        });
         let mut channels = ChannelSet::default();
         // Others are skipped: we do not offer them, but the host may ask.
         listed
@@ -174,6 +207,7 @@ impl ScanCommand {
             } else {
                 channels
             },
+            ssids: ssids.take(10).collect(),
             dwell_ms: match params.passive_ms.get() {
                 0 | DEFAULT => default_dwell_ms,
                 ms => ms,

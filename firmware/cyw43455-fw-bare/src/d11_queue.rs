@@ -134,6 +134,8 @@ pub struct InFlight {
     pub id: FrameId,
     /// The rates of a frame that carries data.
     pub series: Option<Series>,
+    /// Whether it is for someone we only meet in a scan.
+    pub is_away: bool,
 }
 
 /// One of the MAC's transmit queues, with `N` buffers.
@@ -197,6 +199,21 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
         self.held.is_some()
     }
 
+    /// Queues a frame for where we are now, although others are held back. `Full` if some wait
+    /// before it.
+    pub fn send_now(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
+        if self.held.is_some_and(|held| held > 0) {
+            return Err(TxQueueError::Full);
+        }
+        let held = self.held.take();
+        let sent = self.send(frame, false);
+        self.held = held;
+        if let (Ok(_), Some(frame)) = (&sent, self.in_flight.back_mut()) {
+            frame.is_away = true;
+        }
+        sent
+    }
+
     /// Takes the frames held back out of the queue. New ones still wait.
     pub fn cancel_held(&mut self) {
         let Some(held) = &mut self.held else { return };
@@ -234,6 +251,7 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
         let _ = self.in_flight.push_back(InFlight {
             id,
             series: is_data.then_some(frame.rates),
+            is_away: false,
         });
         self.ring.post_tx_part(self.next, lead, len, true, true);
         self.next = (self.next + 1) % N;

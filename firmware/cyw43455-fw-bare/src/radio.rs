@@ -322,6 +322,14 @@ impl Radio {
         self.queues.data.release();
     }
 
+    /// Queues a frame for the channel we are on in a scan, while others wait until we are back.
+    pub fn send_away(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
+        if !self.wake() {
+            return Err(TxQueueError::Asleep);
+        }
+        self.queues.urgent.send_now(frame)
+    }
+
     /// Queues a frame ahead of data.
     pub fn send_urgent(&mut self, frame: &TxFrame) -> Result<FrameId, TxQueueError> {
         if !self.wake() {
