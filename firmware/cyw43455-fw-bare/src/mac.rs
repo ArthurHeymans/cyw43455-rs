@@ -645,15 +645,12 @@ impl Mac {
                     let Some(radio) = &mut self.radio else {
                         continue;
                     };
-                    let sent = radio.send_urgent(&TxFrame {
-                        header: frame.header,
-                        fourth: None,
-                        body: &[&frame.body],
-                        rates: [frame.rate; 3],
-                        spectrum: radio.spectrum(),
-                        sealed: false,
-                        qos: None,
-                    });
+                    let sent = radio.send_urgent(&TxFrame::plain(
+                        frame.header,
+                        &[&frame.body],
+                        frame.rate,
+                        radio.spectrum(),
+                    ));
                     log!("station: send {:#04x}: {sent:?}", frame.header.kind);
                 }
                 Action::Report(report) => {
@@ -788,15 +785,12 @@ impl Mac {
         for (unnamed, asked) in &mut scan.unnamed {
             while let Some(ssid) = scan.ssids.get(*asked) {
                 let question = unnamed.question(station, ssid);
-                let sent = radio.send_away(&TxFrame {
-                    header: question.header,
-                    fourth: None,
-                    body: &[&question.body],
-                    rates: [question.rate; 3],
-                    spectrum: radio.spectrum(),
-                    sealed: false,
-                    qos: None,
-                });
+                let sent = radio.send_away(&TxFrame::plain(
+                    question.header,
+                    &[&question.body],
+                    question.rate,
+                    radio.spectrum(),
+                ));
                 if sent.is_err() {
                     // The queue is full. We go on in the next round.
                     return;
@@ -980,15 +974,12 @@ impl Mac {
         let Some(step) = link.power.poll(allowed, self.idle_time, self.now) else {
             return;
         };
-        let frame = TxFrame {
-            header: Header::empty(self.station.address(), link.ap.bssid),
-            fourth: None,
-            body: &[],
-            rates: [link.ap.rates.basic; 3],
-            spectrum: link.ap.spectrum,
-            sealed: false,
-            qos: None,
-        };
+        let frame = TxFrame::plain(
+            Header::empty(self.station.address(), link.ap.bssid),
+            &[],
+            link.ap.rates.basic,
+            link.ap.spectrum,
+        );
         match step {
             // Frames in the queue would say something else.
             Step::Announce if !radio.is_idle() => {}
@@ -1013,15 +1004,12 @@ impl Mac {
             return;
         };
         let station = self.station.address();
-        let sent = radio.send_urgent(&TxFrame {
-            header: Header::management(Kind::Action, station, link.ap.bssid),
-            fourth: None,
-            body: &[&frame.body()],
-            rates: [link.ap.rates.basic; 3],
-            spectrum: link.ap.spectrum,
-            sealed: false,
-            qos: None,
-        });
+        let sent = radio.send_urgent(&TxFrame::plain(
+            Header::management(Kind::Action, station, link.ap.bssid),
+            &[&frame.body()],
+            link.ap.rates.basic,
+            link.ap.spectrum,
+        ));
         log!("station: send {frame:?}: {sent:?}");
     }
 

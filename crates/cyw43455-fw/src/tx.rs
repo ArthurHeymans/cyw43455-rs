@@ -283,7 +283,25 @@ impl Qos {
     }
 }
 
-impl TxFrame<'_> {
+impl<'a> TxFrame<'a> {
+    /// An unsealed, non-QoS frame sent at a single rate with three addresses.
+    pub const fn plain(
+        header: Header,
+        body: &'a [&'a [u8]],
+        rate: Rate,
+        spectrum: Spectrum,
+    ) -> Self {
+        Self {
+            header,
+            fourth: None,
+            body,
+            rates: [rate; 3],
+            spectrum,
+            sealed: false,
+            qos: None,
+        }
+    }
+
     /// The rates in the order the hardware tries them.
     fn distinct_rates(&self) -> Vec<Rate, 3> {
         let mut rates = Vec::new();

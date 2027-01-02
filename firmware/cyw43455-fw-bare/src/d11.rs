@@ -450,49 +450,28 @@ impl Phy<'_> {
 
     /// Executes stock's compact AC-PHY/Radio batch register sequencer (`0x001E_3354`).
     pub fn apply_batch(&mut self, ops: &[u16]) {
-        let mut i = 0;
-        while i < ops.len() {
-            let cmd = ops[i];
-            let op = cmd & 0xE000;
-            let reg = cmd & 0x1FFF;
+        for op in BatchOps(ops) {
             match op {
-                0x0000 if i + 2 < ops.len() => {
-                    self.mod_phy(PhyReg(reg), ops[i + 1], ops[i + 2]);
-                    i += 3;
+                BatchOp::ModPhy(reg, mask, val) => self.mod_phy(reg, mask, val),
+                BatchOp::AndPhy(reg, mask) => {
+                    let v = self.read_phy(reg);
+                    self.write_phy(reg, v & mask);
                 }
-                0x2000 if i + 1 < ops.len() => {
-                    let v = self.read_phy(PhyReg(reg));
-                    self.write_phy(PhyReg(reg), v & ops[i + 1]);
-                    i += 2;
+                BatchOp::WritePhy(reg, val) => self.write_phy(reg, val),
+                BatchOp::OrPhy(reg, bits) => {
+                    let v = self.read_phy(reg);
+                    self.write_phy(reg, v | bits);
                 }
-                0x4000 if i + 1 < ops.len() => {
-                    self.write_phy(PhyReg(reg), ops[i + 1]);
-                    i += 2;
+                BatchOp::ModRadio(reg, mask, val) => self.mod_radio(reg, mask, val),
+                BatchOp::AndRadio(reg, mask) => {
+                    let v = self.read_radio(reg);
+                    self.write_radio(reg, v & mask);
                 }
-                0x6000 if i + 1 < ops.len() => {
-                    let v = self.read_phy(PhyReg(reg));
-                    self.write_phy(PhyReg(reg), v | ops[i + 1]);
-                    i += 2;
+                BatchOp::WriteRadio(reg, val) => self.write_radio(reg, val),
+                BatchOp::OrRadio(reg, bits) => {
+                    let v = self.read_radio(reg);
+                    self.write_radio(reg, v | bits);
                 }
-                0x8000 if i + 2 < ops.len() => {
-                    self.mod_radio(RadioReg(reg), ops[i + 1], ops[i + 2]);
-                    i += 3;
-                }
-                0xA000 if i + 1 < ops.len() => {
-                    let v = self.read_radio(RadioReg(reg));
-                    self.write_radio(RadioReg(reg), v & ops[i + 1]);
-                    i += 2;
-                }
-                0xC000 if i + 1 < ops.len() => {
-                    self.write_radio(RadioReg(reg), ops[i + 1]);
-                    i += 2;
-                }
-                0xE000 if i + 1 < ops.len() => {
-                    let v = self.read_radio(RadioReg(reg));
-                    self.write_radio(RadioReg(reg), v | ops[i + 1]);
-                    i += 2;
-                }
-                _ => break,
             }
         }
     }
@@ -508,81 +487,130 @@ impl Phy<'_> {
         delay_us(us);
     }
 
-    /// Toggles `PSM_LOCK` (`0x1E2038`/`0x1E21A0` simplified for suspended MAC).
-    pub fn write_table_zero(&mut self, table_id: u16, count: u16, width_bits: u16) {
+    /// Locks the PSM (`0x1E2038`/`0x1E21A0` simplified for suspended MAC), selects an AC-PHY
+    /// indirect table (`0x001D_2D64`), runs `f`, and restores `PSM_LOCK`.
+    fn with_table<R>(&mut self, table_id: u16, offset: u16, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = self.read_phy(PhyReg(0x19E));
         self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        // AC-PHY table address/data indirect ports (0x001D_2D64 / 0x001E_3750).
         self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), 0);
-        for _ in 0..count {
-            match width_bits {
-                32 => {
-                    self.write_phy(PhyReg(0x010), 0);
-                    self.write_phy(PhyReg(0x00F), 0);
-                }
-                _ => {
-                    self.write_phy(PhyReg(0x00F), 0);
-                }
-            }
-        }
+        self.write_phy(PhyReg(0x00E), offset);
+        let result = f(self);
         self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        result
+    }
+
+    pub fn write_table_zero(&mut self, table_id: u16, count: u16, width_bits: u16) {
+        self.with_table(table_id, 0, |phy| {
+            for _ in 0..count {
+                if width_bits == 32 {
+                    phy.write_phy(PhyReg(0x010), 0);
+                }
+                phy.write_phy(PhyReg(0x00F), 0);
+            }
+        });
     }
 
     pub fn write_table_u8(&mut self, table_id: u16, offset: u16, vals: &[u8]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x00F), v as u16);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x00F), u16::from(v));
+            }
+        });
     }
 
     pub fn write_table_u16(&mut self, table_id: u16, offset: u16, vals: &[u16]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x00F), v);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x00F), v);
+            }
+        });
     }
 
     pub fn read_table_u16(&mut self, table_id: u16, offset: u16) -> u16 {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        let v = self.read_phy(PhyReg(0x00F));
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
-        v
+        self.with_table(table_id, offset, |phy| phy.read_phy(PhyReg(0x00F)))
     }
 
     pub fn write_table_u32(&mut self, table_id: u16, offset: u16, vals: &[u32]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x010), (v >> 16) as u16);
-            self.write_phy(PhyReg(0x00F), v as u16);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x010), (v >> 16) as u16);
+                phy.write_phy(PhyReg(0x00F), v as u16);
+            }
+        });
     }
 
     /// 48-bit table entry write matching `0x001E_3750` (`0x011` then two writes to `0x3FE`).
     pub fn write_table_u48(&mut self, table_id: u16, offset: u16, w0: u16, w1: u16, w2: u16) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        self.write_phy(PhyReg(0x011), w0);
-        D11.reg(d11::PHYREGDATA).set(w1);
-        D11.reg(d11::PHYREGDATA).set(w2);
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            phy.write_phy(PhyReg(0x011), w0);
+            D11.reg(d11::PHYREGDATA).set(w1);
+            D11.reg(d11::PHYREGDATA).set(w2);
+        });
+    }
+}
+
+enum BatchOp {
+    ModPhy(PhyReg, u16, u16),
+    AndPhy(PhyReg, u16),
+    WritePhy(PhyReg, u16),
+    OrPhy(PhyReg, u16),
+    ModRadio(RadioReg, u16, u16),
+    AndRadio(RadioReg, u16),
+    WriteRadio(RadioReg, u16),
+    OrRadio(RadioReg, u16),
+}
+
+struct BatchOps<'a>(&'a [u16]);
+
+impl Iterator for BatchOps<'_> {
+    type Item = BatchOp;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&cmd, rest) = self.0.split_first()?;
+        let reg = cmd & 0x1FFF;
+        match cmd & 0xE000 {
+            0x0000 => {
+                let (&[mask, val], tail) = rest.split_first_chunk()?;
+                self.0 = tail;
+                Some(BatchOp::ModPhy(PhyReg(reg), mask, val))
+            }
+            0x2000 => {
+                let (&mask, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::AndPhy(PhyReg(reg), mask))
+            }
+            0x4000 => {
+                let (&val, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::WritePhy(PhyReg(reg), val))
+            }
+            0x6000 => {
+                let (&bits, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::OrPhy(PhyReg(reg), bits))
+            }
+            0x8000 => {
+                let (&[mask, val], tail) = rest.split_first_chunk()?;
+                self.0 = tail;
+                Some(BatchOp::ModRadio(RadioReg(reg), mask, val))
+            }
+            0xA000 => {
+                let (&mask, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::AndRadio(RadioReg(reg), mask))
+            }
+            0xC000 => {
+                let (&val, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::WriteRadio(RadioReg(reg), val))
+            }
+            0xE000 => {
+                let (&bits, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::OrRadio(RadioReg(reg), bits))
+            }
+            _ => None,
+        }
     }
 }
 

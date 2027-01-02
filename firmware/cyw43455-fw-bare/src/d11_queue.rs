@@ -3,12 +3,15 @@
 use crate::d11::{D11Rx, D11Tx};
 use crate::dma64::{
     Channel, Disabled, DmaError, Enabled, FrameRing, FrameRingMemory, Ring, RingMemory, STATUS_LEN,
+    TxPart,
 };
 use crate::mmio::dmb;
+use cyw43455_fw::d11_report::D11RxHdr;
 use cyw43455_fw::keys::Seal;
 use cyw43455_fw::rate::Series;
 use cyw43455_fw::tx::{FrameId, TxFrame, TxStatus};
 use heapless::Deque;
+use zerocopy::FromBytes;
 
 /// Receive buffers. More than an aggregate has frames.
 const RX_LEN: usize = 48;
@@ -37,13 +40,13 @@ impl<'a> RawFrame<'a> {
         use cyw43455_regs::d11::RxStatusFlags;
         use tock_registers::LocalRegisterCopy;
 
-        const RSSI: usize = 9;
-        const RX_STATUS_1: usize = 16;
         const PADDING_LEN: usize = 2;
         const PLCP_LEN: usize = 6;
         const FCS_LEN: usize = 4;
 
-        let flags = LocalRegisterCopy::<u8, RxStatusFlags::Register>::new(self.status[RX_STATUS_1]);
+        let (hdr, _) = D11RxHdr::ref_from_prefix(self.status).ok()?;
+        let flags =
+            LocalRegisterCopy::<u8, RxStatusFlags::Register>::new(hdr.rx_status1.get() as u8);
         let padding = if flags.is_set(RxStatusFlags::PADDED) {
             PADDING_LEN
         } else {
@@ -51,9 +54,11 @@ impl<'a> RawFrame<'a> {
         };
         let end = self.data.len().checked_sub(FCS_LEN)?;
         let frame = self.data.get_mut(padding + PLCP_LEN..end)?;
+        // `phy_rx_status[2]` high byte (offset 9) is the signed RSSI in dBm.
+        let rssi = (hdr.phy_rx_status[2].get() >> 8) as i8;
         (!flags.is_set(RxStatusFlags::FCS_ERROR)).then_some(Received {
             frame,
-            rssi: i16::from(self.status[RSSI] as i8),
+            rssi: i16::from(rssi),
             seal: if flags.is_set(RxStatusFlags::DECRYPTED)
                 && !flags.is_set(RxStatusFlags::DECRYPT_ERROR)
             {
@@ -253,7 +258,7 @@ impl<D: D11Tx, const N: usize> TxQueue<D, N> {
             series: is_data.then_some(frame.rates),
             is_away: false,
         });
-        self.ring.post_tx_part(self.next, lead, len, true, true);
+        self.ring.post_tx_part(self.next, lead, len, TxPart::Whole);
         self.next = (self.next + 1) % N;
         match &mut self.held {
             Some(held) => *held += 1,

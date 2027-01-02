@@ -200,7 +200,7 @@ impl HostLink {
     /// Handles a few frames from the host, and lets it send as many as there is `room` for.
     pub fn poll(&mut self, handler: &mut impl Handler, room: usize) {
         const FRAMES: usize = 4;
-        for n in 0..FRAMES.min(room.max(1)) {
+        for n in 0..room.clamp(1, FRAMES) {
             self.poll_once(handler, room.saturating_sub(n));
             if !self.from_host.has_more() {
                 return;

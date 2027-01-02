@@ -439,25 +439,46 @@ impl<const N: usize> Ring<N> {
     /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
     /// matching stock `dma_txfast` (`0x0019_D9C0`: `0xE000_0000`).
     pub fn post_tx_desc(&mut self, idx: usize, len: usize) {
-        self.post_tx_part(idx, 0, len, true, true);
+        self.post_tx_part(idx, 0, len, TxPart::Whole);
     }
 
     /// Posts part of a TX frame: `len` bytes of the buffer from `offset`.
-    pub fn post_tx_part(&mut self, idx: usize, offset: usize, len: usize, first: bool, last: bool) {
+    pub fn post_tx_part(&mut self, idx: usize, offset: usize, len: usize, part: TxPart) {
         assert!(offset + len <= BUF_SIZE);
-        let mut ctrl1 = 0;
-        if first {
-            ctrl1 |= D64DescCtrl1::SOF::SET.value;
-        }
-        if last {
-            ctrl1 |= (D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value;
-        }
+        let mut ctrl1 = match part {
+            TxPart::Whole => {
+                (D64DescCtrl1::SOF::SET + D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value
+            }
+            TxPart::First => D64DescCtrl1::SOF::SET.value,
+            TxPart::Middle => 0,
+            TxPart::Last => (D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value,
+        };
         if idx % N == N - 1 {
             ctrl1 |= D64DescCtrl1::EOT::SET.value;
         }
         let ctrl2 = len as u32 & D64DescCtrl2::BC.mask;
         let address = (self.buf_addr(idx) + offset) as u32;
         unsafe { self.write_desc(idx, ctrl1, ctrl2, address) };
+    }
+}
+
+/// Which position a descriptor occupies within a TX frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxPart {
+    Whole,
+    First,
+    Middle,
+    Last,
+}
+
+impl TxPart {
+    const fn from_bounds(first: bool, last: bool) -> Self {
+        match (first, last) {
+            (true, true) => Self::Whole,
+            (true, false) => Self::First,
+            (false, false) => Self::Middle,
+            (false, true) => Self::Last,
+        }
     }
 }
 
@@ -813,7 +834,7 @@ impl<const N: usize> ToHost<N> {
                 let len = usize::from(self.bundle[0]);
                 headers.frame(&mut self.free_buffer(list)[BUNDLE_HEADROOM..][..len]);
                 self.ring
-                    .post_tx_part(list, BUNDLE_HEADROOM, len, true, true);
+                    .post_tx_part(list, BUNDLE_HEADROOM, len, TxPart::Whole);
                 self.next = (list + 1) % N;
             }
             _ => {
@@ -838,8 +859,12 @@ impl<const N: usize> ToHost<N> {
                     } else {
                         BUNDLE_HEADROOM
                     };
-                    self.ring
-                        .post_tx_part(index, offset, padded.into(), n == 0, n == count - 1);
+                    self.ring.post_tx_part(
+                        index,
+                        offset,
+                        padded.into(),
+                        TxPart::from_bounds(n == 0, n == count - 1),
+                    );
                 }
                 self.next = (list + 1 + count) % N;
             }
@@ -899,8 +924,12 @@ impl<const N: usize> ToHost<N> {
             if starts(descriptor) {
                 patch(&mut self.free_buffer(n)[offset..][..len]);
             }
-            self.ring
-                .post_tx_part(n, offset, len, starts(descriptor), ends(descriptor));
+            self.ring.post_tx_part(
+                n,
+                offset,
+                len,
+                TxPart::from_bounds(starts(descriptor), ends(descriptor)),
+            );
         }
         self.next = count;
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(count)) };

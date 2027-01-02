@@ -9,8 +9,8 @@ use crate::mmio::{shared_publish, shared_write};
 pub unsafe fn publish<T: Copy>(address: u32, report: &T, magic: [u8; 8]) {
     let slot = address as *mut T;
     unsafe {
+        shared_publish(slot.cast(), [0u8; 8]);
         shared_write(slot, *report);
-        shared_write(slot.cast(), [0u8; 8]);
         shared_publish(slot.cast(), magic);
     }
 }

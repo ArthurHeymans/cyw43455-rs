@@ -1,7 +1,7 @@
 //! Shared `#![no_std]` D11 bring-up report and ucode/initvals staging header.
 
 use zerocopy::little_endian::{U16, U32};
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// TCM SRAM staging address for host-supplied `ucode.bin` + `templateram.bin` + `initvals.bin`.
 /// Lives above SDIO RX buffers (`0x0024_4000`) and below main stack (`0x0025_E000`).
@@ -99,7 +99,7 @@ pub struct PhyReport {
 }
 
 /// 24-byte Broadcom D11 RX DMA header (`struct d11rxhdr_le` in `brcmsmac/d11.h`).
-#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct D11RxHdr {
     pub rx_frame_size: U16,
