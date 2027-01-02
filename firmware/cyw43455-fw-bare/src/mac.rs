@@ -68,14 +68,35 @@ struct Scan {
     since: Millis,
     /// Between two channels, a linked station goes back to its access point.
     at_home: bool,
+    /// Whether we heard its beacon since then.
+    heard_home: bool,
     /// Access points already reported, and whether we knew their name. When full, further ones
     /// may be reported again. The host copes with that.
     known: Vec<(MacAddr, bool), 64>,
 }
 
 impl Scan {
-    /// How long to stay with the access point between two channels.
+    /// How long to stay with the access point between two channels, at least.
     const HOME_MS: Millis = 40;
+    /// How long to wait there for a beacon, which may announce a move. They usually come every
+    /// 102 ms. The host gives up on the scan after 10 s.
+    const BEACON_MS: Millis = 110;
+
+    const fn go_home(&mut self, now: Millis) {
+        self.at_home = true;
+        self.heard_home = false;
+        self.since = now;
+    }
+
+    /// Whether it is time for the next channel.
+    const fn is_over(&self, now: Millis) -> bool {
+        let stay = match (self.at_home, self.heard_home) {
+            (false, _) => self.dwell_ms,
+            (true, true) => Self::HOME_MS,
+            (true, false) => Self::BEACON_MS,
+        };
+        now.wrapping_sub(self.since) >= stay
+    }
 
     /// A hidden access point is new again once we hear its name.
     fn is_known(&self, beacon: &Beacon) -> bool {
@@ -623,8 +644,7 @@ impl Mac {
             if let Some(scan) = &mut self.scan
                 && !scan.at_home
             {
-                scan.at_home = true;
-                scan.since = self.now;
+                scan.go_home(self.now);
                 self.go_home();
             }
             self.finish_sending();
@@ -691,6 +711,7 @@ impl Mac {
             dwell_ms: request.dwell_ms,
             since: self.now,
             at_home: false,
+            heard_home: false,
             known: Vec::new(),
         });
         self.scan_next_channel();
@@ -722,17 +743,11 @@ impl Mac {
     fn poll_scan(&mut self) {
         let linked = self.link.is_some();
         let Some(scan) = &mut self.scan else { return };
-        let stay = if scan.at_home {
-            Scan::HOME_MS
-        } else {
-            scan.dwell_ms
-        };
-        if self.now.wrapping_sub(scan.since) < stay {
+        if !scan.is_over(self.now) {
             return;
         }
         if linked && !scan.at_home {
-            scan.at_home = true;
-            scan.since = self.now;
+            scan.go_home(self.now);
             self.go_home();
         } else {
             self.scan_next_channel();
@@ -1024,6 +1039,9 @@ impl Mac {
                     let schedule = Schedule::new(beacon.interval, period, beacon.timestamp, now);
                     let waiting = traffic.is_waiting_for(link.ap.id);
                     link.power.beacon(schedule, waiting, now);
+                    if let Some(scan) = scan.as_mut().filter(|scan| scan.at_home) {
+                        scan.heard_home = true;
+                    }
                 }
                 if let (Some(scan), Management::Beacon(beacon)) = (scan.as_mut(), management) {
                     scan.report(&beacon, channel, rssi, host, station.address());
