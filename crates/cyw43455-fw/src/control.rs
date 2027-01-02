@@ -269,7 +269,10 @@ impl Control {
             b"assoc_resp_ies" => answer(out, &details()?.response_elements),
             b"wme_ac_sta" => answer(out, &ACCESS_PARAMETERS),
             b"per_chan_info" => {
-                let radar = match Channel::from_chanspec(about as u16) {
+                let radar = match u16::try_from(about)
+                    .ok()
+                    .and_then(Channel::from_chanspec)
+                {
                     Some(channel) if channel.is_shared_with_radar() => CHANNEL_RADAR,
                     _ => 0,
                 };

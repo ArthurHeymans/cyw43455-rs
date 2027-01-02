@@ -3,7 +3,7 @@
 
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::little_endian::U16;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 register_bitfields! [u8,
     ChanFlags [
@@ -56,7 +56,26 @@ pub enum Error {
     BufferTooSmall { needed: usize, actual: usize },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct HwHeader {
+    len: U16,
+    cksum: U16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct SwHeader {
+    seq: u8,
+    chan_flags: u8,
+    next_len: u8,
+    data_offset: u8,
+    flow_ctrl: u8,
+    max_seq: u8,
+    reserved: [u8; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct SdpcmHeader {
     pub len: U16,
@@ -72,7 +91,7 @@ pub struct SdpcmHeader {
 
 /// What follows the first 4 bytes of a frame if the host sends bundles. The length there is that
 /// of the whole bundle in the first frame of one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct BundleHeader {
     /// Without the first 4 bytes and without the padding.
@@ -171,17 +190,15 @@ pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), 
     let too_short = Error::TooShort {
         actual: bundle.len(),
     };
-    let (hw, rest) = <[U16; 2]>::read_from_prefix(bundle).map_err(|_| too_short)?;
-    let [len, cksum] = hw.map(U16::get);
+    let (hw, rest) = HwHeader::ref_from_prefix(bundle).map_err(|_| too_short)?;
+    let (len, cksum) = (hw.len.get(), hw.cksum.get());
     if cksum != !len {
         return Err(Error::BadChecksum { len, cksum });
     }
-    let (header, software) = BundleHeader::ref_from_prefix(rest).map_err(|_| too_short)?;
-    let &[seq, channel_flags, _, data_offset, _, max_seq, ..] = software else {
-        return Err(too_short);
-    };
+    let (header, rest) = BundleHeader::ref_from_prefix(rest).map_err(|_| too_short)?;
+    let (sw, _) = SwHeader::ref_from_prefix(rest).map_err(|_| too_short)?;
     let hdr_len = SDPCM_HW_HDR_LEN + usize::from(header.len.get());
-    let data_offset = usize::from(data_offset);
+    let data_offset = usize::from(sw.data_offset);
     let frame = bundle.get(..hdr_len).ok_or(Error::BadLength {
         hdr_len,
         buf_len: bundle.len(),
@@ -193,12 +210,12 @@ pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), 
             data_offset,
             hdr_len,
         })?;
-    let flags_reg = LocalRegisterCopy::<u8, ChanFlags::Register>::new(channel_flags);
+    let flags_reg = LocalRegisterCopy::<u8, ChanFlags::Register>::new(sw.chan_flags);
     let frame = Frame {
-        seq,
+        seq: sw.seq,
         channel: Channel::try_from(flags_reg.read(ChanFlags::CHANNEL))?,
         flags: flags_reg.read(ChanFlags::FLAGS),
-        max_seq,
+        max_seq: sw.max_seq,
         payload,
     };
     let used = hdr_len + usize::from(header.padding.get());
@@ -214,12 +231,11 @@ pub fn decode_bundled(bundle: &[u8], left: usize) -> Result<(Frame<'_>, usize), 
     Ok((frame, used))
 }
 
-/// Writes the header of a frame whose `payload_len` bytes already follow it. Returns the length
-/// of the whole frame.
-pub fn write_header(
+fn write_header_with_flags(
     header: &mut [u8],
     seq: u8,
     channel: Channel,
+    extra_flags: u8,
     max_seq: u8,
     payload_len: usize,
 ) -> Result<usize, Error> {
@@ -229,10 +245,22 @@ pub fn write_header(
         actual: header.len(),
     };
     let total = u16::try_from(needed).map_err(|_| too_small)?;
-    SdpcmHeader::new(total, seq, channel, SDPCM_HDR_LEN as u8, max_seq)
-        .write_to_prefix(header)
-        .map_err(|_| too_small)?;
+    let mut hdr = SdpcmHeader::new(total, seq, channel, SDPCM_HDR_LEN as u8, max_seq);
+    hdr.chan_flags |= extra_flags;
+    hdr.write_to_prefix(header).map_err(|_| too_small)?;
     Ok(needed)
+}
+
+/// Writes the header of a frame whose `payload_len` bytes already follow it. Returns the length
+/// of the whole frame.
+pub fn write_header(
+    header: &mut [u8],
+    seq: u8,
+    channel: Channel,
+    max_seq: u8,
+    payload_len: usize,
+) -> Result<usize, Error> {
+    write_header_with_flags(header, seq, channel, 0, max_seq, payload_len)
 }
 
 /// Writes the frame that announces a bundle, whose parts have these lengths. Returns its length.
@@ -247,11 +275,14 @@ pub fn write_list(frame: &mut [u8], seq: u8, max_seq: u8, lens: &[u16]) -> Resul
     for (entry, &len) in entries.iter_mut().zip(lens) {
         *entry = U16::new(len);
     }
-    let len = write_header(header, seq, Channel::Glom, max_seq, size_of_val(lens))?;
-    if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(header) {
-        header.chan_flags |= ChanFlags::IS_LIST::SET.value;
-    }
-    Ok(len)
+    write_header_with_flags(
+        header,
+        seq,
+        Channel::Glom,
+        ChanFlags::IS_LIST::SET.value,
+        max_seq,
+        size_of_val(lens),
+    )
 }
 
 /// Sets what is only known when a finished frame goes out.

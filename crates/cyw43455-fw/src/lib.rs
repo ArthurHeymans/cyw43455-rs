@@ -312,24 +312,22 @@ impl<'a> FirmwareImage<'a> {
         })
     }
 
-    /// Extracts the trailing firmware identification string if present.
-    pub fn version_banner(&self) -> Option<&'a str> {
-        let marker = b"43455c0-roml/";
-        let tail = self.data.get(self.data.len().saturating_sub(512)..)?;
+    fn tail_cstr(&self, window: usize, marker: &[u8]) -> Option<&'a str> {
+        let tail = self.data.get(self.data.len().saturating_sub(window)..)?;
         let start = tail.windows(marker.len()).position(|w| w == marker)?;
         let rest = &tail[start..];
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         core::str::from_utf8(&rest[..end]).ok()
     }
 
+    /// Extracts the trailing firmware identification string if present.
+    pub fn version_banner(&self) -> Option<&'a str> {
+        self.tail_cstr(512, b"43455c0-roml/")
+    }
+
     /// Extracts the trailing `DVID ...` string if present.
     pub fn dvid(&self) -> Option<&'a str> {
-        let marker = b"DVID ";
-        let tail = self.data.get(self.data.len().saturating_sub(64)..)?;
-        let start = tail.windows(marker.len()).position(|w| w == marker)?;
-        let rest = &tail[start..];
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        core::str::from_utf8(&rest[..end]).ok()
+        self.tail_cstr(64, b"DVID ")
     }
 }
 
@@ -354,12 +352,14 @@ impl StagedImage<'_> {
         if out.len() < self.total {
             return Err(Error::OutOfBounds);
         }
-        out[..self.program.len()].copy_from_slice(self.program);
-        out[self.program.len()..self.stage].fill(0);
-        let mut cursor = self.stage;
+        let (head, mut tail) = out.split_at_mut(self.stage);
+        let (program, padding) = head.split_at_mut(self.program.len());
+        program.copy_from_slice(self.program);
+        padding.fill(0);
         for chunk in core::iter::once(self.header.as_bytes()).chain(self.parts) {
-            out[cursor..cursor + chunk.len()].copy_from_slice(chunk);
-            cursor += chunk.len();
+            let (dst, rest) = tail.split_at_mut(chunk.len());
+            dst.copy_from_slice(chunk);
+            tail = rest;
         }
         Ok(self.total)
     }

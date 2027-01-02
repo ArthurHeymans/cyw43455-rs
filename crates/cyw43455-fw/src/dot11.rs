@@ -2,7 +2,7 @@
 
 use crate::scan::Channel;
 use heapless::Vec;
-use zerocopy::little_endian::U16;
+use zerocopy::little_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 pub type MacAddr = [u8; 6];
@@ -175,48 +175,111 @@ pub enum BlockAck {
     End { stream: u8, from_sender: bool },
 }
 
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AddbaRequestWire {
+    category: u8,
+    action: u8,
+    token: u8,
+    parameters: U16,
+    timeout: U16,
+    start: U16,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AddbaResponseWire {
+    category: u8,
+    action: u8,
+    token: u8,
+    status: U16,
+    parameters: U16,
+    timeout: U16,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct DelbaWire {
+    category: u8,
+    action: u8,
+    parameters: U16,
+    reason: U16,
+}
+
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AuthBodyWire {
+    algorithm: U16,
+    transaction: U16,
+    status: U16,
+}
+
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AssocResponseWire {
+    capability: U16,
+    status: U16,
+    id: U16,
+}
+
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct BeaconFixedWire {
+    timestamp: U64,
+    interval: U16,
+    capability: U16,
+}
+
 impl BlockAck {
     const CATEGORY: u8 = 3;
     /// Acknowledge each aggregate right away.
     const IMMEDIATE: u16 = 1 << 1;
 
-    fn parameters(stream: u8, window: u16) -> [u8; 2] {
-        (Self::IMMEDIATE | u16::from(stream & 0xF) << 2 | window << 6).to_le_bytes()
+    fn parameters(stream: u8, window: u16) -> U16 {
+        U16::new(Self::IMMEDIATE | u16::from(stream & 0xF) << 2 | window << 6)
     }
 
     fn parse(body: &[u8]) -> Option<Self> {
-        let word = |at: usize| Some(u16::from_le_bytes(*body.get(at..)?.first_chunk()?));
         let stream = |parameters: u16| (parameters >> 2 & 0xF) as u8;
-        let (&[category, action, token], _) = body.split_first_chunk()?;
+        let &[category, action, ..] = body else {
+            return None;
+        };
         match (category, action) {
-            (Self::CATEGORY, 0) => Some(Self::Request {
-                token,
-                stream: stream(word(3)?),
-                window: word(3)? >> 6,
-                start: word(7)? >> 4,
-            }),
-            (Self::CATEGORY, 1) => Some(Self::Response {
-                token,
-                status: word(3)?,
-                stream: stream(word(5)?),
-                window: word(5)? >> 6,
-            }),
-            (Self::CATEGORY, 2) => Some(Self::End {
-                stream: (word(2)? >> 12) as u8,
-                from_sender: word(2)? & 1 << 11 != 0,
-            }),
+            (Self::CATEGORY, 0) => {
+                let (wire, _) = AddbaRequestWire::ref_from_prefix(body).ok()?;
+                let parameters = wire.parameters.get();
+                Some(Self::Request {
+                    token: wire.token,
+                    stream: stream(parameters),
+                    window: parameters >> 6,
+                    start: wire.start.get() >> 4,
+                })
+            }
+            (Self::CATEGORY, 1) => {
+                let (wire, _) = AddbaResponseWire::ref_from_prefix(body).ok()?;
+                let parameters = wire.parameters.get();
+                Some(Self::Response {
+                    token: wire.token,
+                    status: wire.status.get(),
+                    stream: stream(parameters),
+                    window: parameters >> 6,
+                })
+            }
+            (Self::CATEGORY, 2) => {
+                let (wire, _) = DelbaWire::ref_from_prefix(body).ok()?;
+                let parameters = wire.parameters.get();
+                Some(Self::End {
+                    stream: (parameters >> 12) as u8,
+                    from_sender: parameters & 1 << 11 != 0,
+                })
+            }
             _ => None,
         }
     }
 
     /// The body of the action frame.
     pub fn body(self) -> Vec<u8, 9> {
-        const NO_TIMEOUT: [u8; 2] = [0; 2];
         let mut out = Vec::new();
-        // The longest one has nine bytes.
-        let mut add = |bytes: &[u8]| {
-            let _ = out.extend_from_slice(bytes);
-        };
         match self {
             Self::Request {
                 token,
@@ -224,10 +287,15 @@ impl BlockAck {
                 window,
                 start,
             } => {
-                add(&[Self::CATEGORY, 0, token]);
-                add(&Self::parameters(stream, window));
-                add(&NO_TIMEOUT);
-                add(&(start << 4).to_le_bytes());
+                let wire = AddbaRequestWire {
+                    category: Self::CATEGORY,
+                    action: 0,
+                    token,
+                    parameters: Self::parameters(stream, window),
+                    timeout: U16::ZERO,
+                    start: U16::new(start << 4),
+                };
+                let _ = out.extend_from_slice(wire.as_bytes());
             }
             Self::Response {
                 token,
@@ -235,20 +303,28 @@ impl BlockAck {
                 stream,
                 window,
             } => {
-                add(&[Self::CATEGORY, 1, token]);
-                add(&status.to_le_bytes());
-                add(&Self::parameters(stream, window));
-                add(&NO_TIMEOUT);
+                let wire = AddbaResponseWire {
+                    category: Self::CATEGORY,
+                    action: 1,
+                    token,
+                    status: U16::new(status),
+                    parameters: Self::parameters(stream, window),
+                    timeout: U16::ZERO,
+                };
+                let _ = out.extend_from_slice(wire.as_bytes());
             }
             Self::End {
                 stream,
                 from_sender,
             } => {
-                const UNSPECIFIED: [u8; 2] = [1, 0];
-                let parameters = u16::from(stream) << 12 | u16::from(from_sender) << 11;
-                add(&[Self::CATEGORY, 2]);
-                add(&parameters.to_le_bytes());
-                add(&UNSPECIFIED);
+                const UNSPECIFIED: u16 = 1;
+                let wire = DelbaWire {
+                    category: Self::CATEGORY,
+                    action: 2,
+                    parameters: U16::new(u16::from(stream) << 12 | u16::from(from_sender) << 11),
+                    reason: U16::new(UNSPECIFIED),
+                };
+                let _ = out.extend_from_slice(wire.as_bytes());
             }
         }
         out
@@ -267,23 +343,27 @@ pub fn split(frame: &mut [u8]) -> Option<(Header, &mut [u8])> {
 impl<'a> Management<'a> {
     /// `None` if this is something else or cut short.
     pub fn parse(header: &Header, body: &'a [u8]) -> Option<Self> {
-        let word = |at: usize| Some(u16::from_le_bytes(*body.get(at..)?.first_chunk()?));
         Some(match Kind::try_from(header.kind).ok()? {
             Kind::Beacon | Kind::ProbeResponse => Self::Beacon(Beacon::parse(header, body)?),
-            // The word before these is the algorithm.
-            Kind::Authentication => Self::Authentication {
-                transaction: word(2)?,
-                status: word(4)?,
-            },
-            // Capability, status, association ID, elements.
-            Kind::AssociationResponse => Self::Association {
-                status: word(2)?,
-                // The top bits are always set.
-                id: word(4)? & 0x3FFF,
-                elements: complete_elements(body.get(6..)?),
-            },
+            Kind::Authentication => {
+                let (wire, _) = AuthBodyWire::ref_from_prefix(body).ok()?;
+                Self::Authentication {
+                    transaction: wire.transaction.get(),
+                    status: wire.status.get(),
+                }
+            }
+            Kind::AssociationResponse => {
+                let (wire, rest) = AssocResponseWire::ref_from_prefix(body).ok()?;
+                Self::Association {
+                    status: wire.status.get(),
+                    // The top bits are always set.
+                    id: wire.id.get() & 0x3FFF,
+                    elements: complete_elements(rest),
+                }
+            }
             kind @ (Kind::Deauthentication | Kind::Disassociation) => {
-                Self::Dismissal(kind, Reason(word(0)?))
+                let (reason, _) = U16::ref_from_prefix(body).ok()?;
+                Self::Dismissal(kind, Reason(reason.get()))
             }
             Kind::Action => Self::BlockAck(BlockAck::parse(body)?),
             _ => return None,
@@ -368,15 +448,13 @@ pub fn center_of_80_mhz(elements: &[u8]) -> Option<u8> {
 
 impl<'a> Beacon<'a> {
     fn parse(header: &Header, body: &'a [u8]) -> Option<Self> {
-        /// Timestamp, interval and capability.
-        const FIXED_LEN: usize = 12;
-        let (fixed, elements) = body.split_at_checked(FIXED_LEN)?;
+        let (fixed, elements) = BeaconFixedWire::ref_from_prefix(body).ok()?;
         Some(Self {
             is_answer: header.kind == Kind::ProbeResponse as u8,
             bssid: header.third,
-            timestamp: u64::from_le_bytes(*fixed.first_chunk()?),
-            interval: u16::from_le_bytes([fixed[8], fixed[9]]),
-            capability: u16::from_le_bytes([fixed[10], fixed[11]]),
+            timestamp: fixed.timestamp.get(),
+            interval: fixed.interval.get(),
+            capability: fixed.capability.get(),
             elements: complete_elements(elements),
         })
     }
@@ -564,16 +642,27 @@ pub struct BlockAckRequest {
     pub start: u16,
 }
 
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct BarFrameWire {
+    kind: u8,
+    flags: u8,
+    duration: U16,
+    receiver: MacAddr,
+    transmitter: MacAddr,
+    control: U16,
+    start: U16,
+}
+
 impl BlockAckRequest {
     pub fn parse(frame: &[u8]) -> Option<Self> {
         const KIND: u8 = 0x84;
-        let (&[kind, _, _, _, addresses @ .., c0, c1, s0, s1], _) =
-            frame.split_first_chunk::<20>()?;
-        (kind == KIND).then_some(Self {
-            receiver: *addresses.first_chunk()?,
-            transmitter: *addresses.last_chunk()?,
-            stream: (u16::from_le_bytes([c0, c1]) >> 12) as u8,
-            start: u16::from_le_bytes([s0, s1]) >> 4,
+        let (wire, _) = BarFrameWire::ref_from_prefix(frame).ok()?;
+        (wire.kind == KIND).then_some(Self {
+            receiver: wire.receiver,
+            transmitter: wire.transmitter,
+            stream: (wire.control.get() >> 12) as u8,
+            start: wire.start.get() >> 4,
         })
     }
 }

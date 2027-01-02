@@ -161,16 +161,16 @@ impl TxStatus {
     /// How the frame went, which was sent with `series`.
     pub fn attempts(&self, series: Series) -> [Attempts; 3] {
         let mut out = [Attempts::default(); 3];
+        let mut counts = self.counts.as_chunks::<2>().0.iter();
         let mut used = 0;
-        for n in 0..series.len() {
-            if n > 0 && series[n] == series[n - 1] {
+        for (n, &rate) in series.iter().enumerate() {
+            if n > 0 && rate == series[n - 1] {
                 continue;
             }
-            out[n] = Attempts {
-                made: self.counts[2 * used],
-                succeeded: self.counts[2 * used + 1],
-            };
-            used += 1;
+            if let Some(&[made, succeeded]) = counts.next() {
+                out[n] = Attempts { made, succeeded };
+                used += 1;
+            }
         }
         // The hardware only counts the successes of aggregates and of frames with several rates.
         if used == 1 {
@@ -302,12 +302,13 @@ impl TxFrame<'_> {
     }
 
     fn header(&self, id: FrameId, air_len: u16) -> D11AcTxh {
+        let rates = self.distinct_rates();
         // Only one station can answer.
         let ack = match is_group(self.header.receiver) {
             true => MacTxControlLow::IMMEDIATE_ACK::CLEAR,
             false => MacTxControlLow::IMMEDIATE_ACK::SET,
         };
-        let attempt_count = match self.distinct_rates().len() {
+        let attempt_count = match rates.len() {
             1 => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::SET,
             _ => MacTxControlHigh::SINGLE_ATTEMPT_COUNT::CLEAR,
         };
@@ -361,14 +362,13 @@ impl TxFrame<'_> {
             cache_info,
             ..Default::default()
         };
-        let rates = self.distinct_rates();
-        for (info, &rate) in header.rate_info.iter_mut().zip(&rates) {
+        for (i, (info, &rate)) in header.rate_info.iter_mut().zip(&rates).enumerate() {
             /// The hardware looks no further.
             const LAST_RATE: u16 = 0x0020;
             /// Announce aggregates with RTS and CTS at 24 Mbps, the last try at 12 Mbps.
             const RTS_24_MBPS: u16 = 0x0905;
             const RTS_12_MBPS: u16 = 0x0A05;
-            let is_last = Some(&rate) == rates.last();
+            let is_last = i + 1 == rates.len();
             let protection = match (aggregate, is_last) {
                 (false, _) => 0,
                 (true, false) => RTS_24_MBPS,
