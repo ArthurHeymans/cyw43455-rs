@@ -81,6 +81,9 @@ pub fn write_event(
 
     let (header, data) = out.split_at_mut_checked(EVENT_HEADER_LEN)?;
     let data_len = fill(data)?;
+    let total_len = EVENT_HEADER_LEN.checked_add(data_len)?;
+    let length = u16::try_from(total_len).ok()?;
+    let data_len_u32 = u32::try_from(data_len).ok()?;
     let mut interface_name = [0; 16];
     interface_name[..3].copy_from_slice(b"wl0");
     EventHeader {
@@ -89,7 +92,7 @@ pub fn write_event(
         source: station,
         ethertype: U16::new(ETHERTYPE_LINK_CONTROL),
         subtype: U16::new(VENDOR_SUBTYPE_LONG),
-        length: U16::new((EVENT_HEADER_LEN + data_len) as u16),
+        length: U16::new(length),
         header_version: 0,
         oui: BROADCOM_OUI,
         user_subtype: U16::new(USER_SUBTYPE_EVENT),
@@ -99,7 +102,7 @@ pub fn write_event(
         status: U32::new(event.status as u32),
         reason: U32::new(event.reason),
         auth_type: U32::ZERO,
-        data_len: U32::new(data_len as u32),
+        data_len: U32::new(data_len_u32),
         address: event.address,
         interface_name,
         interface: 0,
@@ -107,5 +110,5 @@ pub fn write_event(
     }
     .write_to(header)
     .ok()?;
-    Some(EVENT_HEADER_LEN + data_len)
+    Some(total_len)
 }

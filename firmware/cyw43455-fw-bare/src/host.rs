@@ -5,7 +5,6 @@ use crate::dma64::{
     ToHost, start_sdio_queues, stop_sdio_queues,
 };
 use crate::mmio::{SDIODEV, dmb};
-use crate::sdio::RX_STATUS_OFFSET;
 use crate::{console, halt_always, log};
 use cyw43455_fw::bcdc::{self, Command, CommandError, DataHeader};
 use cyw43455_fw::dot11::EthernetHeader;
@@ -147,12 +146,11 @@ impl HostLink {
             .reg(sdiodev::INTMASK)
             .set(sdiodev::I_RX | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
         SDIODEV
-            .reg(sdiodev::INTSTATUS)
-            .set(sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
+            .w1c_reg(sdiodev::INTSTATUS)
+            .clear(sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
         // Before anything that can fail, so that the host can read why.
         console::publish();
-        let (to_host, from_host) =
-            unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY) }?;
+        let (to_host, from_host) = unsafe { start_sdio_queues(&SEND_MEMORY, &RECEIVE_MEMORY) }?;
         SDIODEV
             .reg(sdiodev::CORECONTROL)
             .modify(sdiodev::CoreControl::F2_READY::SET);
@@ -177,10 +175,10 @@ impl HostLink {
     /// Whether the host has closed the frame channel, which it does before it stops us.
     pub fn has_left(&mut self) -> bool {
         // The interrupt status also tells if it opened and closed since we last looked.
-        let status = SDIODEV.reg(sdiodev::INTSTATUS);
+        let status = SDIODEV.w1c_reg(sdiodev::INTSTATUS);
         let changed = status.get() & sdiodev::I_F2_CHANGED;
         if changed != 0 {
-            status.set(changed);
+            status.clear(changed);
         }
         let open = is_open();
         self.opened |= open || changed != 0;
@@ -194,13 +192,13 @@ impl HostLink {
 
     /// Forgets that frames arrived. The other interrupts are acknowledged where they are handled.
     pub fn acknowledge(&mut self) {
-        SDIODEV.reg(sdiodev::INTSTATUS).set(sdiodev::I_RX);
+        SDIODEV.w1c_reg(sdiodev::INTSTATUS).clear(sdiodev::I_RX);
     }
 
     /// Handles a few frames from the host, and lets it send as many as there is `room` for.
     pub fn poll(&mut self, handler: &mut impl Handler, room: usize) {
         const FRAMES: usize = 4;
-        for n in 0..FRAMES.min(room.max(1)) {
+        for n in 0..room.clamp(1, FRAMES) {
             self.poll_once(handler, room.saturating_sub(n));
             if !self.from_host.has_more() {
                 return;
@@ -209,10 +207,10 @@ impl HostLink {
     }
 
     fn poll_once(&mut self, handler: &mut impl Handler, room: usize) {
-        let status = SDIODEV.reg(sdiodev::INTSTATUS).get();
+        let status = SDIODEV.w1c_reg(sdiodev::INTSTATUS).get();
         SDIODEV
-            .reg(sdiodev::INTSTATUS)
-            .set(status & (sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK));
+            .w1c_reg(sdiodev::INTSTATUS)
+            .clear(status & (sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK));
         if status & sdiodev::I_SMB_NAK != 0 {
             self.recover_failed_read();
         }

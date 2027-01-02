@@ -9,9 +9,6 @@ use cyw43455_fw::sdpcm::{self, Channel};
 use cyw43455_regs::sdiodev;
 use tock_registers::{Read, Write};
 
-/// Measured on live stock 7.45.265 (`rcv0.ctrl = 0x00080811` -> `RO = 8`).
-pub const RX_STATUS_OFFSET: usize = 8;
-
 #[unsafe(link_section = ".buffers")]
 static SEND_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
 #[unsafe(link_section = ".buffers")]
@@ -49,10 +46,9 @@ impl F2Echo {
         SDIODEV.reg(sdiodev::INTMASK).set(0);
         // Clear only device-owned DMA bits; preserve host mailbox bits (0xF0).
         SDIODEV
-            .reg(sdiodev::INTSTATUS)
-            .set(sdiodev::I_DEVICE_DMA_ACK);
-        let (to_host, from_host) =
-            unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY)? };
+            .w1c_reg(sdiodev::INTSTATUS)
+            .clear(sdiodev::I_DEVICE_DMA_ACK);
+        let (to_host, from_host) = unsafe { start_sdio_queues(&SEND_MEMORY, &RECEIVE_MEMORY)? };
         SDIODEV
             .reg(sdiodev::CORECONTROL)
             .modify(sdiodev::CoreControl::F2_READY::SET);
@@ -73,13 +69,13 @@ impl F2Echo {
 
     pub fn regs(&self) -> (u32, u32, u32, u32, u32, u32) {
         let cs = SDIODEV.reg(sdiodev::CORESTATUS).get();
-        let is = SDIODEV.reg(sdiodev::INTSTATUS).get();
+        let is = SDIODEV.w1c_reg(sdiodev::INTSTATUS).get();
         let ((rs0, rs1), (ts0, ts1)) = (self.from_host.statuses(), self.to_host.statuses());
         (cs, is, rs0, rs1, ts0, ts1)
     }
 
     pub fn poll(&mut self) {
-        let is = SDIODEV.reg(sdiodev::INTSTATUS).get();
+        let is = SDIODEV.w1c_reg(sdiodev::INTSTATUS).get();
         let has_err =
             (is & sdiodev::I_ERRORS) != 0 || self.to_host.has_error() || self.from_host.has_error();
         if has_err && !self.last_dma_err {
@@ -89,7 +85,7 @@ impl F2Echo {
         // Acknowledge ONLY device-owned DMA bits; never clear host mailbox bits (I_HMB_SW_MASK).
         let ack = is & sdiodev::I_DEVICE_DMA_ACK;
         if ack != 0 {
-            SDIODEV.reg(sdiodev::INTSTATUS).set(ack);
+            SDIODEV.w1c_reg(sdiodev::INTSTATUS).clear(ack);
         }
 
         let tx_seq = self.tx_seq;

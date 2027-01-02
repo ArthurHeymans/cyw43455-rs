@@ -49,6 +49,7 @@ impl dma64::Direction for D11Rx {
 
 impl dma64::RxDirection for D11Rx {
     const MARKED_STARTS: bool = true;
+    const RX_OFFSET: usize = dma64::STATUS_LEN;
 }
 
 /// A D11 TX DMA64 channel. Each one feeds its own queue of the MAC.
@@ -380,8 +381,6 @@ pub struct D11Core<S> {
     _state: PhantomData<S>,
 }
 
-/// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
-/// Prevents PHY/radio register mutations while the MAC is live.
 fn read_phy(reg: PhyReg) -> u16 {
     D11.reg(d11::PHYREGADDR).set(reg.0);
     let _ = D11.reg(d11::PHYREGADDR).get();
@@ -393,6 +392,8 @@ fn write_phy(reg: PhyReg, val: u16) {
         .set(u32::from(reg.0) | u32::from(val) << 16);
 }
 
+/// Exclusive AC-PHY & Radio 20691 handle borrowed from `D11Core<Suspended>`.
+/// Prevents PHY/radio register mutations while the MAC is live.
 pub struct Phy<'a> {
     _core: &'a mut D11Core<Suspended>,
 }
@@ -450,49 +451,28 @@ impl Phy<'_> {
 
     /// Executes stock's compact AC-PHY/Radio batch register sequencer (`0x001E_3354`).
     pub fn apply_batch(&mut self, ops: &[u16]) {
-        let mut i = 0;
-        while i < ops.len() {
-            let cmd = ops[i];
-            let op = cmd & 0xE000;
-            let reg = cmd & 0x1FFF;
+        for op in BatchOps(ops) {
             match op {
-                0x0000 if i + 2 < ops.len() => {
-                    self.mod_phy(PhyReg(reg), ops[i + 1], ops[i + 2]);
-                    i += 3;
+                BatchOp::ModPhy(reg, mask, val) => self.mod_phy(reg, mask, val),
+                BatchOp::AndPhy(reg, mask) => {
+                    let v = self.read_phy(reg);
+                    self.write_phy(reg, v & mask);
                 }
-                0x2000 if i + 1 < ops.len() => {
-                    let v = self.read_phy(PhyReg(reg));
-                    self.write_phy(PhyReg(reg), v & ops[i + 1]);
-                    i += 2;
+                BatchOp::WritePhy(reg, val) => self.write_phy(reg, val),
+                BatchOp::OrPhy(reg, bits) => {
+                    let v = self.read_phy(reg);
+                    self.write_phy(reg, v | bits);
                 }
-                0x4000 if i + 1 < ops.len() => {
-                    self.write_phy(PhyReg(reg), ops[i + 1]);
-                    i += 2;
+                BatchOp::ModRadio(reg, mask, val) => self.mod_radio(reg, mask, val),
+                BatchOp::AndRadio(reg, mask) => {
+                    let v = self.read_radio(reg);
+                    self.write_radio(reg, v & mask);
                 }
-                0x6000 if i + 1 < ops.len() => {
-                    let v = self.read_phy(PhyReg(reg));
-                    self.write_phy(PhyReg(reg), v | ops[i + 1]);
-                    i += 2;
+                BatchOp::WriteRadio(reg, val) => self.write_radio(reg, val),
+                BatchOp::OrRadio(reg, bits) => {
+                    let v = self.read_radio(reg);
+                    self.write_radio(reg, v | bits);
                 }
-                0x8000 if i + 2 < ops.len() => {
-                    self.mod_radio(RadioReg(reg), ops[i + 1], ops[i + 2]);
-                    i += 3;
-                }
-                0xA000 if i + 1 < ops.len() => {
-                    let v = self.read_radio(RadioReg(reg));
-                    self.write_radio(RadioReg(reg), v & ops[i + 1]);
-                    i += 2;
-                }
-                0xC000 if i + 1 < ops.len() => {
-                    self.write_radio(RadioReg(reg), ops[i + 1]);
-                    i += 2;
-                }
-                0xE000 if i + 1 < ops.len() => {
-                    let v = self.read_radio(RadioReg(reg));
-                    self.write_radio(RadioReg(reg), v | ops[i + 1]);
-                    i += 2;
-                }
-                _ => break,
             }
         }
     }
@@ -508,81 +488,130 @@ impl Phy<'_> {
         delay_us(us);
     }
 
-    /// Toggles `PSM_LOCK` (`0x1E2038`/`0x1E21A0` simplified for suspended MAC).
-    pub fn write_table_zero(&mut self, table_id: u16, count: u16, width_bits: u16) {
+    /// Locks the PSM (`0x1E2038`/`0x1E21A0` simplified for suspended MAC), selects an AC-PHY
+    /// indirect table (`0x001D_2D64`), runs `f`, and restores `PSM_LOCK`.
+    fn with_table<R>(&mut self, table_id: u16, offset: u16, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = self.read_phy(PhyReg(0x19E));
         self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        // AC-PHY table address/data indirect ports (0x001D_2D64 / 0x001E_3750).
         self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), 0);
-        for _ in 0..count {
-            match width_bits {
-                32 => {
-                    self.write_phy(PhyReg(0x010), 0);
-                    self.write_phy(PhyReg(0x00F), 0);
-                }
-                _ => {
-                    self.write_phy(PhyReg(0x00F), 0);
-                }
-            }
-        }
+        self.write_phy(PhyReg(0x00E), offset);
+        let result = f(self);
         self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        result
+    }
+
+    pub fn write_table_zero(&mut self, table_id: u16, count: u16, width_bits: u16) {
+        self.with_table(table_id, 0, |phy| {
+            for _ in 0..count {
+                if width_bits == 32 {
+                    phy.write_phy(PhyReg(0x010), 0);
+                }
+                phy.write_phy(PhyReg(0x00F), 0);
+            }
+        });
     }
 
     pub fn write_table_u8(&mut self, table_id: u16, offset: u16, vals: &[u8]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x00F), v as u16);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x00F), u16::from(v));
+            }
+        });
     }
 
     pub fn write_table_u16(&mut self, table_id: u16, offset: u16, vals: &[u16]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x00F), v);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x00F), v);
+            }
+        });
     }
 
     pub fn read_table_u16(&mut self, table_id: u16, offset: u16) -> u16 {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        let v = self.read_phy(PhyReg(0x00F));
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
-        v
+        self.with_table(table_id, offset, |phy| phy.read_phy(PhyReg(0x00F)))
     }
 
     pub fn write_table_u32(&mut self, table_id: u16, offset: u16, vals: &[u32]) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        for &v in vals {
-            self.write_phy(PhyReg(0x010), (v >> 16) as u16);
-            self.write_phy(PhyReg(0x00F), v as u16);
-        }
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            for &v in vals {
+                phy.write_phy(PhyReg(0x010), (v >> 16) as u16);
+                phy.write_phy(PhyReg(0x00F), v as u16);
+            }
+        });
     }
 
     /// 48-bit table entry write matching `0x001E_3750` (`0x011` then two writes to `0x3FE`).
     pub fn write_table_u48(&mut self, table_id: u16, offset: u16, w0: u16, w1: u16, w2: u16) {
-        let saved = self.read_phy(PhyReg(0x19E));
-        self.mod_phy(PhyReg(0x19E), 0x0002, 0x0002);
-        self.write_phy(PhyReg(0x00D), table_id);
-        self.write_phy(PhyReg(0x00E), offset);
-        self.write_phy(PhyReg(0x011), w0);
-        D11.reg(d11::PHYREGDATA).set(w1);
-        D11.reg(d11::PHYREGDATA).set(w2);
-        self.mod_phy(PhyReg(0x19E), 0x0002, saved & 0x0002);
+        self.with_table(table_id, offset, |phy| {
+            phy.write_phy(PhyReg(0x011), w0);
+            D11.reg(d11::PHYREGDATA).set(w1);
+            D11.reg(d11::PHYREGDATA).set(w2);
+        });
+    }
+}
+
+enum BatchOp {
+    ModPhy(PhyReg, u16, u16),
+    AndPhy(PhyReg, u16),
+    WritePhy(PhyReg, u16),
+    OrPhy(PhyReg, u16),
+    ModRadio(RadioReg, u16, u16),
+    AndRadio(RadioReg, u16),
+    WriteRadio(RadioReg, u16),
+    OrRadio(RadioReg, u16),
+}
+
+struct BatchOps<'a>(&'a [u16]);
+
+impl Iterator for BatchOps<'_> {
+    type Item = BatchOp;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&cmd, rest) = self.0.split_first()?;
+        let reg = cmd & 0x1FFF;
+        match cmd & 0xE000 {
+            0x0000 => {
+                let (&[mask, val], tail) = rest.split_first_chunk()?;
+                self.0 = tail;
+                Some(BatchOp::ModPhy(PhyReg(reg), mask, val))
+            }
+            0x2000 => {
+                let (&mask, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::AndPhy(PhyReg(reg), mask))
+            }
+            0x4000 => {
+                let (&val, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::WritePhy(PhyReg(reg), val))
+            }
+            0x6000 => {
+                let (&bits, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::OrPhy(PhyReg(reg), bits))
+            }
+            0x8000 => {
+                let (&[mask, val], tail) = rest.split_first_chunk()?;
+                self.0 = tail;
+                Some(BatchOp::ModRadio(RadioReg(reg), mask, val))
+            }
+            0xA000 => {
+                let (&mask, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::AndRadio(RadioReg(reg), mask))
+            }
+            0xC000 => {
+                let (&val, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::WriteRadio(RadioReg(reg), val))
+            }
+            0xE000 => {
+                let (&bits, tail) = rest.split_first()?;
+                self.0 = tail;
+                Some(BatchOp::OrRadio(RadioReg(reg), bits))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -785,9 +814,6 @@ impl D11Core<Clocked> {
 }
 
 impl D11Core<Loaded> {
-    /// Releases the D11 PSM matching stock `0x0004_A7AC`:
-    /// clears `macintstatus`, sets `maccontrol = IHR_EN | WAKE | INFRA | PSM_RUN`
-    /// (`0x0402_0402`), and polls `macintstatus` bit 0 (`MACSSPNDD`) up to 1 second.
     /// Releases the D11 PSM matching stock `0x0004_A7AC`, reads `M_UCODE_DBGST` before
     /// initvals overwrite it, clears AMT slots 0..63 (`0x0004_8334`), and applies the
     /// validated `InitTable` (`0x0004_881C`). Returns `(core, dbgst_pre, iv_applied)`.
@@ -795,8 +821,8 @@ impl D11Core<Loaded> {
         self,
         initvals: &InitTable<'_>,
     ) -> Result<(D11Core<Suspended>, u16, u32), D11Error> {
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
-        macintstatus.set(0xFFFF_FFFF);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
+        macintstatus.clear(0xFFFF_FFFF);
         D11.reg(d11::MACCONTROL).write(
             MacControl::IHR_EN::SET
                 + MacControl::WAKE::SET
@@ -882,18 +908,6 @@ impl D11Core<Suspended> {
         Phy { _core: self }
     }
 
-    pub fn psmdebug(&self) -> u32 {
-        D11.reg(d11::PSMDEBUG).get()
-    }
-
-    pub fn tsf_low(&self) -> u32 {
-        D11.reg(d11::TSF_TIMERLOW).get()
-    }
-
-    pub fn maccontrol(&self) -> u32 {
-        D11.reg(d11::MACCONTROL).get()
-    }
-
     pub fn phydebug(&self) -> u32 {
         D11.reg(d11::PHYDEBUG).get()
     }
@@ -951,7 +965,7 @@ impl D11Core<Suspended> {
         ifs.set(ifs.get() & 0x0FFF);
         unsafe { D11.write16(0x69C, 1) };
         // Like 0x001C_15F4, but there the queue for received frames may interrupt us as well.
-        D11.reg(d11::MACINTSTATUS).set(0x0000_4000);
+        D11.w1c_reg(d11::MACINTSTATUS).clear(0x0000_4000);
         unsafe { D11.write32(0x024, 0x0001_0000) };
         D11.reg(d11::MACINTMASK)
             .write(d11::MacIntStatus::BEACON_DUE::SET);
@@ -1104,11 +1118,11 @@ impl D11Core<Suspended> {
             + MacControl::DISCARD_PMQ::SET)
             .value
             | gmode;
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
-        macintstatus.set(0xFFFF_FFFF);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
+        macintstatus.clear(0xFFFF_FFFF);
         D11.reg(d11::MACCONTROL).set(mc);
         // Stock 0x1BFF24 explicitly clears stale MACSSPNDD (bit 0).
-        macintstatus.write(d11::MacIntStatus::MAC_SUSPENDED::SET);
+        macintstatus.clear_bits(d11::MacIntStatus::MAC_SUSPENDED::SET);
         D11Core {
             _state: PhantomData,
         }
@@ -1158,8 +1172,8 @@ impl D11Core<RxEnabled> {
 
     /// Forgets that a beacon was due.
     pub fn acknowledge(&mut self) {
-        D11.reg(d11::MACINTSTATUS)
-            .write(d11::MacIntStatus::BEACON_DUE::SET);
+        D11.w1c_reg(d11::MACINTSTATUS)
+            .clear_bits(d11::MacIntStatus::BEACON_DUE::SET);
     }
 
     /// From now on, every frame tells the access point that we sleep.
@@ -1247,20 +1261,8 @@ impl D11Core<RxEnabled> {
         write_phy(BB_CONFIG, config);
     }
 
-    pub fn psmdebug(&self) -> u32 {
-        D11.reg(d11::PSMDEBUG).get()
-    }
-
-    pub fn tsf_low(&self) -> u32 {
-        D11.reg(d11::TSF_TIMERLOW).get()
-    }
-
-    pub fn maccontrol(&self) -> u32 {
-        D11.reg(d11::MACCONTROL).get()
-    }
-
     pub fn macintstatus(&self) -> u32 {
-        D11.reg(d11::MACINTSTATUS).get()
+        D11.w1c_reg(d11::MACINTSTATUS).get()
     }
 
     /// Pops one completed frame from the TX status FIFO (`wlc_bmac_txstatus`, `0x001B_FDBC`).
@@ -1296,7 +1298,7 @@ impl D11Core<RxEnabled> {
                 + MacControl::DISCARD_PMQ::SET
                 + MacControl::PSM_RUN::SET,
         );
-        let macintstatus = D11.reg(d11::MACINTSTATUS);
+        let macintstatus = D11.w1c_reg(d11::MACINTSTATUS);
         for _ in 0..50_000 {
             if macintstatus.is_set(d11::MacIntStatus::MAC_SUSPENDED) {
                 return Ok(D11Core {
@@ -1309,8 +1311,30 @@ impl D11Core<RxEnabled> {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Suspended {}
+    impl Sealed for super::RxEnabled {}
+}
+
+/// D11 states in which the microcode is running.
+pub trait Running: sealed::Sealed {}
+impl Running for Suspended {}
+impl Running for RxEnabled {}
+
 /// These work in any state once the microcode runs.
-impl<S> D11Core<S> {
+impl<S: Running> D11Core<S> {
+    pub fn psmdebug(&self) -> u32 {
+        D11.reg(d11::PSMDEBUG).get()
+    }
+
+    pub fn tsf_low(&self) -> u32 {
+        D11.reg(d11::TSF_TIMERLOW).get()
+    }
+
+    pub fn maccontrol(&self) -> u32 {
+        D11.reg(d11::MACCONTROL).get()
+    }
     /// Makes the hardware answer frames at a rate that every station knows: 6, 12 or 24 Mbps. By
     /// default it answers at the rate of the frame, and access points miss some of that.
     pub fn answer_at_basic_rates(&mut self) {
@@ -1372,7 +1396,7 @@ impl<S> D11Core<S> {
     /// Loads a key. `peer` is who sends with the pairwise key.
     ///
     /// Layout from a snapshot of stock with a WPA2 link.
-    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) -> Result<(), D11Error> {
         /// Word that holds the word offset of the key table.
         const KEY_TABLE_POINTER: ShmOffset = ShmOffset(0x56);
         let number = match slot {
@@ -1381,14 +1405,20 @@ impl<S> D11Core<S> {
         };
         let table = 2 * u32::from(ObjMem::read_shm16(KEY_TABLE_POINTER));
         let entry = table + 16 * u32::from(number);
-        for (offset, word) in (entry..).step_by(2).zip(key.as_chunks().0) {
-            self.write_shm16_checked(offset, u16::from_le_bytes(*word));
+        let key_index_off = ShmOffset::try_from(Self::KEY_INDEX + 2 * u32::from(number))?;
+        let mut offsets = [ShmOffset(0); 8];
+        for (dst, offset) in offsets.iter_mut().zip((entry..).step_by(2)) {
+            *dst = ShmOffset::try_from(offset)?;
+        }
+        for (offset, word) in offsets.into_iter().zip(key.as_chunks().0) {
+            ObjMem::write_shm16(offset, u16::from_le_bytes(*word));
         }
         let index = u16::from(number) << 4 | u16::from(CIPHER_AES);
-        self.write_shm16_checked(Self::KEY_INDEX + 2 * u32::from(number), index);
+        ObjMem::write_shm16(key_index_off, index);
         if slot == Slot::Pairwise {
             self.set_key_peer(peer, true);
         }
+        Ok(())
     }
 
     /// Stops using a key for received frames.
@@ -1437,8 +1467,52 @@ impl<S> D11Core<S> {
     }
 }
 
+fn read_tpl_offset() -> u32 {
+    // Template RAM base from ChipCommon PMU chipctl reg 4 bits[25:16] << 8
+    // (ccrev 51 takes `FUN_0001_3210` in Ghidra `0x0021_F0E4`, mask 0x03FF_0000).
+    CHIPCOMMON
+        .reg(chipcommon::CHIPCTL_ADDR)
+        .set(chipcommon::PMU_CHIPCTL_TPL_REG);
+    let chipctl4 = LocalRegisterCopy::<u32, chipcommon::ChipCtlTpl::Register>::new(
+        CHIPCOMMON.reg(chipcommon::CHIPCTL_DATA).get(),
+    );
+    chipctl4.read(chipcommon::ChipCtlTpl::TPL_BASE) << 8
+}
+
+/// Brings up the D11 MAC core, loads staged `ucode`/`templateram`, starts PSM, applies
+/// initvals, and configures FIFOs. Does not run selftest SHM/AMT/poison passes or publish
+/// a telemetry report.
+///
+/// # Safety
+/// Must be called only once.
+pub unsafe fn bring_up() -> Result<Option<D11Core<Suspended>>, D11Error> {
+    let core_rst = unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) }?;
+    let core_clk = core_rst.enable_clocks()?;
+    let tpl_offset = read_tpl_offset();
+    let img = match take_staged_image(tpl_offset) {
+        Ok(img) => img,
+        Err(D11Error::NoStage) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let w0_wrote = img.ucode[0].get();
+    let (loaded, w0_read, mismatches, _) = core_clk.load_ucode_and_verify(&img, tpl_offset);
+    if mismatches != 0 || w0_read != w0_wrote {
+        return Err(D11Error::UcodeMismatch);
+    }
+    let (mut suspended, _, _) = loaded.start_psm(&img.initvals)?;
+    suspended.configure_fifos()?;
+    Ok(Some(suspended))
+}
+
 fn publish_report(rep: &D11Report) {
     unsafe { report::publish(D11_REPORT_ADDR, rep, D11_REPORT_MAGIC) };
+}
+
+fn fail_report(rep: &mut D11Report, state: u32, err: D11Error) -> D11Error {
+    rep.state = U32::new(state);
+    rep.err_code = U32::new(err as u32);
+    publish_report(rep);
+    err
 }
 
 /// Runs Milestone 3/4b D11 bring-up, SHM/AMT self-tests, poisons ucode RAM, loads &
@@ -1454,25 +1528,11 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         ..D11Report::default()
     };
 
-    let core_rst = match unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) } {
-        Ok(c) => c,
-        Err(e) => {
-            rep.state = U32::new(0xE001);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
-
-    let mut core_clk = match core_rst.enable_clocks() {
-        Ok(c) => c,
-        Err(e) => {
-            rep.state = U32::new(0xE002);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
+    let core_rst = unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) }
+        .map_err(|e| fail_report(&mut rep, 0xE001, e))?;
+    let mut core_clk = core_rst
+        .enable_clocks()
+        .map_err(|e| fail_report(&mut rep, 0xE002, e))?;
 
     rep.clk_ctl_st = U32::new(D11.reg(d11::CLK_CTL_ST).get());
     rep.machwcap = U32::new(D11.reg(d11::MACHWCAP).get());
@@ -1499,40 +1559,22 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         rep.amt_test_ok = U32::new(u32::from(rb_lo == mac_lo && rb_hi == mac_hi_attr));
     }
 
-    // Template RAM base from ChipCommon PMU chipctl reg 4 bits[25:16] << 8
-    // (ccrev 51 takes `FUN_0001_3210` in Ghidra `0x0021_F0E4`, mask 0x03FF_0000).
-    CHIPCOMMON
-        .reg(chipcommon::CHIPCTL_ADDR)
-        .set(chipcommon::PMU_CHIPCTL_TPL_REG);
-    let chipctl4 = LocalRegisterCopy::<u32, chipcommon::ChipCtlTpl::Register>::new(
-        CHIPCOMMON.reg(chipcommon::CHIPCTL_DATA).get(),
-    );
-    let tpl_offset = chipctl4.read(chipcommon::ChipCtlTpl::TPL_BASE) << 8;
+    let tpl_offset = read_tpl_offset();
     rep.tpl_offset = U32::new(tpl_offset);
 
     let img = match take_staged_image(tpl_offset) {
         Ok(i) => i,
         Err(D11Error::NoStage) => {
-            rep.state = U32::new(1);
-            rep.err_code = U32::new(D11Error::NoStage as u32);
-            publish_report(&rep);
+            let _ = fail_report(&mut rep, 1, D11Error::NoStage);
             return Ok(None);
         }
-        Err(e) => {
-            rep.state = U32::new(0xE004);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
+        Err(e) => return Err(fail_report(&mut rep, 0xE004, e)),
     };
 
     let poison_ok = core_clk.poison_and_verify_ucode(img.ucode.len());
     rep.poison_ok = U32::new(u32::from(poison_ok));
     if !poison_ok {
-        rep.state = U32::new(0xE007);
-        rep.err_code = U32::new(D11Error::PoisonFailed as u32);
-        publish_report(&rep);
-        return Err(D11Error::PoisonFailed);
+        return Err(fail_report(&mut rep, 0xE007, D11Error::PoisonFailed));
     }
 
     let w0_wrote = img.ucode[0].get();
@@ -1545,29 +1587,17 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     rep.ucode_first_bad_idx = U32::new(first_bad);
     rep.tpl_bytes = U32::new((img.tpl.len() * 4) as u32);
     if mismatches != 0 || w0_read != w0_wrote {
-        rep.state = U32::new(0xE008);
-        rep.err_code = U32::new(D11Error::UcodeMismatch as u32);
-        publish_report(&rep);
-        return Err(D11Error::UcodeMismatch);
+        return Err(fail_report(&mut rep, 0xE008, D11Error::UcodeMismatch));
     }
 
-    let (mut suspended, dbgst_pre, applied) = match loaded.start_psm(&img.initvals) {
-        Ok(r) => r,
-        Err(e) => {
-            rep.state = U32::new(0xE005);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
+    let (mut suspended, dbgst_pre, applied) = loaded
+        .start_psm(&img.initvals)
+        .map_err(|e| fail_report(&mut rep, 0xE005, e))?;
 
     // Stock does this right after the init table, before anything can use a FIFO.
-    if let Err(e) = suspended.configure_fifos() {
-        rep.state = U32::new(0xE009);
-        rep.err_code = U32::new(e as u32);
-        publish_report(&rep);
-        return Err(e);
-    }
+    suspended
+        .configure_fifos()
+        .map_err(|e| fail_report(&mut rep, 0xE009, e))?;
 
     rep.initvals_applied = U32::new(applied);
     rep.ucode_dbgst = U32::new(dbgst_pre as u32);

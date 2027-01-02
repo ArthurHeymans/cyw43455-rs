@@ -17,7 +17,6 @@ pub mod scan;
 pub mod sdpcm;
 pub mod spectrum;
 pub mod station;
-pub mod symbols;
 pub mod telemetry;
 pub mod tx;
 
@@ -63,23 +62,9 @@ pub struct MemoryMap {
     /// D11 register init table (`InitVal` records, without the end marker).
     pub initvals_start: RamAddr,
     pub initvals_size: u32,
-    pub hndrte_reclaim_0_start: RamAddr,
-    pub hndrte_reclaim_0_end: RamAddr,
-    /// Conflict-free region placed past the stock firmware tail (requires
-    /// bumping `symbols::HEAP_START_LITERAL` to `patch_start + patch_size`).
-    pub patch_base: RamAddr,
-    pub patch_size: u32,
 }
 
 impl MemoryMap {
-    pub const fn patch_start(&self) -> RamAddr {
-        self.patch_base
-    }
-
-    pub const fn heap_start_after_patch(&self) -> RamAddr {
-        RamAddr(self.patch_base.0 + self.patch_size)
-    }
-
     pub const fn ram_offset(&self, addr: RamAddr) -> Option<usize> {
         if addr.0 >= self.ram_start.0 {
             let off = addr.0 - self.ram_start.0;
@@ -118,10 +103,6 @@ pub const BCM43455C0_7_45_265: MemoryMap = MemoryMap {
     template_ram_size: 0x0008E0,
     initvals_start: RamAddr(0x1F3D8C),
     initvals_size: 0x0014F8,
-    hndrte_reclaim_0_start: RamAddr(0x21F060),
-    hndrte_reclaim_0_end: RamAddr(0x22CAD4),
-    patch_base: RamAddr(0x22D000),
-    patch_size: 0x004000,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,24 +293,22 @@ impl<'a> FirmwareImage<'a> {
         })
     }
 
-    /// Extracts the trailing firmware identification string if present.
-    pub fn version_banner(&self) -> Option<&'a str> {
-        let marker = b"43455c0-roml/";
-        let tail = self.data.get(self.data.len().saturating_sub(512)..)?;
+    fn tail_cstr(&self, window: usize, marker: &[u8]) -> Option<&'a str> {
+        let tail = self.data.get(self.data.len().saturating_sub(window)..)?;
         let start = tail.windows(marker.len()).position(|w| w == marker)?;
         let rest = &tail[start..];
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         core::str::from_utf8(&rest[..end]).ok()
     }
 
+    /// Extracts the trailing firmware identification string if present.
+    pub fn version_banner(&self) -> Option<&'a str> {
+        self.tail_cstr(512, b"43455c0-roml/")
+    }
+
     /// Extracts the trailing `DVID ...` string if present.
     pub fn dvid(&self) -> Option<&'a str> {
-        let marker = b"DVID ";
-        let tail = self.data.get(self.data.len().saturating_sub(64)..)?;
-        let start = tail.windows(marker.len()).position(|w| w == marker)?;
-        let rest = &tail[start..];
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        core::str::from_utf8(&rest[..end]).ok()
+        self.tail_cstr(64, b"DVID ")
     }
 }
 
@@ -354,12 +333,14 @@ impl StagedImage<'_> {
         if out.len() < self.total {
             return Err(Error::OutOfBounds);
         }
-        out[..self.program.len()].copy_from_slice(self.program);
-        out[self.program.len()..self.stage].fill(0);
-        let mut cursor = self.stage;
+        let (head, mut tail) = out.split_at_mut(self.stage);
+        let (program, padding) = head.split_at_mut(self.program.len());
+        program.copy_from_slice(self.program);
+        padding.fill(0);
         for chunk in core::iter::once(self.header.as_bytes()).chain(self.parts) {
-            out[cursor..cursor + chunk.len()].copy_from_slice(chunk);
-            cursor += chunk.len();
+            let (dst, rest) = tail.split_at_mut(chunk.len());
+            dst.copy_from_slice(chunk);
+            tail = rest;
         }
         Ok(self.total)
     }

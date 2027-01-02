@@ -63,11 +63,6 @@ fn run(cmd: Command, map: &MemoryMap) -> Result<()> {
                 map.ram_size,
                 fw_bytes.len()
             );
-            println!(
-                "patch window:  {:?}..+{:#x}",
-                map.patch_start(),
-                map.patch_size
-            );
             println!("flash patches: {} entries", fps.len());
             for (i, fp) in fps.iter().take(5).enumerate() {
                 println!(

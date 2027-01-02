@@ -6,7 +6,8 @@
  * - Initial main stack grows down from 0x0025E000 (well clear of telemetry at 0x0025F000).
  * - Dedicated exception stack grows down from 0x0025EF00.
  * - SRAM ends at 0x00244000, where the host stages the microcode. Once that is in the MAC, its
- *   memory is free for buffers that are first used after that. The stack keeps 20 KiB.
+ *   memory is free for buffers that are first used after that. The stack keeps 19 KiB above a
+ *   1 KiB MPU guard at 0x00259000.
  */
 MEMORY
 {

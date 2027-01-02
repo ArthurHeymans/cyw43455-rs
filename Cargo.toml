@@ -6,9 +6,6 @@ members = [
     "crates/cyw43455-tool",
     "xtask",
 ]
-exclude = [
-    "firmware/cyw43455-fw-stub",
-]
 
 [workspace.package]
 version = "0.3.0"

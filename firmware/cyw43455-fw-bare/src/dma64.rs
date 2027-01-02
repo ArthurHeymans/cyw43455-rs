@@ -1,11 +1,11 @@
 //! Broadcom DMA64 descriptor ring and typestate channel driver for SDIO core rev 21.
 
+use crate::TakeOnce;
 use crate::mmio::{MmioWindow, SDIODEV, dmb, shared_read, shared_write};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::sdpcm::{RX_HW_HDR_LEN, RXF_ERR_MASK};
 use cyw43455_regs::{
     D64DescCtrl1, D64DescCtrl2, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, dma64, sdiodev,
@@ -49,6 +49,8 @@ pub trait TxDirection: Direction {}
 pub trait RxDirection: Direction {
     /// Whether each frame starts at a descriptor marked for that, as in a [`FrameRing`].
     const MARKED_STARTS: bool;
+    /// Bytes of status header written in front of each received frame (7-bit `D64RxCtrl::RO`).
+    const RX_OFFSET: usize;
 }
 
 pub struct Tx;
@@ -57,6 +59,7 @@ pub struct Rx;
 impl TxDirection for Tx {}
 impl RxDirection for Rx {
     const MARKED_STARTS: bool = false;
+    const RX_OFFSET: usize = RX_HW_HDR_LEN;
 }
 
 impl Direction for Tx {
@@ -229,11 +232,11 @@ impl<D: RxDirection> Channel<D, Disabled> {
     ///
     /// # Safety
     /// `ring_addr` must point to a populated RX descriptor ring of `RING_LEN` entries.
-    pub unsafe fn enable_rx(
-        self,
-        ring_addr: u32,
-        rx_offset: usize,
-    ) -> Result<Channel<D, Enabled>, DmaError> {
+    pub unsafe fn enable_rx(self, ring_addr: u32) -> Result<Channel<D, Enabled>, DmaError> {
+        const {
+            assert!(D::RX_OFFSET < (1 << 7));
+            assert!(D::RX_OFFSET <= BUF_SIZE);
+        }
         let win = D::window();
         unsafe {
             win.dma_reg(dma64::ADDRLOW).set(ring_addr);
@@ -250,7 +253,7 @@ impl<D: RxDirection> Channel<D, Disabled> {
                 D64RxCtrl::RE::SET
                     + starts
                     + D64RxCtrl::PD::SET
-                    + D64RxCtrl::RO.val(rx_offset as u32)
+                    + D64RxCtrl::RO.val(D::RX_OFFSET as u32)
                     + burst,
             );
         }
@@ -265,7 +268,7 @@ impl<D: RxDirection> Channel<D, Disabled> {
 impl<D: Direction> Channel<D, Enabled> {
     #[inline]
     pub fn control(&self) -> u32 {
-        D::window().reg(dma64::CONTROL_RAW).get()
+        D::window().dma_reg(dma64::CONTROL_RAW).get()
     }
 
     #[inline]
@@ -340,6 +343,10 @@ impl<const N: usize> Ring<N> {
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
     pub unsafe fn new(memory: &'static RingMemory<N>) -> Self {
+        const {
+            assert!(N > 1);
+            assert!(size_of::<[Dma64Desc; N]>() < 4096);
+        }
         let layout = memory.0.get().cast::<RingLayout<N>>();
         let ring = Self {
             desc_base: unsafe { &raw const (*layout).descriptors } as usize,
@@ -430,25 +437,46 @@ impl<const N: usize> Ring<N> {
     /// Posts a single-descriptor TX frame (`SOF | EOF | IOC | [EOT]`, `len` bytes),
     /// matching stock `dma_txfast` (`0x0019_D9C0`: `0xE000_0000`).
     pub fn post_tx_desc(&mut self, idx: usize, len: usize) {
-        self.post_tx_part(idx, 0, len, true, true);
+        self.post_tx_part(idx, 0, len, TxPart::Whole);
     }
 
     /// Posts part of a TX frame: `len` bytes of the buffer from `offset`.
-    pub fn post_tx_part(&mut self, idx: usize, offset: usize, len: usize, first: bool, last: bool) {
+    pub fn post_tx_part(&mut self, idx: usize, offset: usize, len: usize, part: TxPart) {
         assert!(offset + len <= BUF_SIZE);
-        let mut ctrl1 = 0;
-        if first {
-            ctrl1 |= D64DescCtrl1::SOF::SET.value;
-        }
-        if last {
-            ctrl1 |= (D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value;
-        }
+        let mut ctrl1 = match part {
+            TxPart::Whole => {
+                (D64DescCtrl1::SOF::SET + D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value
+            }
+            TxPart::First => D64DescCtrl1::SOF::SET.value,
+            TxPart::Middle => 0,
+            TxPart::Last => (D64DescCtrl1::EOF::SET + D64DescCtrl1::IOC::SET).value,
+        };
         if idx % N == N - 1 {
             ctrl1 |= D64DescCtrl1::EOT::SET.value;
         }
         let ctrl2 = len as u32 & D64DescCtrl2::BC.mask;
         let address = (self.buf_addr(idx) + offset) as u32;
         unsafe { self.write_desc(idx, ctrl1, ctrl2, address) };
+    }
+}
+
+/// Which position a descriptor occupies within a TX frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxPart {
+    Whole,
+    First,
+    Middle,
+    Last,
+}
+
+impl TxPart {
+    const fn from_bounds(first: bool, last: bool) -> Self {
+        match (first, last) {
+            (true, true) => Self::Whole,
+            (true, false) => Self::First,
+            (false, false) => Self::Middle,
+            (false, true) => Self::Last,
+        }
     }
 }
 
@@ -508,6 +536,10 @@ impl<const N: usize> FrameRing<N> {
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
     pub unsafe fn new(memory: &'static FrameRingMemory<N>) -> Self {
+        const {
+            assert!(N > 1);
+            assert!(size_of::<[[Dma64Desc; PIECES.len()]; N]>() < 4096);
+        }
         // So that the buffers are initialized before anyone borrows them.
         unsafe { ptr::write_bytes(memory.0.get(), 0, 1) };
         let mut ring = Self(memory.0.get().cast());
@@ -603,21 +635,12 @@ pub const BUNDLE_HEADROOM: usize = 12;
 /// `brcmfmac` on a Pi 5 asks for parts that are multiples of this.
 const BUNDLE_ALIGN: usize = 8;
 
-struct JoinedMemory(UnsafeCell<[u8; BUF_SIZE]>);
-// Only `take_joined` hands out the buffer, once.
-unsafe impl Sync for JoinedMemory {}
-
-static JOINED: JoinedMemory = JoinedMemory(UnsafeCell::new([0; BUF_SIZE]));
+static JOINED: TakeOnce<[u8; BUF_SIZE]> = TakeOnce::new();
 
 fn take_joined() -> &'static mut [u8; BUF_SIZE] {
-    static TAKEN: AtomicBool = AtomicBool::new(false);
-    // One core, and nothing here runs from an interrupt.
-    assert!(
-        !TAKEN.load(Ordering::Relaxed),
-        "start_sdio_queues called more than once"
-    );
-    TAKEN.store(true, Ordering::Relaxed);
-    unsafe { &mut *JOINED.0.get() }
+    JOINED
+        .take_zeroed()
+        .expect("start_sdio_queues called more than once")
 }
 
 /// Writes the headers of a bundle.
@@ -646,20 +669,17 @@ pub struct FromHost {
     ring: Ring<RING_LEN>,
     /// The oldest buffer.
     first: usize,
-    /// Bytes of status in front of each frame.
-    offset: usize,
     arrived: Option<Arrived>,
     /// For a part of a frame that continues in the first buffer of the ring.
     joined: &'static mut [u8; BUF_SIZE],
     retries: u32,
 }
 
-/// Starts both queues. `offset` is the length of the status in front of each received frame.
+/// Starts both queues.
 ///
 /// # Safety
 /// Must only be called once (exclusive ownership of `XMT0`, `RCV0` and the memory).
 pub unsafe fn start_sdio_queues<const N: usize>(
-    offset: usize,
     to_memory: &'static RingMemory<N>,
     from_memory: &'static RingMemory<RING_LEN>,
 ) -> Result<(ToHost<N>, FromHost), DmaError> {
@@ -673,7 +693,7 @@ pub unsafe fn start_sdio_queues<const N: usize>(
     for i in 0..RING_LEN {
         from_ring.post_rx_desc(i);
     }
-    let from_channel = unsafe { from_channel.enable_rx(from_ring.address(), offset)? };
+    let from_channel = unsafe { from_channel.enable_rx(from_ring.address())? };
     // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
     unsafe { from_channel.write_ptr(from_ring.ptr_offset(RING_LEN - 1)) };
     let to_channel = unsafe { to_channel.enable_tx(to_ring.address())? };
@@ -688,7 +708,6 @@ pub unsafe fn start_sdio_queues<const N: usize>(
             channel: from_channel,
             ring: from_ring,
             first: 0,
-            offset,
             arrived: None,
             joined,
             retries: 0,
@@ -800,7 +819,7 @@ impl<const N: usize> ToHost<N> {
                 let len = usize::from(self.bundle[0]);
                 headers.frame(&mut self.free_buffer(list)[BUNDLE_HEADROOM..][..len]);
                 self.ring
-                    .post_tx_part(list, BUNDLE_HEADROOM, len, true, true);
+                    .post_tx_part(list, BUNDLE_HEADROOM, len, TxPart::Whole);
                 self.next = (list + 1) % N;
             }
             _ => {
@@ -825,8 +844,12 @@ impl<const N: usize> ToHost<N> {
                     } else {
                         BUNDLE_HEADROOM
                     };
-                    self.ring
-                        .post_tx_part(index, offset, padded.into(), n == 0, n == count - 1);
+                    self.ring.post_tx_part(
+                        index,
+                        offset,
+                        padded.into(),
+                        TxPart::from_bounds(n == 0, n == count - 1),
+                    );
                 }
                 self.next = (list + 1 + count) % N;
             }
@@ -886,8 +909,12 @@ impl<const N: usize> ToHost<N> {
             if starts(descriptor) {
                 patch(&mut self.free_buffer(n)[offset..][..len]);
             }
-            self.ring
-                .post_tx_part(n, offset, len, starts(descriptor), ends(descriptor));
+            self.ring.post_tx_part(
+                n,
+                offset,
+                len,
+                TxPart::from_bounds(starts(descriptor), ends(descriptor)),
+            );
         }
         self.next = count;
         unsafe { self.channel.write_ptr(self.ring.ptr_offset(count)) };
@@ -908,7 +935,7 @@ impl FromHost {
     fn post(&mut self, idx: usize) {
         let buf = self.ring.buf_addr(idx) as *mut u8;
         unsafe {
-            ptr::write_bytes(buf, 0, self.offset.max(RX_HW_HDR_LEN));
+            ptr::write_bytes(buf, 0, RX_HW_HDR_LEN);
         }
         self.ring.post_rx_desc(idx);
         self.first = (idx + 1) % RING_LEN;
@@ -956,8 +983,8 @@ impl FromHost {
         }
         self.retries = 0;
         let arrived = Arrived {
-            len: self.offset + len,
-            used: self.offset,
+            len: RX_HW_HDR_LEN + len,
+            used: RX_HW_HDR_LEN,
         };
         if arrived.buffers() > filled {
             return Ok(None);

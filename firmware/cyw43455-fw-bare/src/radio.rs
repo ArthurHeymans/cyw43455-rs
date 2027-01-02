@@ -10,9 +10,6 @@ use crate::log;
 use crate::phy::{self, PhyError};
 use crate::pmu;
 use crate::predistortion;
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43455_fw::dot11::MacAddr;
 use cyw43455_fw::keys::Slot;
 use cyw43455_fw::power_save::Schedule;
@@ -56,13 +53,7 @@ struct Queues {
 }
 
 /// Too large for the stack, where each change of the channel would move them.
-struct QueuesPlace(UnsafeCell<MaybeUninit<Queues>>);
-
-// Guarded by `QUEUES_TAKEN` so `Radio::start` hands it out at most once.
-unsafe impl Sync for QueuesPlace {}
-
-static QUEUES: QueuesPlace = QueuesPlace(UnsafeCell::new(MaybeUninit::uninit()));
-static QUEUES_TAKEN: AtomicBool = AtomicBool::new(false);
+static QUEUES: crate::TakeOnce<Queues> = crate::TakeOnce::new();
 
 pub struct Radio {
     core: D11Core<RxEnabled>,
@@ -90,23 +81,18 @@ impl Radio {
         spectrum: Spectrum,
         addresses: Addresses,
     ) -> Result<Self, PhyError> {
-        // One core, and nothing here runs from an interrupt. Plain load/store avoids
-        // `ldrexb`/`strexb` on Shareable RAM (matching `reorder::take_sessions` and `dma64::take_joined`).
-        assert!(
-            !QUEUES_TAKEN.load(Ordering::Relaxed),
-            "Radio::start called more than once"
-        );
-        QUEUES_TAKEN.store(true, Ordering::Relaxed);
+        assert!(!QUEUES.is_claimed(), "Radio::start called more than once");
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         let data = unsafe { TxQueue::start(&DATA_MEMORY) }.map_err(|_| PhyError::DmaError)?;
         Self::prepare(&mut core, spectrum, addresses)?;
-        // Checked above: `QUEUES` is only handed out once.
-        let place = unsafe { &mut *QUEUES.0.get() };
+        let queues = QUEUES
+            .take_with(Queues { rx, urgent, data })
+            .expect("Radio::start called more than once");
         Ok(Self {
             core: core.enable_rx(),
-            queues: place.write(Queues { rx, urgent, data }),
+            queues,
             spectrum,
             listening: Listening::Normal,
             corrected: None,
@@ -226,20 +212,28 @@ impl Radio {
         true
     }
 
-    /// Loads a key into the hardware.
-    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
+    /// Loads a key into the hardware. Returns `false` if the radio could not wake or the key
+    /// table offset in SHM was out of range.
+    #[must_use]
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) -> bool {
         if !self.wake() {
-            return;
+            return false;
         }
-        self.core.set_key(slot, peer, key);
+        if self.core.set_key(slot, peer, key).is_err() {
+            log!("radio: key table offset out of range");
+            return false;
+        }
+        true
     }
 
-    /// Stops using a key for received frames.
-    pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) {
+    /// Stops using a key for received frames. Returns `false` if the radio could not wake.
+    #[must_use]
+    pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) -> bool {
         if !self.wake() {
-            return;
+            return false;
         }
         self.core.remove_key(slot, peer);
+        true
     }
 
     /// Changes whose frames to receive, on the channel we are on.

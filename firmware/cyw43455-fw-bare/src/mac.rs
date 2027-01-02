@@ -536,7 +536,7 @@ impl Mac {
             Request::ChangeKey(key) => {
                 log!("station: {key:?}");
                 match self.link {
-                    Some(_) => self.change_key(&key),
+                    Some(_) => self.change_key(&key)?,
                     // The host also cleans up after a link that is gone.
                     None if matches!(key, KeyCommand::Remove(_)) => {}
                     None => return Err(CommandError::NotAssociated),
@@ -645,15 +645,12 @@ impl Mac {
                     let Some(radio) = &mut self.radio else {
                         continue;
                     };
-                    let sent = radio.send_urgent(&TxFrame {
-                        header: frame.header,
-                        fourth: None,
-                        body: &[&frame.body],
-                        rates: [frame.rate; 3],
-                        spectrum: radio.spectrum(),
-                        sealed: false,
-                        qos: None,
-                    });
+                    let sent = radio.send_urgent(&TxFrame::plain(
+                        frame.header,
+                        &[&frame.body],
+                        frame.rate,
+                        radio.spectrum(),
+                    ));
                     log!("station: send {:#04x}: {sent:?}", frame.header.kind);
                 }
                 Action::Report(report) => {
@@ -674,7 +671,7 @@ impl Mac {
         }
     }
 
-    fn change_key(&mut self, command: &KeyCommand) {
+    fn change_key(&mut self, command: &KeyCommand) -> Result<(), CommandError> {
         if matches!(command, KeyCommand::Install { .. }) {
             // What is in the queue needs the old key, such as our answer in the key exchange.
             if let Some(scan) = &mut self.scan
@@ -686,14 +683,17 @@ impl Mac {
             self.finish_sending();
         }
         let (Some(link), Some(radio)) = (&mut self.link, &mut self.radio) else {
-            return;
+            return Err(CommandError::Failed);
         };
-        let replaces = link.port.apply(command);
         let bssid = link.ap.bssid;
-        match command {
+        let ok = match command {
             KeyCommand::Install { slot, key, .. } => radio.set_key(*slot, bssid, key),
             KeyCommand::Remove(slot) => radio.remove_key(*slot, bssid),
+        };
+        if !ok {
+            return Err(CommandError::Failed);
         }
+        let replaces = link.port.apply(command);
         if replaces {
             let is_pairwise = matches!(
                 command,
@@ -709,6 +709,7 @@ impl Mac {
             // Stops the receiver and drops what came in with the old key.
             self.tune(self.station.spectrum());
         }
+        Ok(())
     }
 
     /// Stops passing data. What waits for our return to the access point is not sent any more.
@@ -719,7 +720,7 @@ impl Mac {
             // Or repeated frames of this link would pass as part of the next one.
             if let Some(radio) = &mut self.radio {
                 for slot in Slot::ALL {
-                    radio.remove_key(slot, link.ap.bssid);
+                    let _ = radio.remove_key(slot, link.ap.bssid);
                 }
             }
         }
@@ -784,15 +785,12 @@ impl Mac {
         for (unnamed, asked) in &mut scan.unnamed {
             while let Some(ssid) = scan.ssids.get(*asked) {
                 let question = unnamed.question(station, ssid);
-                let sent = radio.send_away(&TxFrame {
-                    header: question.header,
-                    fourth: None,
-                    body: &[&question.body],
-                    rates: [question.rate; 3],
-                    spectrum: radio.spectrum(),
-                    sealed: false,
-                    qos: None,
-                });
+                let sent = radio.send_away(&TxFrame::plain(
+                    question.header,
+                    &[&question.body],
+                    question.rate,
+                    radio.spectrum(),
+                ));
                 if sent.is_err() {
                     // The queue is full. We go on in the next round.
                     return;
@@ -976,15 +974,12 @@ impl Mac {
         let Some(step) = link.power.poll(allowed, self.idle_time, self.now) else {
             return;
         };
-        let frame = TxFrame {
-            header: Header::empty(self.station.address(), link.ap.bssid),
-            fourth: None,
-            body: &[],
-            rates: [link.ap.rates.basic; 3],
-            spectrum: link.ap.spectrum,
-            sealed: false,
-            qos: None,
-        };
+        let frame = TxFrame::plain(
+            Header::empty(self.station.address(), link.ap.bssid),
+            &[],
+            link.ap.rates.basic,
+            link.ap.spectrum,
+        );
         match step {
             // Frames in the queue would say something else.
             Step::Announce if !radio.is_idle() => {}
@@ -1009,15 +1004,12 @@ impl Mac {
             return;
         };
         let station = self.station.address();
-        let sent = radio.send_urgent(&TxFrame {
-            header: Header::management(Kind::Action, station, link.ap.bssid),
-            fourth: None,
-            body: &[&frame.body()],
-            rates: [link.ap.rates.basic; 3],
-            spectrum: link.ap.spectrum,
-            sealed: false,
-            qos: None,
-        });
+        let sent = radio.send_urgent(&TxFrame::plain(
+            Header::management(Kind::Action, station, link.ap.bssid),
+            &[&frame.body()],
+            link.ap.rates.basic,
+            link.ap.spectrum,
+        ));
         log!("station: send {frame:?}: {sent:?}");
     }
 
