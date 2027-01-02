@@ -1479,8 +1479,52 @@ impl<S: Running> D11Core<S> {
     }
 }
 
+fn read_tpl_offset() -> u32 {
+    // Template RAM base from ChipCommon PMU chipctl reg 4 bits[25:16] << 8
+    // (ccrev 51 takes `FUN_0001_3210` in Ghidra `0x0021_F0E4`, mask 0x03FF_0000).
+    CHIPCOMMON
+        .reg(chipcommon::CHIPCTL_ADDR)
+        .set(chipcommon::PMU_CHIPCTL_TPL_REG);
+    let chipctl4 = LocalRegisterCopy::<u32, chipcommon::ChipCtlTpl::Register>::new(
+        CHIPCOMMON.reg(chipcommon::CHIPCTL_DATA).get(),
+    );
+    chipctl4.read(chipcommon::ChipCtlTpl::TPL_BASE) << 8
+}
+
+/// Brings up the D11 MAC core, loads staged `ucode`/`templateram`, starts PSM, applies
+/// initvals, and configures FIFOs. Does not run selftest SHM/AMT/poison passes or publish
+/// a telemetry report.
+///
+/// # Safety
+/// Must be called only once.
+pub unsafe fn bring_up() -> Result<Option<D11Core<Suspended>>, D11Error> {
+    let core_rst = unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) }?;
+    let core_clk = core_rst.enable_clocks()?;
+    let tpl_offset = read_tpl_offset();
+    let img = match take_staged_image(tpl_offset) {
+        Ok(img) => img,
+        Err(D11Error::NoStage) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let w0_wrote = img.ucode[0].get();
+    let (loaded, w0_read, mismatches, _) = core_clk.load_ucode_and_verify(&img, tpl_offset);
+    if mismatches != 0 || w0_read != w0_wrote {
+        return Err(D11Error::UcodeMismatch);
+    }
+    let (mut suspended, _, _) = loaded.start_psm(&img.initvals)?;
+    suspended.configure_fifos()?;
+    Ok(Some(suspended))
+}
+
 fn publish_report(rep: &D11Report) {
     unsafe { report::publish(D11_REPORT_ADDR, rep, D11_REPORT_MAGIC) };
+}
+
+fn fail_report(rep: &mut D11Report, state: u32, err: D11Error) -> D11Error {
+    rep.state = U32::new(state);
+    rep.err_code = U32::new(err as u32);
+    publish_report(rep);
+    err
 }
 
 /// Runs Milestone 3/4b D11 bring-up, SHM/AMT self-tests, poisons ucode RAM, loads &
@@ -1496,25 +1540,11 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         ..D11Report::default()
     };
 
-    let core_rst = match unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) } {
-        Ok(c) => c,
-        Err(e) => {
-            rep.state = U32::new(0xE001);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
-
-    let mut core_clk = match core_rst.enable_clocks() {
-        Ok(c) => c,
-        Err(e) => {
-            rep.state = U32::new(0xE002);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
+    let core_rst = unsafe { reset_d11(d11::IOCTL_PHYCLOCKEN | d11::IOCTL_GMODE) }
+        .map_err(|e| fail_report(&mut rep, 0xE001, e))?;
+    let mut core_clk = core_rst
+        .enable_clocks()
+        .map_err(|e| fail_report(&mut rep, 0xE002, e))?;
 
     rep.clk_ctl_st = U32::new(D11.reg(d11::CLK_CTL_ST).get());
     rep.machwcap = U32::new(D11.reg(d11::MACHWCAP).get());
@@ -1541,40 +1571,22 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
         rep.amt_test_ok = U32::new(u32::from(rb_lo == mac_lo && rb_hi == mac_hi_attr));
     }
 
-    // Template RAM base from ChipCommon PMU chipctl reg 4 bits[25:16] << 8
-    // (ccrev 51 takes `FUN_0001_3210` in Ghidra `0x0021_F0E4`, mask 0x03FF_0000).
-    CHIPCOMMON
-        .reg(chipcommon::CHIPCTL_ADDR)
-        .set(chipcommon::PMU_CHIPCTL_TPL_REG);
-    let chipctl4 = LocalRegisterCopy::<u32, chipcommon::ChipCtlTpl::Register>::new(
-        CHIPCOMMON.reg(chipcommon::CHIPCTL_DATA).get(),
-    );
-    let tpl_offset = chipctl4.read(chipcommon::ChipCtlTpl::TPL_BASE) << 8;
+    let tpl_offset = read_tpl_offset();
     rep.tpl_offset = U32::new(tpl_offset);
 
     let img = match take_staged_image(tpl_offset) {
         Ok(i) => i,
         Err(D11Error::NoStage) => {
-            rep.state = U32::new(1);
-            rep.err_code = U32::new(D11Error::NoStage as u32);
-            publish_report(&rep);
+            let _ = fail_report(&mut rep, 1, D11Error::NoStage);
             return Ok(None);
         }
-        Err(e) => {
-            rep.state = U32::new(0xE004);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
+        Err(e) => return Err(fail_report(&mut rep, 0xE004, e)),
     };
 
     let poison_ok = core_clk.poison_and_verify_ucode(img.ucode.len());
     rep.poison_ok = U32::new(u32::from(poison_ok));
     if !poison_ok {
-        rep.state = U32::new(0xE007);
-        rep.err_code = U32::new(D11Error::PoisonFailed as u32);
-        publish_report(&rep);
-        return Err(D11Error::PoisonFailed);
+        return Err(fail_report(&mut rep, 0xE007, D11Error::PoisonFailed));
     }
 
     let w0_wrote = img.ucode[0].get();
@@ -1587,29 +1599,17 @@ pub unsafe fn bring_up_and_report() -> Result<Option<D11Core<Suspended>>, D11Err
     rep.ucode_first_bad_idx = U32::new(first_bad);
     rep.tpl_bytes = U32::new((img.tpl.len() * 4) as u32);
     if mismatches != 0 || w0_read != w0_wrote {
-        rep.state = U32::new(0xE008);
-        rep.err_code = U32::new(D11Error::UcodeMismatch as u32);
-        publish_report(&rep);
-        return Err(D11Error::UcodeMismatch);
+        return Err(fail_report(&mut rep, 0xE008, D11Error::UcodeMismatch));
     }
 
-    let (mut suspended, dbgst_pre, applied) = match loaded.start_psm(&img.initvals) {
-        Ok(r) => r,
-        Err(e) => {
-            rep.state = U32::new(0xE005);
-            rep.err_code = U32::new(e as u32);
-            publish_report(&rep);
-            return Err(e);
-        }
-    };
+    let (mut suspended, dbgst_pre, applied) = loaded
+        .start_psm(&img.initvals)
+        .map_err(|e| fail_report(&mut rep, 0xE005, e))?;
 
     // Stock does this right after the init table, before anything can use a FIFO.
-    if let Err(e) = suspended.configure_fifos() {
-        rep.state = U32::new(0xE009);
-        rep.err_code = U32::new(e as u32);
-        publish_report(&rep);
-        return Err(e);
-    }
+    suspended
+        .configure_fifos()
+        .map_err(|e| fail_report(&mut rep, 0xE009, e))?;
 
     rep.initvals_applied = U32::new(applied);
     rep.ucode_dbgst = U32::new(dbgst_pre as u32);

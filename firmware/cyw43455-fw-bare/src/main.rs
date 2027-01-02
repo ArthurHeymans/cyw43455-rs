@@ -50,7 +50,7 @@ const ADDRESSES: Addresses = Addresses {
 };
 
 fn start_radio() -> Option<Radio> {
-    match unsafe { d11::bring_up_and_report() } {
+    match unsafe { d11::bring_up() } {
         Ok(Some(core)) => match Radio::start(core, Spectrum::narrow(Channel::FIRST), ADDRESSES) {
             Ok(radio) => {
                 log!("radio: ready");
