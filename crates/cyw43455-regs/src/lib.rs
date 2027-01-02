@@ -311,7 +311,7 @@ pub mod sdiodev {
 pub mod dma64 {
     use crate::{BarReg, D64RxCtrl, D64Status0, D64Status1, D64TxCtrl, DmaBarReg};
 
-    pub const CONTROL_RAW: BarReg<u32> = BarReg::new(0x00);
+    pub const CONTROL_RAW: DmaBarReg<u32> = DmaBarReg::new(0x00);
     pub const TX_CONTROL: DmaBarReg<u32, D64TxCtrl::Register> = DmaBarReg::new(0x00);
     pub const RX_CONTROL: DmaBarReg<u32, D64RxCtrl::Register> = DmaBarReg::new(0x00);
     pub const PTR: DmaBarReg<u32> = DmaBarReg::new(0x04);

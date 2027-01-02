@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 cyw43455-fw.workspace = true
 zerocopy.workspace = true
+
+[lints]
+workspace = true

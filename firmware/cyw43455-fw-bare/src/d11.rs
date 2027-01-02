@@ -1309,8 +1309,19 @@ impl D11Core<RxEnabled> {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Suspended {}
+    impl Sealed for super::RxEnabled {}
+}
+
+/// D11 states in which the microcode is running.
+pub trait Running: sealed::Sealed {}
+impl Running for Suspended {}
+impl Running for RxEnabled {}
+
 /// These work in any state once the microcode runs.
-impl<S> D11Core<S> {
+impl<S: Running> D11Core<S> {
     /// Makes the hardware answer frames at a rate that every station knows: 6, 12 or 24 Mbps. By
     /// default it answers at the rate of the frame, and access points miss some of that.
     pub fn answer_at_basic_rates(&mut self) {
@@ -1372,7 +1383,7 @@ impl<S> D11Core<S> {
     /// Loads a key. `peer` is who sends with the pairwise key.
     ///
     /// Layout from a snapshot of stock with a WPA2 link.
-    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) -> Result<(), D11Error> {
         /// Word that holds the word offset of the key table.
         const KEY_TABLE_POINTER: ShmOffset = ShmOffset(0x56);
         let number = match slot {
@@ -1381,14 +1392,20 @@ impl<S> D11Core<S> {
         };
         let table = 2 * u32::from(ObjMem::read_shm16(KEY_TABLE_POINTER));
         let entry = table + 16 * u32::from(number);
-        for (offset, word) in (entry..).step_by(2).zip(key.as_chunks().0) {
-            self.write_shm16_checked(offset, u16::from_le_bytes(*word));
+        let key_index_off = ShmOffset::try_from(Self::KEY_INDEX + 2 * u32::from(number))?;
+        let mut offsets = [ShmOffset(0); 8];
+        for (dst, offset) in offsets.iter_mut().zip((entry..).step_by(2)) {
+            *dst = ShmOffset::try_from(offset)?;
+        }
+        for (offset, word) in offsets.into_iter().zip(key.as_chunks().0) {
+            ObjMem::write_shm16(offset, u16::from_le_bytes(*word));
         }
         let index = u16::from(number) << 4 | u16::from(CIPHER_AES);
-        self.write_shm16_checked(Self::KEY_INDEX + 2 * u32::from(number), index);
+        ObjMem::write_shm16(key_index_off, index);
         if slot == Slot::Pairwise {
             self.set_key_peer(peer, true);
         }
+        Ok(())
     }
 
     /// Stops using a key for received frames.

@@ -226,12 +226,18 @@ impl Radio {
         true
     }
 
-    /// Loads a key into the hardware.
-    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) {
+    /// Loads a key into the hardware. Returns `false` if the radio could not wake or the key
+    /// table offset in SHM was out of range.
+    #[must_use]
+    pub fn set_key(&mut self, slot: Slot, peer: MacAddr, key: &[u8; 16]) -> bool {
         if !self.wake() {
-            return;
+            return false;
         }
-        self.core.set_key(slot, peer, key);
+        if self.core.set_key(slot, peer, key).is_err() {
+            log!("radio: key table offset out of range");
+            return false;
+        }
+        true
     }
 
     /// Stops using a key for received frames.

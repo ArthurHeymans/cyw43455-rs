@@ -31,6 +31,7 @@ const MAX_ZERO_LEN_RETRIES: u32 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaError {
     Timeout,
+    BadRxOffset,
 }
 
 /// How much a channel moves at once.
@@ -234,6 +235,10 @@ impl<D: RxDirection> Channel<D, Disabled> {
         ring_addr: u32,
         rx_offset: usize,
     ) -> Result<Channel<D, Enabled>, DmaError> {
+        const MAX_RX_OFFSET: usize = (1 << 7) - 1;
+        if rx_offset > MAX_RX_OFFSET || rx_offset > BUF_SIZE {
+            return Err(DmaError::BadRxOffset);
+        }
         let win = D::window();
         unsafe {
             win.dma_reg(dma64::ADDRLOW).set(ring_addr);
@@ -265,7 +270,7 @@ impl<D: RxDirection> Channel<D, Disabled> {
 impl<D: Direction> Channel<D, Enabled> {
     #[inline]
     pub fn control(&self) -> u32 {
-        D::window().reg(dma64::CONTROL_RAW).get()
+        D::window().dma_reg(dma64::CONTROL_RAW).get()
     }
 
     #[inline]
@@ -340,6 +345,10 @@ impl<const N: usize> Ring<N> {
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
     pub unsafe fn new(memory: &'static RingMemory<N>) -> Self {
+        const {
+            assert!(N > 1);
+            assert!(size_of::<[Dma64Desc; N]>() <= 4096);
+        }
         let layout = memory.0.get().cast::<RingLayout<N>>();
         let ring = Self {
             desc_base: unsafe { &raw const (*layout).descriptors } as usize,
@@ -508,6 +517,10 @@ impl<const N: usize> FrameRing<N> {
     /// # Safety
     /// No other ring may use `memory`, neither may the hardware.
     pub unsafe fn new(memory: &'static FrameRingMemory<N>) -> Self {
+        const {
+            assert!(N > 1);
+            assert!(size_of::<[[Dma64Desc; PIECES.len()]; N]>() <= 4096);
+        }
         // So that the buffers are initialized before anyone borrows them.
         unsafe { ptr::write_bytes(memory.0.get(), 0, 1) };
         let mut ring = Self(memory.0.get().cast());

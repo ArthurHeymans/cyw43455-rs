@@ -688,12 +688,16 @@ impl Mac {
         let (Some(link), Some(radio)) = (&mut self.link, &mut self.radio) else {
             return;
         };
-        let replaces = link.port.apply(command);
         let bssid = link.ap.bssid;
         match command {
-            KeyCommand::Install { slot, key, .. } => radio.set_key(*slot, bssid, key),
+            KeyCommand::Install { slot, key, .. } => {
+                if !radio.set_key(*slot, bssid, key) {
+                    return;
+                }
+            }
             KeyCommand::Remove(slot) => radio.remove_key(*slot, bssid),
         }
+        let replaces = link.port.apply(command);
         if replaces {
             let is_pairwise = matches!(
                 command,
