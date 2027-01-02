@@ -291,6 +291,17 @@ impl<'a> Management<'a> {
     }
 }
 
+/// An announced move to another channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSwitch {
+    /// `None` if we cannot go there.
+    pub to: Option<Channel>,
+    /// Nobody may send until then.
+    pub silent: bool,
+    /// How many beacons there are until then, with that on the new channel.
+    pub count: u8,
+}
+
 /// What a beacon says about frames that wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Traffic<'a> {
@@ -314,6 +325,8 @@ impl Traffic<'_> {
 /// A received beacon or probe response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Beacon<'a> {
+    /// Whether it is a probe response.
+    pub is_answer: bool,
     pub bssid: MacAddr,
     /// The clock of the sender, in us.
     pub timestamp: u64,
@@ -359,6 +372,7 @@ impl<'a> Beacon<'a> {
         const FIXED_LEN: usize = 12;
         let (fixed, elements) = body.split_at_checked(FIXED_LEN)?;
         Some(Self {
+            is_answer: header.kind == Kind::ProbeResponse as u8,
             bssid: header.third,
             timestamp: u64::from_le_bytes(*fixed.first_chunk()?),
             interval: u16::from_le_bytes([fixed[8], fixed[9]]),
@@ -380,11 +394,34 @@ impl<'a> Beacon<'a> {
             .all(|&number| number == channel.number())
     }
 
-    /// Whether the access point announces that it moves to another channel.
-    pub fn is_leaving_channel(&self) -> bool {
-        [element::CHANNEL_SWITCH, element::EXTENDED_CHANNEL_SWITCH]
-            .into_iter()
-            .any(|id| find_element(self.elements, id).is_some())
+    /// The move to another channel that the access point announces.
+    pub fn channel_switch(&self) -> Option<ChannelSwitch> {
+        /// From this operating class on, channel numbers are for 6 GHz.
+        const FIRST_6_GHZ: u8 = 131;
+        let element = |id| find_element(self.elements, id);
+        let (silent, number, count) = match (
+            element(element::CHANNEL_SWITCH),
+            element(element::EXTENDED_CHANNEL_SWITCH),
+        ) {
+            // The short element cannot say that the number is for another band.
+            (Some(&[_, one, _]), Some(&[_, class, other, _]))
+                if one != other || class >= FIRST_6_GHZ =>
+            {
+                (1, 0, 0)
+            }
+            (Some(&[silent, number, count]), _) => (silent, number, count),
+            (_, Some(&[silent, class, number, count])) if class < FIRST_6_GHZ => {
+                (silent, number, count)
+            }
+            (None, None) => return None,
+            // We do not understand where it goes.
+            _ => (1, 0, 0),
+        };
+        Some(ChannelSwitch {
+            to: Channel::new(number),
+            silent: silent != 0,
+            count,
+        })
     }
 
     /// For whom the access point has frames. `None` for a probe response.
@@ -738,6 +775,7 @@ mod tests {
         assert!(!STATION_IDS.into_iter().any(|id| traffic.is_waiting_for(id)));
 
         let elements = |tim: &'static [u8]| Beacon {
+            is_answer: false,
             elements: tim,
             ..recorded
         };

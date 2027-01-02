@@ -166,6 +166,13 @@ impl PowerSave {
         self.wake_up(None, now);
     }
 
+    /// Notes a change of channel. We stay awake until the next beacon.
+    pub const fn moved(&mut self, now: Millis) {
+        self.woke_up(now);
+        self.busy = now;
+        self.schedule = None;
+    }
+
     /// Handles a beacon of the access point. `waiting` is whether it has frames for us.
     pub fn beacon(&mut self, schedule: Option<Schedule>, waiting: bool, now: Millis) {
         let is_steady = self

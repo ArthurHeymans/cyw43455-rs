@@ -159,6 +159,7 @@ impl Control {
                     .zip(station.details())
                     .ok_or(CommandError::NotAssociated)?;
                 let beacon = Beacon {
+                    is_answer: false,
                     bssid: ap.bssid,
                     timestamp: 0,
                     interval: details.interval,
