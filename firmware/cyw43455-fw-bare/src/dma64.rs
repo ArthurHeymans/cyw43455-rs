@@ -31,7 +31,6 @@ const MAX_ZERO_LEN_RETRIES: u32 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaError {
     Timeout,
-    BadRxOffset,
 }
 
 /// How much a channel moves at once.
@@ -50,6 +49,8 @@ pub trait TxDirection: Direction {}
 pub trait RxDirection: Direction {
     /// Whether each frame starts at a descriptor marked for that, as in a [`FrameRing`].
     const MARKED_STARTS: bool;
+    /// Bytes of status header written in front of each received frame (7-bit `D64RxCtrl::RO`).
+    const RX_OFFSET: usize;
 }
 
 pub struct Tx;
@@ -58,6 +59,7 @@ pub struct Rx;
 impl TxDirection for Tx {}
 impl RxDirection for Rx {
     const MARKED_STARTS: bool = false;
+    const RX_OFFSET: usize = RX_HW_HDR_LEN;
 }
 
 impl Direction for Tx {
@@ -230,14 +232,10 @@ impl<D: RxDirection> Channel<D, Disabled> {
     ///
     /// # Safety
     /// `ring_addr` must point to a populated RX descriptor ring of `RING_LEN` entries.
-    pub unsafe fn enable_rx(
-        self,
-        ring_addr: u32,
-        rx_offset: usize,
-    ) -> Result<Channel<D, Enabled>, DmaError> {
-        const MAX_RX_OFFSET: usize = (1 << 7) - 1;
-        if rx_offset > MAX_RX_OFFSET || rx_offset > BUF_SIZE {
-            return Err(DmaError::BadRxOffset);
+    pub unsafe fn enable_rx(self, ring_addr: u32) -> Result<Channel<D, Enabled>, DmaError> {
+        const {
+            assert!(D::RX_OFFSET < (1 << 7));
+            assert!(D::RX_OFFSET <= BUF_SIZE);
         }
         let win = D::window();
         unsafe {
@@ -255,7 +253,7 @@ impl<D: RxDirection> Channel<D, Disabled> {
                 D64RxCtrl::RE::SET
                     + starts
                     + D64RxCtrl::PD::SET
-                    + D64RxCtrl::RO.val(rx_offset as u32)
+                    + D64RxCtrl::RO.val(D::RX_OFFSET as u32)
                     + burst,
             );
         }
@@ -347,7 +345,7 @@ impl<const N: usize> Ring<N> {
     pub unsafe fn new(memory: &'static RingMemory<N>) -> Self {
         const {
             assert!(N > 1);
-            assert!(size_of::<[Dma64Desc; N]>() <= 4096);
+            assert!(size_of::<[Dma64Desc; N]>() < 4096);
         }
         let layout = memory.0.get().cast::<RingLayout<N>>();
         let ring = Self {
@@ -540,7 +538,7 @@ impl<const N: usize> FrameRing<N> {
     pub unsafe fn new(memory: &'static FrameRingMemory<N>) -> Self {
         const {
             assert!(N > 1);
-            assert!(size_of::<[[Dma64Desc; PIECES.len()]; N]>() <= 4096);
+            assert!(size_of::<[[Dma64Desc; PIECES.len()]; N]>() < 4096);
         }
         // So that the buffers are initialized before anyone borrows them.
         unsafe { ptr::write_bytes(memory.0.get(), 0, 1) };
@@ -671,20 +669,17 @@ pub struct FromHost {
     ring: Ring<RING_LEN>,
     /// The oldest buffer.
     first: usize,
-    /// Bytes of status in front of each frame.
-    offset: usize,
     arrived: Option<Arrived>,
     /// For a part of a frame that continues in the first buffer of the ring.
     joined: &'static mut [u8; BUF_SIZE],
     retries: u32,
 }
 
-/// Starts both queues. `offset` is the length of the status in front of each received frame.
+/// Starts both queues.
 ///
 /// # Safety
 /// Must only be called once (exclusive ownership of `XMT0`, `RCV0` and the memory).
 pub unsafe fn start_sdio_queues<const N: usize>(
-    offset: usize,
     to_memory: &'static RingMemory<N>,
     from_memory: &'static RingMemory<RING_LEN>,
 ) -> Result<(ToHost<N>, FromHost), DmaError> {
@@ -698,7 +693,7 @@ pub unsafe fn start_sdio_queues<const N: usize>(
     for i in 0..RING_LEN {
         from_ring.post_rx_desc(i);
     }
-    let from_channel = unsafe { from_channel.enable_rx(from_ring.address(), offset)? };
+    let from_channel = unsafe { from_channel.enable_rx(from_ring.address())? };
     // Post N - 1 descriptors (`PTR = idx N - 1`, leaving one empty gap).
     unsafe { from_channel.write_ptr(from_ring.ptr_offset(RING_LEN - 1)) };
     let to_channel = unsafe { to_channel.enable_tx(to_ring.address())? };
@@ -713,7 +708,6 @@ pub unsafe fn start_sdio_queues<const N: usize>(
             channel: from_channel,
             ring: from_ring,
             first: 0,
-            offset,
             arrived: None,
             joined,
             retries: 0,
@@ -941,7 +935,7 @@ impl FromHost {
     fn post(&mut self, idx: usize) {
         let buf = self.ring.buf_addr(idx) as *mut u8;
         unsafe {
-            ptr::write_bytes(buf, 0, self.offset.max(RX_HW_HDR_LEN));
+            ptr::write_bytes(buf, 0, RX_HW_HDR_LEN);
         }
         self.ring.post_rx_desc(idx);
         self.first = (idx + 1) % RING_LEN;
@@ -989,8 +983,8 @@ impl FromHost {
         }
         self.retries = 0;
         let arrived = Arrived {
-            len: self.offset + len,
-            used: self.offset,
+            len: RX_HW_HDR_LEN + len,
+            used: RX_HW_HDR_LEN,
         };
         if arrived.buffers() > filled {
             return Ok(None);

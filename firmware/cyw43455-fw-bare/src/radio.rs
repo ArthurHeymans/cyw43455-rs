@@ -81,6 +81,7 @@ impl Radio {
         spectrum: Spectrum,
         addresses: Addresses,
     ) -> Result<Self, PhyError> {
+        assert!(!QUEUES.is_claimed(), "Radio::start called more than once");
         phy::init(&mut core)?;
         let rx = unsafe { RxQueue::start() }.map_err(|_| PhyError::DmaError)?;
         let urgent = unsafe { TxQueue::start(&URGENT_MEMORY) }.map_err(|_| PhyError::DmaError)?;
@@ -225,12 +226,14 @@ impl Radio {
         true
     }
 
-    /// Stops using a key for received frames.
-    pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) {
+    /// Stops using a key for received frames. Returns `false` if the radio could not wake.
+    #[must_use]
+    pub fn remove_key(&mut self, slot: Slot, peer: MacAddr) -> bool {
         if !self.wake() {
-            return;
+            return false;
         }
         self.core.remove_key(slot, peer);
+        true
     }
 
     /// Changes whose frames to receive, on the channel we are on.

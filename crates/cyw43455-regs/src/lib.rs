@@ -92,7 +92,7 @@ impl<T: MmioPrimitive, R: RegisterLongName> DmaBarReg<T, R> {
 
 /// Typed register descriptor for write-1-to-clear status registers (`INTSTATUS`,
 /// `MACINTSTATUS`). Exposes reads and explicit clear writes, never read-modify-write,
-/// so firmware cannot accidentally clear host-owned bits.
+/// so firmware cannot accidentally clear unrelated status bits.
 #[derive(Debug, PartialEq, Eq)]
 pub struct W1cBarReg<T: MmioPrimitive, R: RegisterLongName = ()> {
     offset: u32,

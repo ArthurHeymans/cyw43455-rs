@@ -62,8 +62,6 @@ pub struct MemoryMap {
     /// D11 register init table (`InitVal` records, without the end marker).
     pub initvals_start: RamAddr,
     pub initvals_size: u32,
-    pub hndrte_reclaim_0_start: RamAddr,
-    pub hndrte_reclaim_0_end: RamAddr,
 }
 
 impl MemoryMap {
@@ -105,8 +103,6 @@ pub const BCM43455C0_7_45_265: MemoryMap = MemoryMap {
     template_ram_size: 0x0008E0,
     initvals_start: RamAddr(0x1F3D8C),
     initvals_size: 0x0014F8,
-    hndrte_reclaim_0_start: RamAddr(0x21F060),
-    hndrte_reclaim_0_end: RamAddr(0x22CAD4),
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

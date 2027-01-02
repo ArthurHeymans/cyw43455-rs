@@ -33,10 +33,11 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Single-core, non-IRQ claim flag kept in `.bss`.
+/// Single-core claim flag kept in `.bss`.
 ///
-/// Uses plain relaxed load/store to avoid `ldrexb`/`strexb` exclusives on Shareable TCM RAM.
-/// Never place an `OnceFlag` in unzeroed `.buffers` / `.late_buffers`.
+/// Uses an interrupt-disabled critical section with plain relaxed load/store to avoid
+/// `ldrexb`/`strexb` exclusives on Shareable TCM RAM. Never place an `OnceFlag` in
+/// unzeroed `.buffers` / `.late_buffers`.
 pub struct OnceFlag(AtomicBool);
 
 impl OnceFlag {
@@ -44,12 +45,35 @@ impl OnceFlag {
         Self(AtomicBool::new(false))
     }
 
+    pub fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
     pub fn claim(&self) -> bool {
-        if self.0.load(Ordering::Relaxed) {
-            return false;
+        // Mask IRQs across the load/store without `ldrexb`/`strexb` (unsupported on
+        // Shareable TCM RAM). We cannot use `aarch32_cpu::interrupt::free` (v0.4.0):
+        // its `I`-bit check is inverted and executes `cpsie i` when IRQs were masked.
+        let cpsr: u32;
+        // Omit `nomem` so the compiler cannot reorder the flag load/store across the mask.
+        unsafe {
+            core::arch::asm!(
+                "mrs {cpsr}, cpsr",
+                "cpsid i",
+                cpsr = out(reg) cpsr,
+                options(nostack, preserves_flags),
+            );
         }
-        self.0.store(true, Ordering::Relaxed);
-        true
+        let claimed = if self.0.load(Ordering::Relaxed) {
+            false
+        } else {
+            self.0.store(true, Ordering::Relaxed);
+            true
+        };
+        // CPSR bit 7 (I) is 0 when IRQs were enabled before we masked them.
+        if (cpsr & (1 << 7)) == 0 {
+            unsafe { core::arch::asm!("cpsie i", options(nostack, preserves_flags)) };
+        }
+        claimed
     }
 }
 
@@ -65,7 +89,8 @@ pub struct TakeOnce<T> {
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
-// SAFETY: single-core firmware with no IRQ access; `OnceFlag` ensures at most one `&mut T`.
+// SAFETY: single-core firmware; `OnceFlag::claim` runs with interrupts masked and ensures
+// at most one `&mut T` is ever handed out.
 unsafe impl<T> Sync for TakeOnce<T> {}
 
 impl<T> TakeOnce<T> {
@@ -74,6 +99,10 @@ impl<T> TakeOnce<T> {
             taken: OnceFlag::new(),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        self.taken.is_claimed()
     }
 
     /// Initializes the slot and returns its mutable reference, or `None` if already taken.
@@ -88,7 +117,8 @@ impl<T> TakeOnce<T> {
         Some(unsafe { &mut *self.value.get() }.write(value))
     }
 
-    /// Zero-initializes a `Copy` slot and returns its mutable reference, or `None` if already taken.
+    /// Zero-initializes a `FromZeros` slot in place and returns its mutable reference, or
+    /// `None` if already taken. Avoids placing large buffers on the stack.
     #[expect(
         clippy::mut_from_ref,
         reason = "OnceFlag guarantees the interior UnsafeCell is handed out at most once"

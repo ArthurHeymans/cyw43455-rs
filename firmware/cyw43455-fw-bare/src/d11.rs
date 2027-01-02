@@ -49,6 +49,7 @@ impl dma64::Direction for D11Rx {
 
 impl dma64::RxDirection for D11Rx {
     const MARKED_STARTS: bool = true;
+    const RX_OFFSET: usize = dma64::STATUS_LEN;
 }
 
 /// A D11 TX DMA64 channel. Each one feeds its own queue of the MAC.
@@ -907,18 +908,6 @@ impl D11Core<Suspended> {
         Phy { _core: self }
     }
 
-    pub fn psmdebug(&self) -> u32 {
-        D11.reg(d11::PSMDEBUG).get()
-    }
-
-    pub fn tsf_low(&self) -> u32 {
-        D11.reg(d11::TSF_TIMERLOW).get()
-    }
-
-    pub fn maccontrol(&self) -> u32 {
-        D11.reg(d11::MACCONTROL).get()
-    }
-
     pub fn phydebug(&self) -> u32 {
         D11.reg(d11::PHYDEBUG).get()
     }
@@ -1272,18 +1261,6 @@ impl D11Core<RxEnabled> {
         write_phy(BB_CONFIG, config);
     }
 
-    pub fn psmdebug(&self) -> u32 {
-        D11.reg(d11::PSMDEBUG).get()
-    }
-
-    pub fn tsf_low(&self) -> u32 {
-        D11.reg(d11::TSF_TIMERLOW).get()
-    }
-
-    pub fn maccontrol(&self) -> u32 {
-        D11.reg(d11::MACCONTROL).get()
-    }
-
     pub fn macintstatus(&self) -> u32 {
         D11.w1c_reg(d11::MACINTSTATUS).get()
     }
@@ -1347,6 +1324,17 @@ impl Running for RxEnabled {}
 
 /// These work in any state once the microcode runs.
 impl<S: Running> D11Core<S> {
+    pub fn psmdebug(&self) -> u32 {
+        D11.reg(d11::PSMDEBUG).get()
+    }
+
+    pub fn tsf_low(&self) -> u32 {
+        D11.reg(d11::TSF_TIMERLOW).get()
+    }
+
+    pub fn maccontrol(&self) -> u32 {
+        D11.reg(d11::MACCONTROL).get()
+    }
     /// Makes the hardware answer frames at a rate that every station knows: 6, 12 or 24 Mbps. By
     /// default it answers at the rate of the frame, and access points miss some of that.
     pub fn answer_at_basic_rates(&mut self) {

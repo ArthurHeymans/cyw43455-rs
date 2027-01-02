@@ -151,7 +151,7 @@ impl<T: UIntLike, R: RegisterLongName> Read for MmioDmaRegister<T, R> {
 
 /// Typed, barrier-aware handle to a write-1-to-clear status register (`INTSTATUS`,
 /// `MACINTSTATUS`). Deliberately does not implement `Write`, so `.modify()` cannot
-/// compile and accidentally clear host-owned status bits.
+/// compile and accidentally clear unrelated status bits.
 pub struct MmioW1cRegister<T: UIntLike, R: RegisterLongName = ()> {
     address: usize,
     _reg: PhantomData<(T, R)>,

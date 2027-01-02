@@ -5,7 +5,6 @@ use crate::dma64::{
     ToHost, start_sdio_queues, stop_sdio_queues,
 };
 use crate::mmio::{SDIODEV, dmb};
-use crate::sdio::RX_STATUS_OFFSET;
 use crate::{console, halt_always, log};
 use cyw43455_fw::bcdc::{self, Command, CommandError, DataHeader};
 use cyw43455_fw::dot11::EthernetHeader;
@@ -151,8 +150,7 @@ impl HostLink {
             .clear(sdiodev::I_DEVICE_DMA_ACK | sdiodev::I_SMB_NAK | sdiodev::I_F2_CHANGED);
         // Before anything that can fail, so that the host can read why.
         console::publish();
-        let (to_host, from_host) =
-            unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY) }?;
+        let (to_host, from_host) = unsafe { start_sdio_queues(&SEND_MEMORY, &RECEIVE_MEMORY) }?;
         SDIODEV
             .reg(sdiodev::CORECONTROL)
             .modify(sdiodev::CoreControl::F2_READY::SET);

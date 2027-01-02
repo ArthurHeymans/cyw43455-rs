@@ -84,7 +84,7 @@ impl RxQueue {
     pub unsafe fn start() -> Result<Self, DmaError> {
         let disabled = unsafe { Channel::<D11Rx, Disabled>::reset_rx() }?;
         let ring = unsafe { FrameRing::new(&RX_MEMORY) };
-        let channel = unsafe { disabled.enable_rx(ring.address(), STATUS_LEN) }?;
+        let channel = unsafe { disabled.enable_rx(ring.address()) }?;
         // One frame stays unposted: CURR == PTR means an empty ring.
         unsafe { channel.write_ptr(ring.ptr_offset(RX_LEN - 1)) };
         Ok(Self {

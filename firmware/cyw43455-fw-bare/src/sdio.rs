@@ -9,9 +9,6 @@ use cyw43455_fw::sdpcm::{self, Channel};
 use cyw43455_regs::sdiodev;
 use tock_registers::{Read, Write};
 
-/// Measured on live stock 7.45.265 (`rcv0.ctrl = 0x00080811` -> `RO = 8`).
-pub const RX_STATUS_OFFSET: usize = 8;
-
 #[unsafe(link_section = ".buffers")]
 static SEND_MEMORY: RingMemory<RING_LEN> = RingMemory::new();
 #[unsafe(link_section = ".buffers")]
@@ -51,8 +48,7 @@ impl F2Echo {
         SDIODEV
             .w1c_reg(sdiodev::INTSTATUS)
             .clear(sdiodev::I_DEVICE_DMA_ACK);
-        let (to_host, from_host) =
-            unsafe { start_sdio_queues(RX_STATUS_OFFSET, &SEND_MEMORY, &RECEIVE_MEMORY)? };
+        let (to_host, from_host) = unsafe { start_sdio_queues(&SEND_MEMORY, &RECEIVE_MEMORY)? };
         SDIODEV
             .reg(sdiodev::CORECONTROL)
             .modify(sdiodev::CoreControl::F2_READY::SET);

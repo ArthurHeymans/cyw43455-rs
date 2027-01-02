@@ -83,15 +83,12 @@ fn exchange(
     ];
     let send = |tx: &mut VoiceQueue, destination, rate, is_counted| {
         tx.send(
-            &TxFrame {
-                header: Header::management(Kind::ProbeRequest, STATION, destination),
-                fourth: None,
-                body: &[ELEMENTS],
-                rates: [rate; 3],
-                spectrum: Spectrum::narrow(ap.channel),
-                sealed: false,
-                qos: None,
-            },
+            &TxFrame::plain(
+                Header::management(Kind::ProbeRequest, STATION, destination),
+                &[ELEMENTS],
+                rate,
+                Spectrum::narrow(ap.channel),
+            ),
             is_counted,
         )
         .map_err(|_| PhyError::TxQueue)

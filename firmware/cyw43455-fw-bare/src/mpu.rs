@@ -13,6 +13,8 @@ use aarch32_cpu::register::Sctlr;
 use core::arch::asm;
 
 /// Bottom of the 20 KiB main stack (`0x0025_9000..0x0025_E000`), immediately above `.late_buffers`.
+/// Best-effort guard: catches overflows that touch `[0x259000, 0x259400)` before reaching
+/// `.late_buffers`, though a single large stack frame without stack probing can step past 1 KiB.
 const STACK_GUARD_BASE: *mut u8 = 0x0025_9000 as *mut u8;
 
 /// Programs stock's two MPU regions plus the stack guard and enables `SCTLR.M` with `DSB; ISB`.

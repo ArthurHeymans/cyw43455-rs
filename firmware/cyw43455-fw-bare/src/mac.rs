@@ -536,7 +536,7 @@ impl Mac {
             Request::ChangeKey(key) => {
                 log!("station: {key:?}");
                 match self.link {
-                    Some(_) => self.change_key(&key),
+                    Some(_) => self.change_key(&key)?,
                     // The host also cleans up after a link that is gone.
                     None if matches!(key, KeyCommand::Remove(_)) => {}
                     None => return Err(CommandError::NotAssociated),
@@ -671,7 +671,7 @@ impl Mac {
         }
     }
 
-    fn change_key(&mut self, command: &KeyCommand) {
+    fn change_key(&mut self, command: &KeyCommand) -> Result<(), CommandError> {
         if matches!(command, KeyCommand::Install { .. }) {
             // What is in the queue needs the old key, such as our answer in the key exchange.
             if let Some(scan) = &mut self.scan
@@ -683,16 +683,15 @@ impl Mac {
             self.finish_sending();
         }
         let (Some(link), Some(radio)) = (&mut self.link, &mut self.radio) else {
-            return;
+            return Err(CommandError::Failed);
         };
         let bssid = link.ap.bssid;
-        match command {
-            KeyCommand::Install { slot, key, .. } => {
-                if !radio.set_key(*slot, bssid, key) {
-                    return;
-                }
-            }
+        let ok = match command {
+            KeyCommand::Install { slot, key, .. } => radio.set_key(*slot, bssid, key),
             KeyCommand::Remove(slot) => radio.remove_key(*slot, bssid),
+        };
+        if !ok {
+            return Err(CommandError::Failed);
         }
         let replaces = link.port.apply(command);
         if replaces {
@@ -710,6 +709,7 @@ impl Mac {
             // Stops the receiver and drops what came in with the old key.
             self.tune(self.station.spectrum());
         }
+        Ok(())
     }
 
     /// Stops passing data. What waits for our return to the access point is not sent any more.
@@ -720,7 +720,7 @@ impl Mac {
             // Or repeated frames of this link would pass as part of the next one.
             if let Some(radio) = &mut self.radio {
                 for slot in Slot::ALL {
-                    radio.remove_key(slot, link.ap.bssid);
+                    let _ = radio.remove_key(slot, link.ap.bssid);
                 }
             }
         }

@@ -60,7 +60,7 @@ pub enum Error {
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
 #[repr(C)]
-struct HwHeader {
+pub struct HwHeader {
     len: U16,
     cksum: U16,
 }
@@ -69,7 +69,7 @@ struct HwHeader {
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
 #[repr(C)]
-struct SwHeader {
+pub struct SwHeader {
     seq: u8,
     chan_flags: u8,
     next_len: u8,
@@ -84,15 +84,8 @@ struct SwHeader {
 )]
 #[repr(C)]
 pub struct SdpcmHeader {
-    pub len: U16,
-    pub cksum: U16,
-    pub seq: u8,
-    pub chan_flags: u8,
-    pub next_len: u8,
-    pub data_offset: u8,
-    pub flow_ctrl: u8,
-    pub max_seq: u8,
-    pub reserved: [u8; 2],
+    hw: HwHeader,
+    sw: SwHeader,
 }
 
 /// What follows the first 4 bytes of a frame if the host sends bundles. The length there is that
@@ -124,33 +117,37 @@ pub struct Frame<'a> {
 impl SdpcmHeader {
     pub fn new(total_len: u16, seq: u8, channel: Channel, data_offset: u8, max_seq: u8) -> Self {
         Self {
-            len: U16::new(total_len),
-            cksum: U16::new(!total_len),
-            seq,
-            chan_flags: channel as u8,
-            next_len: 0,
-            data_offset,
-            flow_ctrl: 0,
-            max_seq,
-            reserved: [0; 2],
+            hw: HwHeader {
+                len: U16::new(total_len),
+                cksum: U16::new(!total_len),
+            },
+            sw: SwHeader {
+                seq,
+                chan_flags: channel as u8,
+                next_len: 0,
+                data_offset,
+                flow_ctrl: 0,
+                max_seq,
+                reserved: [0; 2],
+            },
         }
     }
 
     pub fn channel(self) -> Result<Channel, Error> {
-        Channel::try_from(self.chan_flags)
+        Channel::try_from(self.sw.chan_flags)
     }
 
     pub fn flags(self) -> u8 {
-        LocalRegisterCopy::<u8, ChanFlags::Register>::new(self.chan_flags).read(ChanFlags::FLAGS)
+        LocalRegisterCopy::<u8, ChanFlags::Register>::new(self.sw.chan_flags).read(ChanFlags::FLAGS)
     }
 
     pub fn total_len(self) -> usize {
-        self.len.get() as usize
+        self.hw.len.get() as usize
     }
 
     pub fn validate(self, buf_len: usize) -> Result<Channel, Error> {
-        let len = self.len.get();
-        let cksum = self.cksum.get();
+        let len = self.hw.len.get();
+        let cksum = self.hw.cksum.get();
         if cksum != !len {
             return Err(Error::BadChecksum { len, cksum });
         }
@@ -158,7 +155,7 @@ impl SdpcmHeader {
         if hdr_len < SDPCM_HDR_LEN || hdr_len > buf_len {
             return Err(Error::BadLength { hdr_len, buf_len });
         }
-        let doff = self.data_offset as usize;
+        let doff = self.sw.data_offset as usize;
         if doff < SDPCM_HDR_LEN || doff > hdr_len {
             return Err(Error::BadDataOffset {
                 data_offset: doff,
@@ -180,13 +177,13 @@ pub fn decode(frame: &[u8]) -> Result<Frame<'_>, Error> {
         actual: frame.len(),
     })?;
     let channel = hdr.validate(frame.len())?;
-    let doff = hdr.data_offset as usize;
+    let doff = hdr.sw.data_offset as usize;
     let total = hdr.total_len();
     Ok(Frame {
-        seq: hdr.seq,
+        seq: hdr.sw.seq,
         channel,
         flags: hdr.flags(),
-        max_seq: hdr.max_seq,
+        max_seq: hdr.sw.max_seq,
         payload: &frame[doff..total],
     })
 }
@@ -254,7 +251,7 @@ fn write_header_with_flags(
     };
     let total = u16::try_from(needed).map_err(|_| too_small)?;
     let mut hdr = SdpcmHeader::new(total, seq, channel, SDPCM_HDR_LEN as u8, max_seq);
-    hdr.chan_flags |= extra_flags;
+    hdr.sw.chan_flags |= extra_flags;
     hdr.write_to_prefix(header).map_err(|_| too_small)?;
     Ok(needed)
 }
@@ -296,15 +293,15 @@ pub fn write_list(frame: &mut [u8], seq: u8, max_seq: u8, lens: &[u16]) -> Resul
 /// Sets what is only known when a finished frame goes out.
 pub fn set_order(frame: &mut [u8], seq: u8, max_seq: u8) {
     if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(frame) {
-        header.seq = seq;
-        header.max_seq = max_seq;
+        header.sw.seq = seq;
+        header.sw.max_seq = max_seq;
     }
 }
 
 /// Changes how far the receiver of a finished frame may send.
 pub fn set_credit(frame: &mut [u8], max_seq: u8) {
     if let Ok((header, _)) = SdpcmHeader::mut_from_prefix(frame) {
-        header.max_seq = max_seq;
+        header.sw.max_seq = max_seq;
     }
 }
 
